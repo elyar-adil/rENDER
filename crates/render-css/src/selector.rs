@@ -356,6 +356,26 @@ impl ComplexSelector {
                 }))
     }
 
+    /// CSS Conditional Rules 4 tests whether the selector can be used for
+    /// matching, not merely whether its syntax is kept by the stylesheet
+    /// parser. Unknown pseudo-elements are preserved but never generated.
+    pub(crate) fn is_supported(&self) -> bool {
+        self.compounds.iter().all(|compound| {
+            compound.simple.iter().all(|simple| match simple {
+                SimpleSelector::Pseudo(pseudo) => pseudo.is_supported(),
+                _ => true,
+            }) && compound.pseudo_element.as_ref().is_none_or(|pseudo| {
+                if let Some(list) = &pseudo.slotted {
+                    list.selectors().iter().all(Self::is_supported)
+                } else if pseudo.part.is_some() {
+                    true
+                } else {
+                    pseudo.argument.is_none() && matches!(pseudo.name.as_str(), "before" | "after")
+                }
+            })
+        })
+    }
+
     fn contains_hover(&self) -> bool {
         self.compounds.iter().any(CompoundSelector::contains_hover)
     }
@@ -799,6 +819,24 @@ enum PseudoClass {
 }
 
 impl PseudoClass {
+    fn is_supported(&self) -> bool {
+        let supported =
+            |list: &SelectorList| list.selectors().iter().all(ComplexSelector::is_supported);
+        match self {
+            Self::Unsupported => false,
+            Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {
+                supported(list)
+            }
+            Self::Has(relative) => relative.iter().all(|item| item.selector.is_supported()),
+            Self::Host(list) => list.as_ref().is_none_or(supported),
+            Self::NthChild(expression)
+            | Self::NthLastChild(expression)
+            | Self::NthOfType(expression)
+            | Self::NthLastOfType(expression) => expression.of.as_ref().is_none_or(supported),
+            _ => true,
+        }
+    }
+
     fn references_style_attribute(&self) -> bool {
         match self {
             Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {

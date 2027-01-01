@@ -3575,8 +3575,9 @@ pub fn element_metrics_from_layout(
             continue;
         };
         let border = geometry.border_rect();
-        let padding = geometry.padding_rect();
         let port = fragments.scrollport(fragment.id);
+        let gutter = port.map_or_else(Default::default, |port| port.gutter);
+        let padding = geometry.client_rect(gutter);
         let scroll = port.map_or(padding.size, |port| port.scrollable);
         let programmatic = port.map_or_else(
             PhysicalPoint::default,
@@ -3602,8 +3603,8 @@ pub fn element_metrics_from_layout(
                 fragmented_borders: None,
                 client_width: padding.size.width,
                 client_height: padding.size.height,
-                client_left: geometry.border.left,
-                client_top: geometry.border.top,
+                client_left: geometry.border.left + gutter.left,
+                client_top: geometry.border.top + gutter.top,
                 scroll_width: scroll.width,
                 scroll_height: scroll.height,
                 programmatic_scroll_max: (programmatic.x, programmatic.y),
@@ -5051,78 +5052,104 @@ mod tests {
 </style>
 <div id="outer"><div id="box"><div id="inside"></div></div></div>"#,
         );
-        let options = DocumentRenderOptions::default();
-        let backends = DocumentBackends {
-            text_measurer: &crate::layout::SimpleTextMeasurer,
-            text_shaper: &crate::paint::ReferenceTextShaper,
-            glyph_masks: &crate::paint::NoGlyphMasks,
-            font_face_installer: None,
-        };
-        let url = Url::parse("https://layout.example/").unwrap();
-        let sheets = ExternalStyleSheets::default();
-        let images = ImageResources::default();
-        let interaction = InteractionState::default();
-        let full = document.render_with_interaction_and_transitions(
-            options,
-            backends,
-            &url,
-            &sheets,
-            &images,
-            &interaction,
-            &mut TransitionState::default(),
-        );
-        let cssom = super::layout_document_geometry(
-            document.dom(),
-            document.dom().document(),
-            document.quirks_mode(),
-            options,
-            backends,
-            Some(&url),
-            &sheets,
-            &images,
-            &interaction,
-            &mut TransitionState::default(),
-        );
-        let style_only = super::computed_document_styles_for_cssom(
-            document.dom(),
-            document.dom().document(),
-            document.quirks_mode(),
-            options,
-            backends,
-            Some(&url),
-            &sheets,
-            &images,
-            &interaction,
-            &mut TransitionState::default(),
-        );
-        assert_eq!(
-            style_only, full.styles,
-            "container-dependent CSSOM values must retain layout feedback"
-        );
-        assert_eq!(cssom.layout.fragments, full.layout.fragments);
-        assert_eq!(
-            cssom.styles, full.styles,
-            "CSSOM must use the exact cascade snapshot paired with layout"
-        );
-        let metrics = super::element_metrics_from_layout(&cssom.layout.fragments);
-        let box_metrics = &metrics[&target_id(document.dom(), "#box").as_u64()];
-        assert_eq!(box_metrics.client_width, 211.0);
-        assert_eq!(box_metrics.border.width, 219.0);
-        assert_eq!(box_metrics.client_left, 4.0);
-        // This test verifies the new CSSOM path against the actual final
-        // layout, not a guessed scroll extent. The existing scrollport solver
-        // incorrectly excludes a wide block's border when its used end
-        // margin is negative; that separately diagnosed issue remains open.
-        let box_source = target_id(document.dom(), "#box");
-        let painted_box = full
-            .layout
-            .fragments
-            .reachable_fragments()
-            .find(|fragment| fragment.source == Some(box_source))
-            .unwrap();
-        let scrollport = full.layout.fragments.scrollport(painted_box.id).unwrap();
-        assert_eq!(box_metrics.scroll_width, scrollport.scrollable.width);
-        assert_eq!(box_metrics.scroll_height, scrollport.scrollable.height);
+        for (scrollbar_metrics, client_width, client_height) in [
+            (
+                crate::layout::ScrollbarMetrics {
+                    normal: 0.0,
+                    thin: 0.0,
+                },
+                211.0,
+                81.0,
+            ),
+            (
+                crate::layout::ScrollbarMetrics {
+                    normal: 15.0,
+                    thin: 10.0,
+                },
+                196.0,
+                66.0,
+            ),
+        ] {
+            let options = DocumentRenderOptions {
+                layout: crate::layout::LayoutOptions {
+                    scrollbar_metrics,
+                    ..crate::layout::LayoutOptions::default()
+                },
+                ..DocumentRenderOptions::default()
+            };
+            let backends = DocumentBackends {
+                text_measurer: &crate::layout::SimpleTextMeasurer,
+                text_shaper: &crate::paint::ReferenceTextShaper,
+                glyph_masks: &crate::paint::NoGlyphMasks,
+                font_face_installer: None,
+            };
+            let url = Url::parse("https://layout.example/").unwrap();
+            let sheets = ExternalStyleSheets::default();
+            let images = ImageResources::default();
+            let interaction = InteractionState::default();
+            let full = document.render_with_interaction_and_transitions(
+                options,
+                backends,
+                &url,
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            let cssom = super::layout_document_geometry(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            let style_only = super::computed_document_styles_for_cssom(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            assert_eq!(
+                style_only, full.styles,
+                "container-dependent CSSOM values must retain layout feedback"
+            );
+            assert_eq!(cssom.layout.fragments, full.layout.fragments);
+            assert_eq!(
+                cssom.styles, full.styles,
+                "CSSOM must use the exact cascade snapshot paired with layout"
+            );
+            let metrics = super::element_metrics_from_layout(&cssom.layout.fragments);
+            let box_metrics = &metrics[&target_id(document.dom(), "#box").as_u64()];
+            assert_eq!(box_metrics.client_width, client_width);
+            assert_eq!(box_metrics.client_height, client_height);
+            assert_eq!(box_metrics.border.width, 219.0);
+            assert_eq!(box_metrics.client_left, 4.0);
+            // Preserve the overlay oracle, and independently verify the classic
+            // geometry against the browser's actual client/scroll metrics.
+            assert_eq!(box_metrics.scroll_width, 366.0);
+            assert_eq!(box_metrics.scroll_height, 146.0);
+            let box_source = target_id(document.dom(), "#box");
+            let painted_box = full
+                .layout
+                .fragments
+                .reachable_fragments()
+                .find(|fragment| fragment.source == Some(box_source))
+                .unwrap();
+            let scrollport = full.layout.fragments.scrollport(painted_box.id).unwrap();
+            assert_eq!(box_metrics.scroll_width, scrollport.scrollable.width);
+            assert_eq!(box_metrics.scroll_height, scrollport.scrollable.height);
+        }
     }
 
     #[test]
@@ -5475,6 +5502,59 @@ mod tests {
             )
         }));
         assert_eq!(render.diagnostics.document, []);
+    }
+
+    #[test]
+    fn classic_scrollbar_paint_uses_true_active_range_and_inherited_colors() {
+        let document = Document::parse(
+            "<!doctype html><style>html,body{margin:0} body{scrollbar-color:red blue} #a,#b{width:100px;height:100px;background:yellow;overflow:auto} #a div{height:200px;background:green} #b{scrollbar-gutter:stable} #b div{height:20px;background:green}</style><div id=a><div></div></div><div id=b><div></div></div>",
+        );
+        let output = document.render_reference(DocumentRenderOptions {
+            layout: crate::layout::LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 200.,
+                    height: 250.,
+                },
+                scrollbar_metrics: crate::layout::ScrollbarMetrics {
+                    normal: 15.,
+                    thin: 10.,
+                },
+                ..crate::layout::LayoutOptions::default()
+            },
+            ..DocumentRenderOptions::default()
+        });
+        // Actual content is clipped to the 85px client width; active track is
+        // blue, thumb red. Stable empty space keeps the box's own background.
+        let pixel = |x, y| output.raster.surface.pixel(x, y);
+        assert_eq!(pixel(80, 80), Some(Color::rgb(0, 128, 0)));
+        assert_eq!(pixel(90, 80), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(pixel(90, 20), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(pixel(90, 110), Some(Color::rgb(255, 255, 0)));
+    }
+
+    #[test]
+    fn overflow_clip_margin_paints_only_real_visible_descendant_intersection() {
+        let document = Document::parse(
+            "<!doctype html><style>html,body{margin:0} #clip{width:100px;height:100px;overflow:clip;overflow-clip-margin:50px} #clip div{width:300px;height:50px;background:green}</style><div id=clip><div></div></div>",
+        );
+        let output = document.render_reference(DocumentRenderOptions {
+            layout: crate::layout::LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 250.,
+                    height: 150.,
+                },
+                ..crate::layout::LayoutOptions::default()
+            },
+            ..DocumentRenderOptions::default()
+        });
+        assert_eq!(
+            output.raster.surface.pixel(125, 25),
+            Some(Color::rgb(0, 128, 0))
+        );
+        assert_eq!(output.raster.surface.pixel(175, 25), Some(Color::WHITE));
+        let metrics = super::element_metrics_from_layout(&output.layout.fragments);
+        let node = target_id(document.dom(), "#clip");
+        assert!((metrics[&node.as_u64()].client_width - 100.).abs() < 0.01);
     }
 
     /// CSS Cascade 6 §3.5.4: an `@scope` with no `<scope-start>` is rooted at

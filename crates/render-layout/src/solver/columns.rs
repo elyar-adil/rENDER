@@ -252,7 +252,7 @@ impl Solver<'_> {
             .and_then(|index| self.fragments.get(index))
     }
 
-    fn fragment_is_out_of_flow(&self, id: FragmentId) -> bool {
+    pub(super) fn fragment_is_out_of_flow(&self, id: FragmentId) -> bool {
         self.fragment_ref(id)
             .is_some_and(|fragment| self.source_is_out_of_flow(fragment.source))
     }
@@ -333,6 +333,10 @@ impl Solver<'_> {
     /// Splits a box across the segments its children landed in, into one piece
     /// per segment. The first piece keeps the box's id, and the others are new
     /// fragments with the same style.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "fragment slicing keeps shared scrollbar metadata and containing edges coherent"
+    )]
     fn split_in_columns(
         &mut self,
         id: FragmentId,
@@ -354,6 +358,11 @@ impl Solver<'_> {
         let box_top = original.rect.origin.y - placement.top;
         let box_bottom = original.rect.bottom() - placement.top;
         let last = groups.len() - 1;
+        let original_gutter = self.scrollbar_gutters.get(&id).copied();
+        let original_padding_overlap = self.scrollbar_padding_overlap.remove(&id);
+        let flow_margins = self.scroll_flow_inline_margins.get(&id).copied();
+        let flow_bottom_margin = self.scroll_flow_block_end_margins.remove(&id);
+        let relative_offset = self.scroll_flow_relative_offsets.get(&id).copied();
         let mut pieces: Vec<(usize, FragmentId)> = Vec::with_capacity(groups.len());
         for (index, (segment_index, members)) in groups.iter().enumerate() {
             let segment = placement.segments[*segment_index];
@@ -425,6 +434,21 @@ impl Solver<'_> {
                 }
                 continue;
             };
+            if let Some(gutter) = original_gutter {
+                self.scrollbar_gutters.insert(piece, slice(&gutter));
+            }
+            if let Some(margins) = flow_margins {
+                self.scroll_flow_inline_margins.insert(piece, margins);
+            }
+            if is_last && let Some(margin) = flow_bottom_margin {
+                self.scroll_flow_block_end_margins.insert(piece, margin);
+            }
+            if let Some(offset) = relative_offset {
+                self.scroll_flow_relative_offsets.insert(piece, offset);
+            }
+            if is_last && let Some(overlap) = original_padding_overlap {
+                self.scrollbar_padding_overlap.insert(piece, overlap);
+            }
             if let Some(fragment) = self.fragment_mut(piece) {
                 fragment.rect = rect;
                 fragment.kind = FragmentKind::Box(piece_geometry);

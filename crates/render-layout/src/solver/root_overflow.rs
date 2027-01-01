@@ -7,9 +7,13 @@
 //! and negative/RTL scroll origins remain separate work.
 
 use super::{Solver, block, resolve};
-use crate::{FragmentId, FragmentKind, PhysicalSize};
-use render_css::properties::{Overflow, Position, TypedPropertyValue};
-use std::collections::BTreeSet;
+use crate::{
+    FragmentId, FragmentKind, PhysicalRect, PhysicalSize, ScrollAxisMode, ScrollportGeometry,
+};
+use render_css::properties::{
+    Overflow, Position, ScrollbarGutter, ScrollbarWidth, TypedPropertyValue,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Default)]
 struct Axes {
@@ -34,8 +38,58 @@ struct State {
 }
 
 impl Solver<'_> {
-    pub(super) fn root_scrollable_content_size(&self, root: FragmentId) -> PhysicalSize {
-        let mut size = self.options.viewport;
+    pub(super) fn viewport_with_root_gutter(&self) -> PhysicalRect {
+        let mut rect = self.initial_containing_rect;
+        let Some(style) = self
+            .dom
+            .children(self.dom.document())
+            .unwrap_or_default()
+            .iter()
+            .find_map(|&id| {
+                self.dom
+                    .node(id)
+                    .is_some_and(|node| matches!(node.kind(), render_dom::NodeKind::Element(_)))
+                    .then(|| self.styles.get(&id))
+                    .flatten()
+            })
+        else {
+            return rect;
+        };
+        let gutter = match style.typed("scrollbar-gutter") {
+            Some(TypedPropertyValue::ScrollbarGutter(gutter)) => *gutter,
+            _ => ScrollbarGutter::Auto,
+        };
+        if gutter == ScrollbarGutter::Auto
+            || style
+                .get("writing-mode")
+                .is_some_and(|value| !value.css_text().eq_ignore_ascii_case("horizontal-tb"))
+        {
+            return rect;
+        }
+        let thickness = match style.typed("scrollbar-width") {
+            Some(TypedPropertyValue::ScrollbarWidth(ScrollbarWidth::None)) => 0.0,
+            Some(TypedPropertyValue::ScrollbarWidth(ScrollbarWidth::Thin)) => {
+                self.options.scrollbar_metrics.thin
+            }
+            _ => self.options.scrollbar_metrics.normal,
+        };
+        // The viewport uses the platform's right edge regardless of root
+        // direction; both-edges also reserves its left edge.
+        let both = gutter == ScrollbarGutter::StableBothEdges;
+        let strip = (thickness * style.effective_zoom())
+            .max(0.0)
+            .min(rect.size.width / if both { 2.0 } else { 1.0 });
+        rect.origin.x += if both { strip } else { 0.0 };
+        rect.size.width -= strip * if both { 2.0 } else { 1.0 };
+        rect
+    }
+
+    pub(super) fn root_scrollable_content_size(
+        &self,
+        root: FragmentId,
+        ports: &BTreeMap<FragmentId, ScrollportGeometry>,
+    ) -> PhysicalSize {
+        let mut size = self.initial_containing_rect.size;
         size.width = size.width.max(0.0);
         size.height = size.height.max(0.0);
         // The solver records only actual overflow boxes; an inline span that
@@ -78,7 +132,7 @@ impl Solver<'_> {
             if !state.clips.x {
                 for edge in [fragment.rect.right(), margin.right()] {
                     if edge.is_finite() {
-                        size.width = size.width.max(edge);
+                        size.width = size.width.max(edge - self.initial_containing_rect.origin.x);
                     }
                 }
             }
@@ -90,6 +144,27 @@ impl Solver<'_> {
                 }
             }
 
+            if let Some(port) = ports.get(&id)
+                && port.x_mode == ScrollAxisMode::None
+                && port.y_mode == ScrollAxisMode::None
+                && let Some(visible) = port.paint_clip
+            {
+                // A pure clip's exposed descendant overflow is part of its
+                // contribution to the document extent, bounded by its actual
+                // paint edge. Ancestor clips still stop the document range.
+                let right = (port.clip.origin.x + port.scrollable.width).min(visible.right());
+                let bottom = (port.clip.origin.y + port.scrollable.height).min(visible.bottom());
+                if !state.clips.x {
+                    size.width = size
+                        .width
+                        .max(right - self.initial_containing_rect.origin.x);
+                }
+                if !state.clips.y {
+                    size.height = size
+                        .height
+                        .max(bottom - self.initial_containing_rect.origin.y);
+                }
+            }
             if let Some(source) = fragment.source {
                 let (x, y) = block::overflow_axes(style);
                 // CSS Overflow 3: when either value is not visible or clip,
@@ -100,8 +175,7 @@ impl Solver<'_> {
                     .any(|axis| !matches!(axis, Overflow::Visible | Overflow::Clip));
                 let clips_overflow =
                     overflow_boxes.contains(&id) && !self.overflow_is_propagated(source);
-                let paint_containment = matches!(style.and_then(|s| s.typed("contain")),
-                    Some(TypedPropertyValue::Contain(value)) if value.has_paint_containment());
+                let paint_containment = block::effective_containment(style).has_paint_containment();
                 state.clips = state.clips.union(Axes {
                     x: paint_containment || (clips_overflow && (both || x != Overflow::Visible)),
                     y: paint_containment || (clips_overflow && (both || y != Overflow::Visible)),

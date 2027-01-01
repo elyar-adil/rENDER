@@ -88,6 +88,8 @@ fn normalize_declarations(
         }
         let value = if is_intrinsic_size_member(&name) {
             canonical_intrinsic_declaration(&name, &value)
+        } else if is_scrollbar_declaration(&name) {
+            canonical_scrollbar_declaration(&name, &value)
         } else {
             value
         };
@@ -139,6 +141,21 @@ fn canonical_intrinsic_declaration(property: &str, text: &str) -> String {
             .collect::<Vec<_>>();
         return serialize_shorthand(property, &values).unwrap_or_else(|| text.to_owned());
     }
+    render_css::properties::parse_typed_property(property, text)
+        .and_then(Result::ok)
+        .map_or_else(|| text.to_owned(), |typed| typed.to_css())
+}
+
+fn is_scrollbar_declaration(property: &str) -> bool {
+    matches!(
+        property,
+        "scrollbar-gutter" | "scrollbar-width" | "overflow-clip-margin"
+    )
+}
+
+/// Canonical specified keyword order follows the actual typed grammar, not a
+/// textual substitution. CSS-wide keywords and pending `var()` keep their text.
+fn canonical_scrollbar_declaration(property: &str, text: &str) -> String {
     render_css::properties::parse_typed_property(property, text)
         .and_then(Result::ok)
         .map_or_else(|| text.to_owned(), |typed| typed.to_css())
@@ -620,6 +637,9 @@ impl JsRuntime {
             declarations.push((name, value, important));
             return self.write_inline_declarations(dom, node, &declarations);
         }
+        let canonical =
+            is_scrollbar_declaration(&name).then(|| canonical_scrollbar_declaration(&name, value));
+        let value = canonical.as_deref().unwrap_or(value);
         if let Some(existing) = declarations
             .iter_mut()
             .find(|(existing, _, _)| *existing == name)
@@ -793,6 +813,22 @@ impl JsRuntime {
             } else if let Some(value) = self.computed_intrinsic_dimension(dom, style, &property) {
                 return value;
             }
+        }
+        if property == "overflow-clip-margin"
+            && let Some(render_css::properties::TypedPropertyValue::OverflowClipMargin(value)) =
+                style.and_then(|style| style.typed(&property))
+            && length_has_independent_cssom_metrics(&value.offset)
+            && let Ok(length) = value
+                .offset
+                .resolve(&self.computed_length_context(dom, style))
+        {
+            let mut resolved = value.clone();
+            resolved.offset =
+                render_css::properties::LengthPercentage::Length(render_css::properties::Length {
+                    value: length,
+                    unit: render_css::properties::LengthUnit::Px,
+                });
+            return resolved.to_css();
         }
         self.lookup_computed_property(dom, node, pseudo, style, &property)
             .or_else(|| property_initial_values().get(&property).cloned())

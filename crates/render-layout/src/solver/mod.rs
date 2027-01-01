@@ -300,11 +300,39 @@ impl Default for LayoutLimits {
     }
 }
 
+/// CSS-pixel thickness selected by the embedder's scrollbar policy.
+/// A zero width denotes overlay scrollbars (no reserved gutter). The classic
+/// defaults are the renderer's UI policy, not a measurement of the host OS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarMetrics {
+    pub normal: f32,
+    pub thin: f32,
+}
+
+impl Default for ScrollbarMetrics {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            // The macOS browser defaults to overlay scrollbars. Embedders may
+            // supply classic metrics when the user's platform preference differs.
+            Self {
+                normal: 0.0,
+                thin: 0.0,
+            }
+        } else {
+            Self {
+                normal: 15.0,
+                thin: 10.0,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutOptions {
     pub viewport: PhysicalSize,
     pub root_font_size: f32,
     pub default_line_height: f32,
+    pub scrollbar_metrics: ScrollbarMetrics,
     pub limits: LayoutLimits,
 }
 
@@ -317,6 +345,7 @@ impl Default for LayoutOptions {
             },
             root_font_size: 16.0,
             default_line_height: 19.2,
+            scrollbar_metrics: ScrollbarMetrics::default(),
             limits: LayoutLimits::default(),
         }
     }
@@ -334,6 +363,7 @@ pub enum LayoutDiagnosticCode {
     IntrinsicSizingNotImplemented,
     FormattingContextNotImplemented,
     PositioningNotImplemented,
+    ScrollbarFeedbackLimit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,6 +493,15 @@ fn intrinsic_sizing_observation_enabled() -> bool {
     std::env::var_os("RENDER_STAGE_TIMING").is_some()
 }
 
+/// Only auto-axis occupancy that is supported by actual solved overflow is
+/// carried forward; forced and stable gutters are handled in the box solver.
+/// Monotonic within one layout, reset on every independent layout/style pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollbarAxes {
+    x: bool,
+    y: bool,
+}
+
 fn run_reference_layout(
     dom: &Dom,
     formatting: &FormattingTree,
@@ -471,6 +510,93 @@ fn run_reference_layout(
     text_measurer: &dyn TextMeasurer,
     images: Option<&dyn ImageResourceProvider>,
     containers: Option<&ContainerContext>,
+) -> LayoutOutput {
+    // An added vertical bar can make an inline axis overflow, and vice versa.
+    // Nested containers may need another pass. Bounds keep hostile pages from
+    // triggering unbounded full-layout feedback; ordinary pages exit after
+    // their single solved pass, and overlay policies never repeat layout.
+    const MAX_PASSES: usize = 4;
+    // The layout precision may be finer than a physical CSS pixel; skip only
+    // negligible float error, not a genuinely narrow range.
+    const EPSILON: f32 = 1.0 / 64.0;
+    let mut solved = BTreeMap::<FormattingNodeId, ScrollbarAxes>::new();
+    for pass in 0..MAX_PASSES {
+        let mut output = run_reference_layout_once(
+            dom,
+            formatting,
+            styles,
+            options,
+            text_measurer,
+            images,
+            containers,
+            &solved,
+        );
+        if options.scrollbar_metrics.normal <= 0.0 && options.scrollbar_metrics.thin <= 0.0 {
+            return output;
+        }
+        let mut changed = false;
+        for (fragment_id, port) in output.fragments.scrollports() {
+            if port.overflow_propagated {
+                continue;
+            }
+            let Some(fragment) = output.fragments.get(fragment_id) else {
+                continue;
+            };
+            let Some(node) = formatting.get(fragment.formatting_node) else {
+                continue;
+            };
+            if !matches!(
+                node.kind,
+                FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. }
+            ) {
+                continue;
+            }
+            let style = node.style_source.and_then(|source| styles.get(&source));
+            let Some(rules) = block::scrollbar_rules(style, options.scrollbar_metrics) else {
+                continue;
+            };
+            let x = rules.x == Overflow::Auto
+                && port.gutter.vertical() == 0.0
+                && port.scrollable.width > port.clip.size.width + EPSILON;
+            let y = rules.y == Overflow::Auto
+                && port.gutter.horizontal() == 0.0
+                && port.scrollable.height > port.clip.size.height + EPSILON;
+            if x || y {
+                let axes = solved.entry(fragment.formatting_node).or_default();
+                changed |= (x && !axes.x) || (y && !axes.y);
+                axes.x |= x;
+                axes.y |= y;
+            }
+        }
+        if !changed {
+            return output;
+        }
+        if pass + 1 == MAX_PASSES {
+            output.diagnostics.push(LayoutDiagnostic {
+                node: None,
+                code: LayoutDiagnosticCode::ScrollbarFeedbackLimit,
+                message: "classic auto-scrollbar layout did not settle within four passes"
+                    .to_owned(),
+            });
+            return output;
+        }
+    }
+    unreachable!("bounded layout loop returns its last output")
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the one-pass solver receives the same document inputs plus sparse solved scrollbar axes"
+)]
+fn run_reference_layout_once(
+    dom: &Dom,
+    formatting: &FormattingTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    options: LayoutOptions,
+    text_measurer: &dyn TextMeasurer,
+    images: Option<&dyn ImageResourceProvider>,
+    containers: Option<&ContainerContext>,
+    solved_scrollbars: &BTreeMap<FormattingNodeId, ScrollbarAxes>,
 ) -> LayoutOutput {
     let mut solver = Solver {
         dom,
@@ -499,17 +625,29 @@ fn run_reference_layout(
         inline_advances: RefCell::new(HashMap::new()),
         sticky_boxes: Vec::new(),
         clipping_boxes: Vec::new(),
+        scrollbar_gutters: BTreeMap::new(),
+        scrollbar_padding_overlap: BTreeMap::new(),
+        scroll_flow_inline_margins: BTreeMap::new(),
+        scroll_flow_block_end_margins: BTreeMap::new(),
+        scroll_flow_relative_offsets: BTreeMap::new(),
+        solved_scrollbars,
         fixed_positioning_containing: None,
         fixed_relocations: BTreeMap::new(),
         fixed_containing_fragments: BTreeSet::new(),
         initial_containing_rtl: false,
+        initial_containing_rect: PhysicalRect::new(
+            0.0,
+            0.0,
+            options.viewport.width.max(0.0),
+            options.viewport.height.max(0.0),
+        ),
     };
-    let viewport_rect = PhysicalRect::new(
-        0.0,
-        0.0,
-        options.viewport.width.max(0.0),
-        options.viewport.height.max(0.0),
-    );
+    // CSS Overflow 4: the root scrollbar-gutter propagates to the viewport,
+    // never the root element's own padding. The viewport UI remains overlay
+    // under the desktop/headless policy, but explicit classic stable space
+    // shortens the initial containing block just as an always-reserved strip.
+    let viewport_rect = solver.viewport_with_root_gutter();
+    solver.initial_containing_rect = viewport_rect;
     let root = solver
         .allocate_fragment(
             formatting.root(),
@@ -572,7 +710,7 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
         );
     }
     solver.report_intrinsic_sizing_refusals();
-    let scrollable_content_size = solver.root_scrollable_content_size(root);
+    let scrollable_content_size = solver.root_scrollable_content_size(root, &clips);
     let document_element = solver
         .dom
         .children(solver.dom.document())
@@ -592,6 +730,7 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
         scrollable_content_size,
         document_element,
     )
+    .with_viewport_scrollport_size(solver.initial_containing_rect.size)
     .with_sticky_constraints(sticky)
     .with_scrollports(clips);
     LayoutOutput {
@@ -665,6 +804,24 @@ struct Solver<'a> {
     /// declaration from. Like the sticky boxes, the geometry is resolved once
     /// the tree is finished.
     clipping_boxes: Vec<(FragmentId, Option<NodeId>)>,
+    /// Sparse reservation: don't grow every document fragment by four floats
+    /// when only a few scroll containers actually occupy a gutter.
+    scrollbar_gutters: BTreeMap<FragmentId, EdgeSizes>,
+    // Only tiny scrollports whose horizontal gutter extends into authored
+    // padding need this correction to retain the true scroll overflow extent.
+    scrollbar_padding_overlap: BTreeMap<FragmentId, f32>,
+    // Over-constrained CSS block equations change used margins, but the flow
+    // overflow contribution still uses the resolved authored inline margins.
+    // Only changed negative corrections need storage.
+    scroll_flow_inline_margins: BTreeMap<FragmentId, (f32, f32)>,
+    // A child's last in-flow margin may collapse through an auto-height
+    // parent. Use the actual collapsed group, not the parent's standalone
+    // authored bottom margin, for its scrollable flow contribution.
+    scroll_flow_block_end_margins: BTreeMap<FragmentId, f32>,
+    // Relative offsets affect paint/border overflow, not normal-flow padding.
+    scroll_flow_relative_offsets: BTreeMap<FragmentId, PhysicalPoint>,
+    /// Sparse previous solved overflow information used only for this pass.
+    solved_scrollbars: &'a BTreeMap<FormattingNodeId, ScrollbarAxes>,
     /// The padding box of the nearest ancestor that establishes a fixed
     /// positioning containing block (CSS Position 3 §2.1). `None` means the
     /// viewport is the containing block. Store its used direction and actual
@@ -680,6 +837,7 @@ struct Solver<'a> {
     /// The initial containing block's direction, which is the root element's
     /// used `direction` (CSS 2 §10.1).
     initial_containing_rtl: bool,
+    initial_containing_rect: PhysicalRect,
 }
 
 #[derive(Clone, Copy)]
@@ -1232,12 +1390,21 @@ impl Solver<'_> {
             if let FragmentKind::Box(geometry) = &fragment.kind
                 && self.is_scroll_container(fragment)
             {
-                let padding = geometry.padding_rect();
-                return (Some(fragment.id), padding.origin, padding.size);
+                let gutter = self
+                    .scrollbar_gutters
+                    .get(&fragment.id)
+                    .copied()
+                    .unwrap_or_default();
+                let client = geometry.client_rect(gutter);
+                return (Some(fragment.id), client.origin, client.size);
             }
             current = parent;
         }
-        (None, PhysicalPoint::default(), self.options.viewport)
+        (
+            None,
+            self.initial_containing_rect.origin,
+            self.initial_containing_rect.size,
+        )
     }
 
     /// CSS Overflow 3: a scroll container is a box whose `overflow` is other
@@ -1265,7 +1432,7 @@ impl Solver<'_> {
     /// body's own padding box.
     fn overflow_is_propagated(&self, source: NodeId) -> bool {
         use render_css::container::ContainerType;
-        use render_css::properties::{ContentVisibility, Display, DisplayBox, TypedPropertyValue};
+        use render_css::properties::{Display, DisplayBox, TypedPropertyValue};
         use render_dom::Namespace;
         let Some(parent) = self.dom.parent(source) else {
             return false;
@@ -1306,14 +1473,8 @@ impl Solver<'_> {
         // containment is active on either HTML element.
         let contained = |node| {
             let style = self.styles.get(&node);
-            !block::declared_containment(style).is_none()
+            !block::effective_containment(style).is_none()
                 || style.is_some_and(|s| ContainerType::from_style(s) != ContainerType::Normal)
-                || matches!(
-                    style.and_then(|s| s.typed("content-visibility")),
-                    Some(TypedPropertyValue::ContentVisibility(
-                        ContentVisibility::Auto | ContentVisibility::Hidden
-                    ))
-                )
         };
         if first_body != Some(source) || contained(parent) || contained(source) {
             return false;
@@ -1382,9 +1543,8 @@ impl Solver<'_> {
     /// One walk resolves all of them, because a nested scrollport's content is
     /// clipped by that scrollport and so must not count towards an outer one's
     /// range: each box only collects the content of the boxes between it and the
-    /// nearest clipping descendant. The reach of a box is the end direction only,
-    /// since overflow past the start edge is clipped away rather than scrollable
-    /// to.
+    /// nearest clipping descendant. Reach extends in its logical inline-end
+    /// and physical block-end directions; start overflow is clipped away.
     fn scrollport_modes(&self) -> BTreeMap<FragmentId, ScrollportMode> {
         use render_css::properties::Overflow;
         self.clipping_boxes
@@ -1405,7 +1565,9 @@ impl Solver<'_> {
                     _ => ScrollAxisMode::None,
                 };
                 let clips_content = !propagated
-                    && (cross_normalizes || (x != Overflow::Visible && y != Overflow::Visible));
+                    && (cross_normalizes
+                        || (x != Overflow::Visible && y != Overflow::Visible)
+                        || block::effective_containment(style).has_paint_containment());
                 block::overflow_clip_mode(style).map(|mode| {
                     (
                         *fragment,
@@ -1422,21 +1584,99 @@ impl Solver<'_> {
             .collect()
     }
 
+    /// Resolve actual overflow clip edges from the same used geometry as
+    /// layout/CSSOM. A scroll container may shrink its padding clip, but
+    /// cannot expand it beyond the scrollport; border-box is ignored there.
+    fn adjusted_overflow_paint_clips(
+        &mut self,
+        modes: &BTreeMap<FragmentId, ScrollportMode>,
+    ) -> BTreeMap<FragmentId, PhysicalRect> {
+        use render_css::properties::{OverflowClipMarginBox, TypedPropertyValue};
+        let mut clips = BTreeMap::new();
+        for (&id, mode) in modes {
+            if !mode.clips_content || mode.overflow_propagated {
+                continue;
+            }
+            let Some(fragment) = self.fragments.get(id.as_u32() as usize) else {
+                continue;
+            };
+            let FragmentKind::Box(geometry) = &fragment.kind else {
+                continue;
+            };
+            let Some(source) = fragment.source else {
+                continue;
+            };
+            let Some(TypedPropertyValue::OverflowClipMargin(value)) = self
+                .fragment_style(id)
+                .filter(|style| style.specified("overflow-clip-margin"))
+                .and_then(|style| style.typed("overflow-clip-margin"))
+            else {
+                continue;
+            };
+            let scroll_container =
+                mode.x_mode != ScrollAxisMode::None || mode.y_mode != ScrollAxisMode::None;
+            if scroll_container && value.visual_box == OverflowClipMarginBox::BorderBox {
+                continue;
+            }
+            let gutter = self.scrollbar_gutters.get(&id).copied().unwrap_or_default();
+            let viewport = geometry.client_rect(gutter);
+            let reference = match value.visual_box {
+                OverflowClipMarginBox::ContentBox => geometry.content_rect,
+                OverflowClipMarginBox::PaddingBox => viewport,
+                OverflowClipMarginBox::BorderBox => geometry.border_rect(),
+            };
+            let offset = value.offset.clone();
+            let offset = self.resolve_length(&offset, 0.0, Some(source), "overflow-clip-margin");
+            let mut left = reference.origin.x - offset;
+            let mut top = reference.origin.y - offset;
+            let mut right = reference.right() + offset;
+            let mut bottom = reference.bottom() + offset;
+            if scroll_container {
+                left = left.max(viewport.origin.x);
+                top = top.max(viewport.origin.y);
+                right = right.min(viewport.right());
+                bottom = bottom.min(viewport.bottom());
+            }
+            clips.insert(
+                id,
+                PhysicalRect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0)),
+            );
+        }
+        clips
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single traversal keeps nested reachable overflow and padding accounting consistent"
+    )]
     fn scrollport_geometries(
         &mut self,
         root: FragmentId,
     ) -> BTreeMap<FragmentId, ScrollportGeometry> {
+        struct OpenScrollport {
+            id: FragmentId,
+            clip: PhysicalRect,
+            extent: PhysicalSize,
+            end_padding: f32,
+            bottom_padding: f32,
+            rtl: bool,
+            ancestor_reachable: usize,
+            expanded_clip: Option<PhysicalRect>,
+        }
         let mut result = BTreeMap::new();
         if self.clipping_boxes.is_empty() {
             return result;
         }
         let modes = self.scrollport_modes();
+        let adjusted_clips = self.adjusted_overflow_paint_clips(&modes);
         // Each scrollport still open, with the content it can reach so far.
-        let mut open: Vec<(FragmentId, PhysicalRect, PhysicalSize)> = Vec::new();
+        // Include the end-side authored padding beyond overflowing contents,
+        // but not reserved scrollbar strips. RTL overflow extends leftward.
+        let mut open = Vec::<OpenScrollport>::new();
         // (fragment, next child, scrollports open before this box, first
-        // scrollport this box's content counts towards).
-        let mut stack = vec![(root, 0_usize, 0_usize, 0_usize)];
-        while let Some((id, next, base, reachable)) = stack.pop() {
+        // scrollport this box's content counts towards, direct parent).
+        let mut stack = vec![(root, 0_usize, 0_usize, 0_usize, None)];
+        while let Some((id, next, base, reachable, parent)) = stack.pop() {
             let Some(fragment) = self.fragments.get(id.as_u32() as usize) else {
                 continue;
             };
@@ -1451,28 +1691,105 @@ impl Solver<'_> {
                 // the margin rect alone would erase part of its border-box
                 // overflow (an empty 350px block in a 196px scrollport then
                 // falsely had no horizontal scrolling range).
-                let (right, bottom) = match &fragment.kind {
+                let (left, right, bottom) = match &fragment.kind {
                     FragmentKind::Box(geometry) => {
                         let margin = geometry.margin_rect();
                         let border = geometry.border_rect();
+                        let margin_bottom = self
+                            .scroll_flow_block_end_margins
+                            .get(&id)
+                            .map_or(margin.bottom(), |collapsed| border.bottom() + collapsed);
+                        let authored_inline = self.scroll_flow_inline_margins.get(&id).copied();
+                        let (margin_left, margin_right) = authored_inline
+                            .map_or((margin.origin.x, margin.right()), |(left, right)| {
+                                (border.origin.x - left, border.right() + right)
+                            });
                         if border.size.width > 0.0 && border.size.height > 0.0 {
                             (
-                                margin.right().max(border.right()),
-                                margin.bottom().max(border.bottom()),
+                                margin_left.min(border.origin.x),
+                                margin_right.max(border.right()),
+                                margin_bottom.max(border.bottom()),
                             )
                         } else {
                             // A zero-area border box does not extend scrollable
                             // overflow; keep the existing margin-area handling.
-                            (margin.right(), margin.bottom())
+                            (margin_left, margin_right, margin_bottom)
                         }
                     }
-                    FragmentKind::Text(_) => (fragment.rect.right(), fragment.rect.bottom()),
+                    FragmentKind::Text(_) => (
+                        fragment.rect.origin.x,
+                        fragment.rect.right(),
+                        fragment.rect.bottom(),
+                    ),
+                };
+                // Trailing scrollport padding follows the direct child's
+                // normal-flow margin area. An overflowing descendant's visual
+                // border (including a relative/absolute offset) contributes
+                // separately, without repeating the ancestor's padding.
+                let needs_flow_padding = open.last().is_some_and(|entry| {
+                    parent == Some(entry.id)
+                        && (entry.end_padding > 0.0 || entry.bottom_padding > 0.0)
+                });
+                let flow = if !needs_flow_padding || self.fragment_is_out_of_flow(id) {
+                    None
+                } else {
+                    Some(match &fragment.kind {
+                        FragmentKind::Box(geometry) => {
+                            let border = geometry.border_rect();
+                            let (left_margin, right_margin) = self
+                                .scroll_flow_inline_margins
+                                .get(&id)
+                                .copied()
+                                .unwrap_or((geometry.margin.left, geometry.margin.right));
+                            let offset = self
+                                .scroll_flow_relative_offsets
+                                .get(&id)
+                                .copied()
+                                .unwrap_or_default();
+                            (
+                                border.origin.x - left_margin - offset.x,
+                                border.right() + right_margin - offset.x,
+                                border.bottom()
+                                    + self
+                                        .scroll_flow_block_end_margins
+                                        .get(&id)
+                                        .copied()
+                                        .unwrap_or(geometry.margin.bottom)
+                                    - offset.y,
+                            )
+                        }
+                        FragmentKind::Text(_) => (left, right, bottom),
+                    })
                 };
                 // Past the nearest enclosing scrollport this content is
                 // unreachable from further out: an inner scrollport clips it.
                 for entry in open.iter_mut().skip(reachable) {
-                    entry.2.width = entry.2.width.max(right - entry.1.origin.x);
-                    entry.2.height = entry.2.height.max(bottom - entry.1.origin.y);
+                    let inline_extent = if entry.rtl {
+                        entry.clip.right() - left
+                    } else {
+                        right - entry.clip.origin.x
+                    };
+                    entry.extent.width = entry.extent.width.max(inline_extent);
+                    entry.extent.height = entry.extent.height.max(bottom - entry.clip.origin.y);
+                    if parent == Some(entry.id)
+                        && let Some((flow_left, flow_right, flow_bottom)) = flow
+                    {
+                        let flow_inline = if entry.rtl {
+                            entry.clip.right() - flow_left
+                        } else {
+                            flow_right - entry.clip.origin.x
+                        };
+                        if entry.end_padding > 0.0 {
+                            entry.extent.width =
+                                entry.extent.width.max(flow_inline + entry.end_padding);
+                        }
+                        if entry.bottom_padding > 0.0 {
+                            entry.extent.height = entry
+                                .extent
+                                .height
+                                .max(flow_bottom - entry.clip.origin.y + entry.bottom_padding);
+                        }
+                    }
                 }
                 if let Some(ScrollportMode {
                     mode,
@@ -1482,9 +1799,25 @@ impl Solver<'_> {
                     overflow_propagated,
                 }) = modes.get(&id).copied()
                 {
-                    let clip = match &fragment.kind {
-                        FragmentKind::Box(geometry) => geometry.padding_rect(),
-                        FragmentKind::Text(_) => fragment.rect,
+                    let gutter = self.scrollbar_gutters.get(&id).copied().unwrap_or_default();
+                    let rtl = resolve::is_rtl(self.fragment_style(id));
+                    let (clip, end_padding, bottom_padding) = match &fragment.kind {
+                        FragmentKind::Box(geometry) => (
+                            geometry.client_rect(gutter),
+                            if rtl {
+                                (geometry.padding.left - gutter.left).max(0.0)
+                            } else {
+                                (geometry.padding.right - gutter.right).max(0.0)
+                            },
+                            (geometry.padding.bottom - gutter.bottom
+                                + self
+                                    .scrollbar_padding_overlap
+                                    .get(&id)
+                                    .copied()
+                                    .unwrap_or(0.0))
+                            .max(0.0),
+                        ),
+                        FragmentKind::Text(_) => (fragment.rect, 0.0, 0.0),
                     };
                     result.insert(
                         id,
@@ -1494,11 +1827,35 @@ impl Solver<'_> {
                             y_mode,
                             clips_content,
                             overflow_propagated,
+                            gutter,
                             clip,
+                            paint_clip: adjusted_clips.get(&id).copied(),
                             scrollable: clip.size,
                         },
                     );
-                    open.push((id, clip, clip.size));
+                    open.push(OpenScrollport {
+                        id,
+                        clip,
+                        extent: clip.size,
+                        // Non-scroll clips expose visual overflow, not a
+                        // trailing normal-flow scrolling area on that axis.
+                        end_padding: if x_mode == ScrollAxisMode::None {
+                            0.0
+                        } else {
+                            end_padding
+                        },
+                        bottom_padding: if y_mode == ScrollAxisMode::None {
+                            0.0
+                        } else {
+                            bottom_padding
+                        },
+                        rtl,
+                        ancestor_reachable: reachable,
+                        expanded_clip: (x_mode == ScrollAxisMode::None
+                            && y_mode == ScrollAxisMode::None)
+                            .then(|| adjusted_clips.get(&id).copied())
+                            .flatten(),
+                    });
                 }
             }
             // A box that clips its own content keeps that content to itself.
@@ -1511,14 +1868,40 @@ impl Solver<'_> {
                 // One child per visit, and a frame to come back on afterwards so
                 // that the last child still closes this box's scrollport.
                 if next < fragment.children.len() {
-                    stack.push((id, next + 1, base, reachable));
+                    stack.push((id, next + 1, base, reachable, parent));
                 }
-                stack.push((fragment.children[next], 0, open.len(), child_reachable));
+                stack.push((
+                    fragment.children[next],
+                    0,
+                    open.len(),
+                    child_reachable,
+                    Some(id),
+                ));
             } else {
                 while open.len() > base {
-                    let (closed, _, scrollable) = open.pop().expect("length is checked");
-                    if let Some(entry) = result.get_mut(&closed) {
-                        entry.scrollable = scrollable;
+                    let closed = open.pop().expect("length is checked");
+                    if let Some(entry) = result.get_mut(&closed.id) {
+                        entry.scrollable = closed.extent;
+                    }
+                    // Non-scroll clipping may expose a bounded part of
+                    // descendant overflow beyond its padding edge. Feed only
+                    // that visible intersection, not the hidden full extent,
+                    // to reachable enclosing scrollports.
+                    if let Some(visible) = closed.expanded_clip {
+                        let end = (closed.clip.origin.x + closed.extent.width).min(visible.right());
+                        let start =
+                            (closed.clip.right() - closed.extent.width).max(visible.origin.x);
+                        let bottom =
+                            (closed.clip.origin.y + closed.extent.height).min(visible.bottom());
+                        for ancestor in open.iter_mut().skip(closed.ancestor_reachable) {
+                            ancestor.extent.width = ancestor.extent.width.max(if ancestor.rtl {
+                                ancestor.clip.right() - start
+                            } else {
+                                end - ancestor.clip.origin.x
+                            });
+                            ancestor.extent.height =
+                                ancestor.extent.height.max(bottom - ancestor.clip.origin.y);
+                        }
                     }
                 }
             }

@@ -570,43 +570,69 @@ fn a_sticky_box_in_a_nested_scroll_container_is_constrained_by_its_padding_box()
     // CSS Positioned Layout 4 §4.1: the box is constrained by its nearest
     // scrollport, the padding box of its nearest scroll container. Here that is
     // the 400x300 scroller placed at (30, 20), not the 600px-high page viewport.
-    let (output, _, layout) = pipeline(
-        "<!doctype html><body><div id='scroller'>\
+    // Preserve the original overlay constraint and check the classic track
+    // separately: actual Chrome reports 385px client width for this 400px box.
+    for (metrics, expected_width) in [
+        (
+            crate::ScrollbarMetrics {
+                normal: 0.0,
+                thin: 0.0,
+            },
+            400.0,
+        ),
+        (
+            crate::ScrollbarMetrics {
+                normal: 15.0,
+                thin: 10.0,
+            },
+            385.0,
+        ),
+    ] {
+        let (output, _, layout) = super::tests::pipeline_with_options(
+            "<!doctype html><body><div id='scroller'>\
            <div id='bar'>header</div><div id='rest'>body</div></div></body>",
-        &format!(
-            "{RESET} #scroller {{ overflow: auto; width: 400px; height: 300px; \
+            &format!(
+                "{RESET} #scroller {{ overflow: auto; width: 400px; height: 300px; \
                margin-top: 20px; margin-left: 30px }}\
              #bar {{ position: sticky; top: 0; height: 50px }} #rest {{ height: 900px }}"
-        ),
-        800.0,
-    );
-    let dom = &output.dom;
-    let bar = constraint(&layout, find(dom, "#bar"));
-    assert!(near(bar.scrollport.width, 400.0), "{bar:?}");
-    assert!(near(bar.scrollport.height, 300.0), "{bar:?}");
-    assert!(near(bar.scrollport_origin.x, 30.0), "{bar:?}");
-    assert!(near(bar.scrollport_origin.y, 20.0), "{bar:?}");
-    // The scrollport belongs to the scroller, so its offset - not the page's -
-    // is the one that moves the box.
-    let scroller = fragment(&layout, find(dom, "#scroller")).id;
-    assert_eq!(bar.scroll_container, Some(scroller), "{bar:?}");
-    // The box's containing block is the scroller's content box, so the box is
-    // pinned to the top of what the scroller shows.
-    assert!(near(bar.containing_block.origin.y, 20.0), "{bar:?}");
-    // With the scroller scrolled to 100 it shows the document from y=120 down,
-    // and the box is pinned there. The scroll offset is the scroller's own.
-    let view = sticky_view_rect(&bar, scrolled(0.0, 100.0));
-    assert!(near(view.origin.y, 120.0), "{view:?}");
-    assert!(
-        near(painted(&bar, scrolled(0.0, 100.0)).origin.y, 120.0),
-        "{bar:?}"
-    );
-    // Once the scroller has moved past the box's containing block, the box
-    // scrolls away with it rather than staying pinned.
-    assert!(
-        near(painted(&bar, scrolled(0.0, 1000.0)).origin.y, 20.0),
-        "{bar:?}"
-    );
+            ),
+            crate::LayoutOptions {
+                viewport: crate::PhysicalSize {
+                    width: 800.0,
+                    height: 600.0,
+                },
+                scrollbar_metrics: metrics,
+                ..crate::LayoutOptions::default()
+            },
+        );
+        let dom = &output.dom;
+        let bar = constraint(&layout, find(dom, "#bar"));
+        assert!(near(bar.scrollport.width, expected_width), "{bar:?}");
+        assert!(near(bar.scrollport.height, 300.0), "{bar:?}");
+        assert!(near(bar.scrollport_origin.x, 30.0), "{bar:?}");
+        assert!(near(bar.scrollport_origin.y, 20.0), "{bar:?}");
+        // The scrollport belongs to the scroller, so its offset - not the page's -
+        // is the one that moves the box.
+        let scroller = fragment(&layout, find(dom, "#scroller")).id;
+        assert_eq!(bar.scroll_container, Some(scroller), "{bar:?}");
+        // The box's containing block is the scroller's content box, so the box is
+        // pinned to the top of what the scroller shows.
+        assert!(near(bar.containing_block.origin.y, 20.0), "{bar:?}");
+        // With the scroller scrolled to 100 it shows the document from y=120 down,
+        // and the box is pinned there. The scroll offset is the scroller's own.
+        let view = sticky_view_rect(&bar, scrolled(0.0, 100.0));
+        assert!(near(view.origin.y, 120.0), "{view:?}");
+        assert!(
+            near(painted(&bar, scrolled(0.0, 100.0)).origin.y, 120.0),
+            "{bar:?}"
+        );
+        // Once the scroller has moved past the box's containing block, the box
+        // scrolls away with it rather than staying pinned.
+        assert!(
+            near(painted(&bar, scrolled(0.0, 1000.0)).origin.y, 20.0),
+            "{bar:?}"
+        );
+    }
 }
 
 #[test]

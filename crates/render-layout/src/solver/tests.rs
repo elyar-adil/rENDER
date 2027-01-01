@@ -27,6 +27,28 @@ pub(super) fn pipeline(
     std::collections::BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle>,
     crate::solver::LayoutOutput,
 ) {
+    pipeline_with_options(
+        html,
+        css,
+        LayoutOptions {
+            viewport: crate::PhysicalSize {
+                width,
+                height: 600.0,
+            },
+            ..LayoutOptions::default()
+        },
+    )
+}
+
+pub(super) fn pipeline_with_options(
+    html: &str,
+    css: &str,
+    options: LayoutOptions,
+) -> (
+    render_html::ParseOutput,
+    std::collections::BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle>,
+    crate::solver::LayoutOutput,
+) {
     let output = parse_document(html);
     let sheet = parse_stylesheet(css);
     let styles = compute_document_styles(
@@ -44,13 +66,7 @@ pub(super) fn pipeline(
         &output.dom,
         &formatting,
         &styles,
-        LayoutOptions {
-            viewport: crate::PhysicalSize {
-                width,
-                height: 600.0,
-            },
-            ..LayoutOptions::default()
-        },
+        options,
         &SimpleTextMeasurer,
     );
     (output, styles, layout)

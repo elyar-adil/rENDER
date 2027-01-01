@@ -155,6 +155,7 @@ pub enum FilterOperation {
     Blur(f32),
     Brightness(f32),
     Grayscale(f32),
+    Invert(f32),
     Saturate(f32),
     DropShadow {
         offset_x: f32,
@@ -757,6 +758,7 @@ fn scaled_filter(filter: &FilterEffect, scale: f32) -> FilterEffect {
                 },
                 FilterOperation::Brightness(value) => FilterOperation::Brightness(value),
                 FilterOperation::Grayscale(value) => FilterOperation::Grayscale(value),
+                FilterOperation::Invert(value) => FilterOperation::Invert(value),
                 FilterOperation::Saturate(value) => FilterOperation::Saturate(value),
             })
             .collect(),
@@ -1529,8 +1531,16 @@ impl<'a> Builder<'a> {
                 let mut clip_geometry = (*geometry).clone();
                 clip_geometry.content_rect =
                     self.recovered_content_rect(fragment, geometry, Some(style));
-                if let Some(shape) = overflow_clip_shape(&clip_geometry, style, overflow_propagated)
-                {
+                let gutter = fragments
+                    .scrollport(id)
+                    .map_or_else(Default::default, |port| port.gutter);
+                if let Some(shape) = overflow_clip_shape(
+                    &clip_geometry,
+                    style,
+                    overflow_propagated,
+                    gutter,
+                    fragments.scrollport(id).and_then(|port| port.paint_clip),
+                ) {
                     let rect = clip_shape_rect(shape);
                     self.push(
                         fragment,
@@ -1656,6 +1666,15 @@ impl<'a> Builder<'a> {
                 DisplayCommand::PopClip,
             );
         }
+        // A classic scrollbar belongs to the scrolling box, not its
+        // translated content. Paint after the overflow clip closes, but
+        // inside its enclosing transform/opacity/filter/clip-path group.
+        if !hidden
+            && owns_box
+            && let Some(style) = style
+        {
+            self.paint_inner_scrollbars(fragment, style, coordinate_space);
+        }
         if let Some(shape) = clip_path {
             self.push(
                 fragment,
@@ -1674,6 +1693,165 @@ impl<'a> Builder<'a> {
         }
         if sticky.is_some() {
             self.push_scope(fragment, coordinate_space, DisplayCommand::PopSticky);
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the scrollbar axes, corner and their shared paint geometry are resolved together"
+    )]
+    fn paint_inner_scrollbars(
+        &mut self,
+        fragment: &Fragment,
+        style: &ComputedStyle,
+        coordinate_space: PaintCoordinateSpace,
+    ) {
+        use crate::layout::ScrollAxisMode;
+        use render_css::properties::ScrollbarColor;
+        let Some(port) = self.fragments.scrollport(fragment.id).copied() else {
+            return;
+        };
+        if port.overflow_propagated
+            || (port.gutter.horizontal() == 0.0 && port.gutter.vertical() == 0.0)
+        {
+            return;
+        }
+        let forced = |name| {
+            matches!(
+                style.typed(name),
+                Some(TypedPropertyValue::Overflow(Overflow::Scroll))
+            )
+        };
+        let active_x = port.gutter.bottom > 0.0
+            && port.x_mode == ScrollAxisMode::User
+            && (forced("overflow-x") || port.scrollable.width > port.clip.size.width);
+        let active_y = port.gutter.horizontal() > 0.0
+            && port.y_mode == ScrollAxisMode::User
+            && (forced("overflow-y") || port.scrollable.height > port.clip.size.height);
+        if !active_x && !active_y {
+            // Stable but inactive space is painted as ordinary box padding.
+            return;
+        }
+        let palette = self.palette_for(Some(style));
+        let current = self.current_color(Some(style));
+        let (thumb_color, track_color) = match style.typed("scrollbar-color") {
+            Some(TypedPropertyValue::ScrollbarColor(ScrollbarColor::Colors(thumb, track))) => (
+                palette.resolve(thumb.clone(), current),
+                palette.resolve(track.clone(), current),
+            ),
+            _ if palette.dark => (Color::rgb(160, 160, 160), Color::rgb(44, 44, 44)),
+            _ => (Color::rgb(139, 139, 139), Color::rgb(252, 252, 252)),
+        };
+        let rtl = style
+            .get("direction")
+            .is_some_and(|value| value.css_text().eq_ignore_ascii_case("rtl"));
+        let vertical_width = if rtl {
+            port.gutter.left
+        } else {
+            port.gutter.right
+        };
+        let vertical_x = if rtl {
+            port.clip.origin.x - vertical_width
+        } else {
+            port.clip.right()
+        };
+        let horizontal_y = port.clip.bottom();
+        let offsets = fragment
+            .source
+            .and_then(|source| self.element_scroll_offsets.get(&source))
+            .copied()
+            .unwrap_or_default();
+        let solid = |builder: &mut Self, rect: PhysicalRect, color: Color| {
+            if rect.size.width > 0.0 && rect.size.height > 0.0 && color.alpha > 0 {
+                builder.push(
+                    fragment,
+                    PaintPhase::Content,
+                    rect,
+                    coordinate_space,
+                    DisplayCommand::SolidRect { rect, color },
+                );
+            }
+        };
+        let paint_axis = |builder: &mut Self,
+                          rect: PhysicalRect,
+                          horizontal: bool,
+                          extent: f32,
+                          client: f32,
+                          offset: f32| {
+            solid(builder, rect, track_color);
+            // The UA may choose scrollbar appearance. Use the actual range:
+            // leave a forced empty track inactive rather than invent motion.
+            if extent <= client || client <= 0.0 {
+                return;
+            }
+            let (length, breadth) = if horizontal {
+                (rect.size.width, rect.size.height)
+            } else {
+                (rect.size.height, rect.size.width)
+            };
+            let inset = (breadth * 0.2).min(2.0);
+            let available = (length - 2.0 * inset).max(0.0);
+            let thumb_length = (available * client / extent)
+                .max((2.0 * breadth).min(available))
+                .min(available);
+            let position =
+                inset + (available - thumb_length) * (offset / (extent - client)).clamp(0.0, 1.0);
+            let thumb = if horizontal {
+                PhysicalRect::new(
+                    rect.origin.x + position,
+                    rect.origin.y + inset,
+                    thumb_length,
+                    (breadth - 2.0 * inset).max(0.0),
+                )
+            } else {
+                PhysicalRect::new(
+                    rect.origin.x + inset,
+                    rect.origin.y + position,
+                    (breadth - 2.0 * inset).max(0.0),
+                    thumb_length,
+                )
+            };
+            // Use an ordinary solid thumb in the current reference renderer,
+            // avoiding a fake native widget or a claim of platform-specific
+            // theme equivalence. Shape and dragging are separate UI work.
+            solid(builder, thumb, thumb_color);
+        };
+        if active_y && vertical_width > 0.0 {
+            paint_axis(
+                self,
+                PhysicalRect::new(
+                    vertical_x,
+                    port.clip.origin.y,
+                    vertical_width,
+                    port.clip.size.height,
+                ),
+                false,
+                port.scrollable.height,
+                port.clip.size.height,
+                offsets.1,
+            );
+        }
+        if active_x {
+            paint_axis(
+                self,
+                PhysicalRect::new(
+                    port.clip.origin.x,
+                    horizontal_y,
+                    port.clip.size.width,
+                    port.gutter.bottom,
+                ),
+                true,
+                port.scrollable.width,
+                port.clip.size.width,
+                offsets.0,
+            );
+        }
+        if active_x && active_y && vertical_width > 0.0 {
+            solid(
+                self,
+                PhysicalRect::new(vertical_x, horizontal_y, vertical_width, port.gutter.bottom),
+                track_color,
+            );
         }
     }
 
@@ -1873,7 +2051,7 @@ impl<'a> Builder<'a> {
             );
         };
         let can_propagate = |style: &ComputedStyle| {
-            !matches!(style.typed("contain"), Some(TypedPropertyValue::Contain(v)) if !v.is_none())
+            render_css::positioning::effective_containment(Some(style)).is_none()
                 && !matches!(style.typed("background-image"), Some(TypedPropertyValue::BackgroundImage(s)) if s != "none")
         };
         let background = |s: &ComputedStyle, palette: SystemPalette| {
@@ -2838,7 +3016,11 @@ impl<'a> Builder<'a> {
                 break;
             };
             let containing = if positioned {
-                parent_geometry.padding_rect()
+                parent_geometry.client_rect(
+                    self.fragments
+                        .scrollport(parent.id)
+                        .map_or_else(Default::default, |port| port.gutter),
+                )
             } else {
                 parent_geometry.content_rect
             };
@@ -3064,6 +3246,8 @@ fn overflow_clip_shape(
     geometry: &crate::layout::BoxGeometry,
     style: &ComputedStyle,
     overflow_propagated: bool,
+    gutter: crate::layout::EdgeSizes,
+    paint_clip: Option<PhysicalRect>,
 ) -> Option<ClipShape> {
     let clips_x = matches!(
         style.typed("overflow-x"),
@@ -3076,14 +3260,38 @@ fn overflow_clip_shape(
             if !matches!(value, Overflow::Visible)
     );
     if (!overflow_propagated && (clips_x || clips_y)) || has_paint_containment(Some(style)) {
-        let rect = geometry.padding_rect();
-        let radii = inset_corner_radii(
-            corner_radii(Some(style), geometry.border_rect()),
-            geometry.border.top,
-            geometry.border.right,
-            geometry.border.bottom,
-            geometry.border.left,
-        );
+        let rect = paint_clip.unwrap_or_else(|| geometry.client_rect(gutter));
+        let border = geometry.border_rect();
+        let radii = if paint_clip.is_some() {
+            let radii = super::raster::normalize_radii(corner_radii(Some(style), border), border);
+            let top = border.origin.y - rect.origin.y;
+            let right = rect.right() - border.right();
+            let bottom = rect.bottom() - border.bottom();
+            let left = border.origin.x - rect.origin.x;
+            CornerRadii {
+                top_left: outset_adjusted_radius(border.size, radii.top_left, top.min(left)),
+                top_right: outset_adjusted_radius(border.size, radii.top_right, top.min(right)),
+                bottom_right: outset_adjusted_radius(
+                    border.size,
+                    radii.bottom_right,
+                    bottom.min(right),
+                ),
+                bottom_left: outset_adjusted_radius(
+                    border.size,
+                    radii.bottom_left,
+                    bottom.min(left),
+                ),
+            }
+        } else {
+            // Preserve the existing ordinary clip arithmetic exactly.
+            inset_corner_radii(
+                corner_radii(Some(style), border),
+                geometry.border.top + gutter.top,
+                geometry.border.right + gutter.right,
+                geometry.border.bottom + gutter.bottom,
+                geometry.border.left + gutter.left,
+            )
+        };
         Some(if has_corner_radius(radii) {
             ClipShape::RoundedRect { rect, radii }
         } else {
@@ -3121,6 +3329,9 @@ fn css_filter(
                 parse_filter_amount(argument, 1.0)?.max(0.0),
             )),
             "grayscale" => operations.push(FilterOperation::Grayscale(
+                parse_filter_amount(argument, 1.0)?.clamp(0.0, 1.0),
+            )),
+            "invert" => operations.push(FilterOperation::Invert(
                 parse_filter_amount(argument, 1.0)?.clamp(0.0, 1.0),
             )),
             "saturate" => operations.push(FilterOperation::Saturate(
@@ -3920,6 +4131,27 @@ fn background_clip_shape(rect: PhysicalRect, radii: CornerRadii) -> ClipShape {
     } else {
         ClipShape::Rect(rect)
     }
+}
+
+/// Adjust a circular corner radius when extending or contracting a box edge.
+/// The CSS Backgrounds and Borders corner-shaping rule preserves sharp corners
+/// and interpolates small radii rather than treating every outset as a circle.
+pub(super) fn outset_adjusted_radius(edge: PhysicalSize, radius: f32, outset: f32) -> f32 {
+    if outset <= 0.0 {
+        return (radius + outset).max(0.0);
+    }
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let coverage = if edge.width > 0.0 && edge.height > 0.0 {
+        2.0 * (radius / edge.width).min(radius / edge.height)
+    } else {
+        0.0
+    };
+    if radius > outset || coverage >= 1.0 {
+        return radius + outset;
+    }
+    radius + outset * (1.0 - (1.0 - radius / outset).powi(3) * (1.0 - coverage.powi(3)))
 }
 
 fn inset_corner_radii(
@@ -4982,10 +5214,7 @@ pub(crate) fn fixed_is_viewport(
 /// transform, or a filter establishes a fixed positioning containing block, so
 /// the box scrolls with that ancestor instead of staying viewport-attached.
 fn establishes_fixed_containing_block(style: Option<&ComputedStyle>) -> bool {
-    let containment = match style.and_then(|style| style.typed("contain")) {
-        Some(TypedPropertyValue::Contain(value)) => *value,
-        _ => return false,
-    };
+    let containment = render_css::positioning::effective_containment(style);
     if containment.has_layout_containment() || containment.has_paint_containment() {
         return true;
     }
@@ -5013,20 +5242,13 @@ fn establishes_fixed_containing_block(style: Option<&ComputedStyle>) -> bool {
 /// (CSS Containment 2 §3.3/§3.5). Size and style containment do not create
 /// one.
 fn containment_stacking_context(style: Option<&ComputedStyle>) -> bool {
-    match style.and_then(|style| style.typed("contain")) {
-        Some(TypedPropertyValue::Contain(value)) => {
-            value.has_layout_containment() || value.has_paint_containment()
-        }
-        _ => false,
-    }
+    let containment = render_css::positioning::effective_containment(style);
+    containment.has_layout_containment() || containment.has_paint_containment()
 }
 
 /// Whether the principal box clips its contents because of `contain: paint`.
 fn has_paint_containment(style: Option<&ComputedStyle>) -> bool {
-    matches!(
-        style.and_then(|style| style.typed("contain")),
-        Some(TypedPropertyValue::Contain(value)) if value.has_paint_containment()
-    )
+    render_css::positioning::effective_containment(style).has_paint_containment()
 }
 
 fn fragment_opacity(style: Option<&ComputedStyle>) -> f32 {
@@ -7946,6 +8168,33 @@ mod tests {
         assert!(display.list.items().iter().any(|item| {
             item.source == Some(box_node) && matches!(item.command, DisplayCommand::PopClip)
         }));
+    }
+
+    #[test]
+    fn content_visibility_auto_applies_containment_clip_and_stacking_context() {
+        let (output, display) = transform_display(
+            "html, body, #box, #inner { display:block; margin:0 } \
+             #box { width:100px; height:50px; padding:4px; content-visibility:auto } \
+             #inner { width:400px; height:90px; background-color:#123456 }",
+        );
+        let box_node = select_all(
+            &output.dom,
+            output.dom.document(),
+            &parse_selector_list("#box").unwrap(),
+            &MatchContext::default(),
+        )[0];
+        assert!(
+            display
+                .list
+                .items()
+                .iter()
+                .any(|item| item.source == Some(box_node)
+                    && matches!(item.command, DisplayCommand::PushClip(ClipShape::Rect(rect))
+                if rect == PhysicalRect::new(0.0, 0.0, 108.0, 58.0)))
+        );
+        let contexts = node_contexts(&output, "#box", &display);
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].reason, CompositingReason::Containment);
     }
 
     #[test]

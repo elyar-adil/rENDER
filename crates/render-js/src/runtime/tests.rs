@@ -2356,6 +2356,38 @@ fn style_declaration_reads_writes_and_clears_inline_declarations() {
 }
 
 #[test]
+fn scrollbar_cssom_serializes_typed_keywords_and_preserves_invalid_assignment() {
+    let mut parsed = parse_document(
+        "<!doctype html><div id=target style='scrollbar-gutter: both-edges stable'></div>",
+    );
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        const p=document.getElementById('target');
+        const a=p.style.scrollbarGutter;
+        p.style.scrollbarWidth='THIN';
+        const b=p.style.scrollbarWidth;
+        p.style.scrollbarGutter='both-edges stable';
+        const c=p.style.getPropertyValue('scrollbar-gutter');
+        p.style.scrollbarGutter='auto both-edges';
+        const d=p.style.scrollbarGutter;
+        p.style.scrollbarGutter='var(--gutter)';
+        const e=p.style.scrollbarGutter;
+        [a,b,c,d,e].join('|')
+    ",
+        )
+        .expect("scrollbar CSSOM");
+    assert_eq!(
+        outcome.value,
+        JsValue::String(
+            "stable both-edges|thin|stable both-edges|stable both-edges|var(--gutter)".into()
+        )
+    );
+}
+
+#[test]
 fn contain_intrinsic_size_cssom_shorthand_and_computed_lengths_are_real() {
     use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
     use render_css::selector::MatchContext;

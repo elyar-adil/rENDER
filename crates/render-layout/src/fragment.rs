@@ -37,6 +37,8 @@ impl FragmentId {
 pub struct BoxGeometry {
     pub margin: EdgeSizes,
     pub border: EdgeSizes,
+    /// Effective padding includes reserved scrollbar gutters for box/paint
+    /// sizing. The CSSOM scrollport/client box subtracts the gutters again.
     pub padding: EdgeSizes,
     pub content_rect: PhysicalRect,
 }
@@ -49,6 +51,19 @@ impl BoxGeometry {
             self.content_rect.origin.y - self.padding.top,
             self.content_rect.size.width + self.padding.horizontal(),
             self.content_rect.size.height + self.padding.vertical(),
+        )
+    }
+
+    /// The padding box with any reserved scrollbar strips excluded. This is
+    /// the scrollport and CSSOM client rectangle, not the border or paint box.
+    #[must_use]
+    pub fn client_rect(&self, gutter: EdgeSizes) -> PhysicalRect {
+        let padding = self.padding_rect();
+        PhysicalRect::new(
+            padding.origin.x + gutter.left,
+            padding.origin.y + gutter.top,
+            (padding.size.width - gutter.horizontal()).max(0.0),
+            (padding.size.height - gutter.vertical()).max(0.0),
         )
     }
 
@@ -197,6 +212,7 @@ pub struct FragmentTree {
     /// overflow so viewport units and fixed-position containing blocks do not
     /// change when a document becomes scrollable.
     pub viewport: PhysicalSize,
+    viewport_scrollport_size: PhysicalSize,
     /// Positive document-space extent reachable by the root viewport's
     /// scrollport. This is at least as large as `viewport`.
     pub scrollable_content_size: PhysicalSize,
@@ -260,8 +276,9 @@ impl FragmentTree {
     #[must_use]
     pub fn max_scroll_offset(&self) -> super::geometry::PhysicalPoint {
         super::geometry::PhysicalPoint {
-            x: (self.scrollable_content_size.width - self.viewport.width).max(0.0),
-            y: (self.scrollable_content_size.height - self.viewport.height).max(0.0),
+            x: (self.scrollable_content_size.width - self.viewport_scrollport_size.width).max(0.0),
+            y: (self.scrollable_content_size.height - self.viewport_scrollport_size.height)
+                .max(0.0),
         }
     }
 
@@ -331,6 +348,7 @@ impl FragmentTree {
         Self {
             dom_revision,
             viewport,
+            viewport_scrollport_size: viewport,
             scrollable_content_size,
             root,
             document_element,
@@ -338,6 +356,11 @@ impl FragmentTree {
             sticky: BTreeMap::new(),
             clips: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_viewport_scrollport_size(mut self, size: PhysicalSize) -> Self {
+        self.viewport_scrollport_size = size;
+        self
     }
 
     /// The actual document element whose CSSOM View scroll metrics refer to the root viewport.

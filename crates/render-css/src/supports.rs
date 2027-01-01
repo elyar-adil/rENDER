@@ -790,26 +790,19 @@ fn unimplemented_at_rule_reason(name: &str) -> &'static str {
 
 /// `<supports-selector-fn> = selector( <complex-selector> )`.
 ///
-/// §2.1: "A CSS processor is considered to support a CSS selector if it accepts
-/// that all aspects of that selector, recursively." The selector parser is the
-/// one a style rule's prelude goes through, so this is a real answer and not an
-/// approximation: a selector it accepts is one the engine can match, and one it
-/// rejects is one it cannot.
-///
-/// The one thing §2.1 asks for that this cannot see is the forgiving parsing of
-/// some functional selectors - "if some arguments are unknown/invalid, the
-/// selector itself is not invalidated. These are nonetheless unsupported" - which
-/// is invisible from inside a parser that already accepted the selector. The
-/// failure direction is the safe one, because a selector this parser rejects is
-/// reported as unsupported, which is a browser with more selector support also
-/// reporting a gap rather than a page losing a rule.
+/// CSS Conditional 4 §2.1 requires recursively supporting all aspects of
+/// the selector. Stylesheet parsing intentionally preserves unsupported
+/// pseudos which never match; accepting their syntax is not capability.
+/// The semantic check recognizes implemented pseudo selectors, including
+/// those inside functional arguments. Invalid forgiving-list members which
+/// were discarded by the parser remain outside this check.
 fn supports_selector(source: &str) -> bool {
     let Ok(list) = parse_selector_list(source) else {
         return false;
     };
     // The production takes one `<complex-selector>`, so a comma-separated list
     // is not the argument.
-    list.selectors().len() == 1
+    list.selectors().len() == 1 && list.selectors()[0].is_supported()
 }
 
 fn slice_tokens<'i, 't>(input: &mut Parser<'i, 't>) -> Result<String, ParseError<'i, ()>> {
@@ -1085,6 +1078,13 @@ mod tests {
         assert!(evaluates("selector(:is(.x, .y))"));
         assert!(evaluates("selector(:has(> img))"));
         assert!(evaluates("selector(:where(a))"));
+        assert!(evaluates("selector(div::before)"));
+        assert!(evaluates("selector(div:active::after)"));
+        assert!(!evaluates("selector(::-webkit-scrollbar)"));
+        assert!(!evaluates("selector(div::unsupported-generated-box)"));
+        assert!(!evaluates("selector(div:unsupported-state)"));
+        assert!(!evaluates("selector(:is(.x, :unsupported-state))"));
+        assert!(evaluates("not selector(::-webkit-scrollbar)"));
         // The spec's own example of the feature, the column combinator. This
         // engine's selector parser has no `||`, so the honest answer is false
         // and the rule does not apply - which is the point of the feature, and

@@ -20,7 +20,7 @@ use super::display_list::{
     DisplayCommand, DisplayItem, DisplayItemId, DisplayList, FilterEffect, FilterOperation,
     FontInstanceId, GlyphId, GlyphRun, LinearGradient, ListMarkerPaint, ListMarkerShape, MaskImage,
     MaskLayer, PaintCoordinateSpace, PaintPhase, RadialGradient, StackingContext, TextDecoration,
-    TextDecorationStyle, TextShadowPaint, Transform2D,
+    TextDecorationStyle, TextShadowPaint, Transform2D, outset_adjusted_radius,
 };
 use super::scene::{PaintDamage, PaintScene, PaintTile, RetainedFrame};
 use super::sticky::sticky_displacement;
@@ -3135,7 +3135,7 @@ fn point_in_rounded_rect_in_bounds(
     distance_x * distance_x + distance_y * distance_y <= 1.0
 }
 
-fn normalize_radii(mut radii: CornerRadii, rect: PhysicalRect) -> CornerRadii {
+pub(super) fn normalize_radii(mut radii: CornerRadii, rect: PhysicalRect) -> CornerRadii {
     let mut scale = 1.0_f32;
     for (sum, available) in [
         (radii.top_left + radii.top_right, rect.size.width),
@@ -3782,7 +3782,16 @@ fn shifted_rect(rect: PhysicalRect, offset: PhysicalPoint, spread: f32) -> Physi
     )
 }
 
-fn shifted_radii(radii: CornerRadii, spread: f32) -> CornerRadii {
+fn shifted_radii(radii: CornerRadii, shape: PhysicalRect, spread: f32, inset: bool) -> CornerRadii {
+    if !inset && spread > 0.0 {
+        let radii = normalize_radii(radii, shape);
+        return CornerRadii {
+            top_left: outset_adjusted_radius(shape.size, radii.top_left, spread),
+            top_right: outset_adjusted_radius(shape.size, radii.top_right, spread),
+            bottom_right: outset_adjusted_radius(shape.size, radii.bottom_right, spread),
+            bottom_left: outset_adjusted_radius(shape.size, radii.bottom_left, spread),
+        };
+    }
     CornerRadii {
         top_left: (radii.top_left + spread).max(0.0),
         top_right: (radii.top_right + spread).max(0.0),
@@ -4523,7 +4532,7 @@ fn paint_box_shadow(
 ) -> bool {
     let shape_rect = translate_rect(shadow.rect, offset);
     let shadow_rect = shifted_rect(shape_rect, shadow.offset, shadow.spread_radius);
-    let shadow_radii = shifted_radii(shadow.radii, shadow.spread_radius);
+    let shadow_radii = shifted_radii(shadow.radii, shape_rect, shadow.spread_radius, shadow.inset);
     let blur = shadow.blur_radius.max(0.0);
     let bounds = if shadow.inset {
         shape_rect
@@ -4825,7 +4834,7 @@ fn paint_box_shadow_analytic(
 ) -> bool {
     let shape_rect = translate_rect(shadow.rect, offset);
     let shadow_rect = shifted_rect(shape_rect, shadow.offset, shadow.spread_radius);
-    let shadow_radii = shifted_radii(shadow.radii, shadow.spread_radius);
+    let shadow_radii = shifted_radii(shadow.radii, shape_rect, shadow.spread_radius, shadow.inset);
     let blur = shadow.blur_radius.max(0.0);
     let bounds = if shadow.inset {
         shape_rect
@@ -6240,6 +6249,7 @@ pub(super) fn filter_outset(effect: &FilterEffect) -> FilterOutset {
             }
             FilterOperation::Brightness(_)
             | FilterOperation::Grayscale(_)
+            | FilterOperation::Invert(_)
             | FilterOperation::Saturate(_) => {}
         }
     }
@@ -6324,6 +6334,9 @@ fn filter_work_region(surface: &Surface, effect: &FilterEffect) -> FilterWorkReg
                 }
                 spatial = true;
             }
+            // Inverting canonical transparent pixels creates hidden RGB, so
+            // sparse spatial cropping would no longer preserve raw pixels.
+            FilterOperation::Invert(_) => return FilterWorkRegion::Full,
             FilterOperation::Brightness(amount)
             | FilterOperation::Grayscale(amount)
             | FilterOperation::Saturate(amount) => {
@@ -6479,6 +6492,21 @@ fn apply_filter_effect_full(surface: &mut Surface, effect: &FilterEffect) {
                         clamped_rounded_u8(red + (luminance - red) * amount),
                         clamped_rounded_u8(green + (luminance - green) * amount),
                         clamped_rounded_u8(blue + (luminance - blue) * amount),
+                        pixel.alpha,
+                    );
+                }
+            }
+            FilterOperation::Invert(amount) => {
+                let amount = amount.clamp(0.0, 1.0);
+                for pixel in surface.pixels_mut() {
+                    let invert = |channel: u8| {
+                        let channel = f32::from(channel);
+                        clamped_rounded_u8(channel + (255.0 - 2.0 * channel) * amount)
+                    };
+                    *pixel = Color::rgba(
+                        invert(pixel.red),
+                        invert(pixel.green),
+                        invert(pixel.blue),
                         pixel.alpha,
                     );
                 }
@@ -8239,6 +8267,63 @@ mod tests {
             mismatch.is_none(),
             "{context}: first raw RGBA pixel difference at {mismatch:?}"
         );
+    }
+
+    #[test]
+    fn invert_filter_preserves_alpha_and_composes_in_source_order() {
+        use super::{FilterWorkRegion, apply_filter_effect, filter_work_region};
+        use crate::paint::display_list::{FilterEffect, FilterOperation};
+        let original = Surface::new(2, 1, Color::rgba(44, 155, 240, 128));
+        let mut actual = original.clone();
+        actual.pixels[1] = Color::TRANSPARENT;
+        let effect = FilterEffect {
+            operations: vec![
+                FilterOperation::Brightness(0.0),
+                FilterOperation::Invert(1.0),
+            ],
+        };
+        assert_eq!(filter_work_region(&actual, &effect), FilterWorkRegion::Full);
+        apply_filter_effect(&mut actual, &effect);
+        assert_eq!(actual.pixels[0], Color::rgba(255, 255, 255, 128));
+        assert_eq!(actual.pixels[1], Color::rgba(255, 255, 255, 0));
+        let mut actual = original.clone();
+        apply_filter_effect(
+            &mut actual,
+            &FilterEffect {
+                operations: vec![
+                    FilterOperation::Invert(1.0),
+                    FilterOperation::Brightness(0.0),
+                ],
+            },
+        );
+        assert_eq!(actual.pixels[0], Color::rgba(0, 0, 0, 128));
+        let mut actual = original;
+        apply_filter_effect(
+            &mut actual,
+            &FilterEffect {
+                operations: vec![FilterOperation::Invert(0.5)],
+            },
+        );
+        assert_eq!(actual.pixels[0], Color::rgba(128, 128, 128, 128));
+    }
+
+    #[test]
+    fn outer_shadow_spread_preserves_sharp_corner_and_shapes_small_radius() {
+        let shape = PhysicalRect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(
+            super::shifted_radii(CornerRadii::default(), shape, 20.0, false),
+            CornerRadii::default()
+        );
+        let radii = CornerRadii {
+            top_left: 2.0,
+            top_right: 50.0,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        };
+        let shifted = super::shifted_radii(radii, shape, 20.0, false);
+        assert!((shifted.top_left - 7.420_933).abs() < 0.001);
+        assert!((shifted.top_right - 70.0).abs() < 0.001);
+        assert!(shifted.bottom_right.abs() < 0.001 && shifted.bottom_left.abs() < 0.001);
     }
 
     #[test]

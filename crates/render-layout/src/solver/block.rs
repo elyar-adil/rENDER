@@ -4,7 +4,7 @@ use crate::fragment::BoxGeometry;
 use crate::fragment::FragmentId;
 use crate::fragment::FragmentKind;
 use crate::geometry::EdgeSizes;
-use crate::geometry::PhysicalRect;
+use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::solver::BlockResult;
 use crate::solver::FixedRelocation;
 use crate::solver::FloatArea;
@@ -24,7 +24,6 @@ use render_css::container::ContainerType;
 use render_css::properties::AspectRatio;
 use render_css::properties::BoxSizing;
 use render_css::properties::Clear;
-use render_css::properties::Containment;
 use render_css::properties::ContentVisibility;
 use render_css::properties::Display;
 use render_css::properties::DisplayInside;
@@ -35,6 +34,7 @@ use render_css::properties::Position;
 use render_css::properties::Size;
 use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
+use render_css::properties::{ScrollbarGutter, ScrollbarWidth};
 use render_dom::NodeId;
 
 use crate::scrollport::ClipMode;
@@ -46,13 +46,7 @@ pub(super) enum FlexHeight {
     StretchMarginBox(f32),
 }
 
-/// The computed `contain` value, or the initial `none`.
-pub(super) fn declared_containment(style: Option<&ComputedStyle>) -> Containment {
-    match style.and_then(|style| style.typed("contain")) {
-        Some(TypedPropertyValue::Contain(value)) => *value,
-        _ => Containment::default(),
-    }
-}
+pub(super) use render_css::positioning::effective_containment;
 
 /// HTML rendering §15: legacy alignment distributes positive over-constraint
 /// in descendant block margins (unlike ordinary CSS `text-align: center`).
@@ -118,8 +112,7 @@ pub(super) fn establishes_block_formatting_context(style: Option<&ComputedStyle>
     // §5.1 gives `container-type` the same effect through size/inline-size
     // containment. Like `overflow: hidden`, that keeps an in-flow float's
     // height inside the box instead of letting it escape into the parent flow.
-    declared_containment(style).establishes_independent_formatting_context()
-        || content_visibility_hidden(style)
+    effective_containment(style).establishes_independent_formatting_context()
         || style.is_some_and(|style| ContainerType::from_style(style) != ContainerType::Normal)
         || ["overflow-x", "overflow-y"].into_iter().any(|property| {
             matches!(
@@ -144,9 +137,8 @@ pub(super) fn content_visibility_hidden(style: Option<&ComputedStyle>) -> bool {
 /// axes, so the intrinsic block size is zero and an `auto` height no longer
 /// grows to fit the contents. `inline-size` does not contain the block axis.
 pub(super) fn has_size_containment(style: Option<&ComputedStyle>) -> bool {
-    declared_containment(style).contains_size()
+    effective_containment(style).contains_size()
         || style.is_some_and(|style| ContainerType::from_style(style) == ContainerType::Size)
-        || content_visibility_hidden(style)
 }
 
 /// Whether a box applies inline-axis size containment.
@@ -154,9 +146,8 @@ pub(super) fn has_size_containment(style: Option<&ComputedStyle>) -> bool {
 /// Both `contain: size` and `contain: inline-size` contain the inline axis, as
 /// do `container-type: size` and `container-type: inline-size`.
 pub(super) fn has_inline_size_containment(style: Option<&ComputedStyle>) -> bool {
-    declared_containment(style).contains_inline_size()
+    effective_containment(style).contains_inline_size()
         || style.is_some_and(|style| ContainerType::from_style(style).supports_inline_axis())
-        || content_visibility_hidden(style)
 }
 
 /// Whether the principal box is a containing block for absolutely and fixed
@@ -185,6 +176,110 @@ pub(super) fn overflow_axes(style: Option<&ComputedStyle>) -> (Overflow, Overflo
     (axis("overflow-x"), axis("overflow-y"))
 }
 
+/// Resolve the classic scrollbar policy and the cross-axis computed overflow
+/// values for a horizontal writing-mode element. Overlay scrollbars have zero
+/// occupancy. Nothing is inferred from site names or content text.
+#[derive(Clone, Copy)]
+pub(super) struct ScrollbarRules {
+    pub x: Overflow,
+    pub y: Overflow,
+    pub thickness: f32,
+    stable: bool,
+    mirrored: bool,
+}
+
+pub(super) fn scrollbar_rules(
+    style: Option<&ComputedStyle>,
+    metrics: crate::solver::ScrollbarMetrics,
+) -> Option<ScrollbarRules> {
+    if metrics.normal <= 0.0 && metrics.thin <= 0.0 {
+        return None;
+    }
+    let style = style?;
+    let typed = style.typed_properties();
+    // The ordinary non-scroll-container path uses only its own declarations.
+    let axis = |name| match typed.get(name).map(AsRef::as_ref) {
+        Some(TypedPropertyValue::Overflow(value)) => *value,
+        _ => Overflow::Visible,
+    };
+    let (mut x, mut y) = (axis("overflow-x"), axis("overflow-y"));
+    if matches!(x, Overflow::Visible | Overflow::Clip)
+        && matches!(y, Overflow::Visible | Overflow::Clip)
+    {
+        return None;
+    }
+    // CSS Overflow 3 §3.1: if either axis is neither visible nor clip,
+    // visible computes to auto and clip computes to hidden on the other.
+    let normalize = |value| match value {
+        Overflow::Visible => Overflow::Auto,
+        Overflow::Clip => Overflow::Hidden,
+        value => value,
+    };
+    x = normalize(x);
+    y = normalize(y);
+    // overflow-x/y are physical axes regardless of the block's writing
+    // mode. The current block solver does not yet reserve the logical stable
+    // inline gutter for vertical modes, but a physically forced scrollbar
+    // still occupies its own physical axis.
+    let horizontal_writing = style
+        .get("writing-mode")
+        .is_none_or(|value| value.css_text().eq_ignore_ascii_case("horizontal-tb"));
+    let thickness = (match style.typed("scrollbar-width") {
+        Some(TypedPropertyValue::ScrollbarWidth(ScrollbarWidth::None)) => 0.0,
+        Some(TypedPropertyValue::ScrollbarWidth(ScrollbarWidth::Thin)) => metrics.thin,
+        _ => metrics.normal,
+    } * style.effective_zoom())
+    .max(0.0);
+    if !thickness.is_finite() || thickness == 0.0 {
+        return None;
+    }
+    let gutter = match typed.get("scrollbar-gutter").map(AsRef::as_ref) {
+        Some(TypedPropertyValue::ScrollbarGutter(value)) => *value,
+        _ => ScrollbarGutter::Auto,
+    };
+    Some(ScrollbarRules {
+        x,
+        y,
+        thickness,
+        stable: horizontal_writing && gutter != ScrollbarGutter::Auto,
+        mirrored: horizontal_writing && gutter == ScrollbarGutter::StableBothEdges,
+    })
+}
+
+/// Reserve forced scrollbars immediately and auto scrollbars whose solved
+/// content extent overflowed on a prior pass. Stable gutters reserve the
+/// inline edges even if there is no actual vertical scrollbar. These are
+/// effective layout strips, independent of scrollbar painting.
+fn scrollbar_gutter(
+    style: Option<&ComputedStyle>,
+    rtl: bool,
+    metrics: crate::solver::ScrollbarMetrics,
+    allocated_width: f32,
+    solved: impl FnOnce() -> crate::solver::ScrollbarAxes,
+) -> EdgeSizes {
+    let Some(rules) = scrollbar_rules(style, metrics) else {
+        return EdgeSizes::default();
+    };
+    let solved = solved();
+    let vertical = rules.y == Overflow::Scroll
+        || (rules.y == Overflow::Auto && solved.y)
+        || (rules.stable && matches!(rules.y, Overflow::Auto | Overflow::Hidden));
+    let horizontal = rules.x == Overflow::Scroll || (rules.x == Overflow::Auto && solved.x);
+    let width = if vertical {
+        rules
+            .thickness
+            .min(allocated_width.max(0.0) / if rules.mirrored { 2.0 } else { 1.0 })
+    } else {
+        0.0
+    };
+    EdgeSizes {
+        left: if rtl || rules.mirrored { width } else { 0.0 },
+        right: if !rtl || rules.mirrored { width } else { 0.0 },
+        bottom: if horizontal { rules.thickness } else { 0.0 },
+        ..EdgeSizes::default()
+    }
+}
+
 /// CSS Overflow 3 §3.1: what a box does with content that exceeds its padding
 /// box. `None` is `overflow: visible`, which neither clips nor scrolls.
 ///
@@ -194,7 +289,13 @@ pub(super) fn overflow_axes(style: Option<&ComputedStyle>) -> (Overflow, Overflo
 pub(super) fn overflow_clip_mode(style: Option<&ComputedStyle>) -> Option<ClipMode> {
     let (x, y) = overflow_axes(style);
     if matches!(x, Overflow::Visible) && matches!(y, Overflow::Visible) {
-        return None;
+        // Paint containment clips overflowing descendants even when the
+        // computed overflow is visible. Register a non-scrolling clip so
+        // CSSOM still sees its own descendant extent, but enclosing scroll
+        // areas and hit testing do not include hidden overflow.
+        return effective_containment(style)
+            .has_paint_containment()
+            .then_some(ClipMode::Clip);
     }
     let scrollable = [x, y]
         .into_iter()
@@ -518,19 +619,12 @@ impl Solver<'_> {
             // A fixed box resolves against the nearest transform/containment
             // ancestor's padding box, or the initial containing block. The
             // latter takes the root element's direction (CSS 2 §10.1).
-            Position::Fixed => self.fixed_positioning_containing.map_or_else(
-                || {
-                    (
-                        PhysicalRect::new(
-                            0.0,
-                            0.0,
-                            self.options.viewport.width,
-                            self.options.viewport.height,
-                        ),
-                        self.initial_containing_rtl,
-                        true,
-                    )
-                },
+            Position::Fixed => self.fixed_positioning_containing.map_or(
+                (
+                    self.initial_containing_rect,
+                    self.initial_containing_rtl,
+                    true,
+                ),
                 |(rect, rtl, _)| (rect, rtl, true),
             ),
             Position::Absolute => (positioning_containing, positioning_containing_rtl, true),
@@ -569,6 +663,7 @@ impl Solver<'_> {
         if trim.contains(MarginTrim::INLINE_END) {
             *end = crate::solver::AutoEdge::default();
         }
+        let authored_inline_margins = (margin_left.value, margin_right.value);
         let margin_top = if trim.contains(MarginTrim::BLOCK_START) {
             0.0
         } else {
@@ -579,7 +674,7 @@ impl Solver<'_> {
         } else {
             self.resolve_edge(style, "margin-bottom", basis, node.source)
         };
-        let (border, padding) = self.resolve_box_edges(style, basis, node.source);
+        let (border, mut padding) = self.resolve_box_edges(style, basis, node.source);
         let forced_content_height = forced_height.map(|height| match height {
             FlexHeight::Content(value) => value,
             FlexHeight::StretchMarginBox(value) => {
@@ -919,8 +1014,43 @@ impl Solver<'_> {
         } else {
             containing.origin.x
         };
+        // Allocate the outer CSS box before carving the gutter from its
+        // nominal content width. This preserves content-box and border-box
+        // specified widths, auto margins, flex/grid item allocation, and
+        // the outer border rectangle. Only children and scrollport shrink.
+        let nominal_content_width = content_width;
+        let mut scrollbar_gutter = if context == FormattingContextKind::Table {
+            EdgeSizes::default()
+        } else {
+            scrollbar_gutter(
+                style,
+                self_rtl,
+                self.options.scrollbar_metrics,
+                content_width,
+                || {
+                    self.solved_scrollbars
+                        .get(&node_id)
+                        .copied()
+                        .unwrap_or_default()
+                },
+            )
+        };
+        if (scrollbar_gutter.horizontal() > 0.0 || scrollbar_gutter.vertical() > 0.0)
+            && node
+                .source
+                .is_some_and(|source| self.overflow_is_propagated(source))
+        {
+            // Root/first body overflow propagation is a viewport policy, not
+            // an inner box scrollbar reservation.
+            scrollbar_gutter = EdgeSizes::default();
+        }
+        content_width = (content_width - scrollbar_gutter.horizontal()).max(0.0);
+        padding.left += scrollbar_gutter.left;
+        padding.right += scrollbar_gutter.right;
         let content_x = margin_box_x + margin_left.value + border.left + padding.left;
         let mut content_y = margin_box_y + margin_top + border.top + padding.top;
+        let client_x = content_x - padding.left + scrollbar_gutter.left;
+        let client_width = content_width + padding.horizontal() - scrollbar_gutter.horizontal();
         let provisional_content = PhysicalRect::new(content_x, content_y, content_width, 0.0);
         let fragment = self.allocate_fragment(
             node_id,
@@ -943,14 +1073,24 @@ impl Solver<'_> {
                 content_rect: provisional_content,
             }),
         )?;
+        let flow_margins = (
+            margin_left.value.max(authored_inline_margins.0),
+            margin_right.value.max(authored_inline_margins.1),
+        );
+        if flow_margins.0 > margin_left.value || flow_margins.1 > margin_right.value {
+            self.scroll_flow_inline_margins
+                .insert(fragment, flow_margins);
+        }
+        let nominal_padding_height = padding.vertical();
+        let nominal_non_content_height = nominal_padding_height + border.vertical();
 
         let aspect_ratio_height = (css_height.is_none() && replaced_size.is_none())
             .then(
                 || match style.and_then(|style| style.typed("aspect-ratio")) {
                     Some(TypedPropertyValue::AspectRatio(AspectRatio::Ratio(ratio)))
-                        if ratio.is_finite() && *ratio > 0.0 && content_width > 0.0 =>
+                        if ratio.is_finite() && *ratio > 0.0 && nominal_content_width > 0.0 =>
                     {
-                        Some((content_width / *ratio).max(0.0))
+                        Some((nominal_content_width / *ratio).max(0.0))
                     }
                     _ => None,
                 },
@@ -1006,7 +1146,7 @@ impl Solver<'_> {
         });
         // Definite constraints affect the percentage basis and flex alignment
         // before child layout. Intrinsic limits still need the final pass.
-        let specified_content_height = specified_content_height.map(|height| {
+        let nominal_specified_height = specified_content_height.map(|height| {
             self.apply_min_max_height(
                 style,
                 height,
@@ -1014,10 +1154,40 @@ impl Solver<'_> {
                 containing.size.height,
                 containing_height_definite,
                 node.source,
-                padding.vertical() + border.vertical(),
+                nominal_non_content_height,
                 box_sizing,
             )
         });
+        // The outer specified height stays fixed when the horizontal bar
+        // occupies its block-end edge. For an auto height the bar instead
+        // adds to the content-driven height. Cap tiny boxes before recursion.
+        let horizontal_thickness = scrollbar_gutter.bottom;
+        if let Some(height) = nominal_specified_height {
+            scrollbar_gutter.bottom =
+                horizontal_thickness.min(height.max(0.0) + nominal_padding_height);
+        }
+        // A tiny horizontal scrollport can consume its CSS padding without
+        // increasing the outer box: reserve all visible gutter, but only the
+        // nominal content height changes the effective layout padding.
+        let horizontal_occupancy = nominal_specified_height
+            .map_or(scrollbar_gutter.vertical(), |height| {
+                scrollbar_gutter.vertical().min(height.max(0.0))
+            });
+        padding.bottom += horizontal_occupancy;
+        if scrollbar_gutter.horizontal() > 0.0 || scrollbar_gutter.vertical() > 0.0 {
+            self.scrollbar_gutters.insert(fragment, scrollbar_gutter);
+            if scrollbar_gutter.bottom > horizontal_occupancy {
+                self.scrollbar_padding_overlap
+                    .insert(fragment, scrollbar_gutter.bottom - horizontal_occupancy);
+            }
+            if let Some(entry) = self.fragment_mut(fragment)
+                && let FragmentKind::Box(geometry) = &mut entry.kind
+            {
+                geometry.padding = padding;
+            }
+        }
+        let specified_content_height =
+            nominal_specified_height.map(|height| (height - horizontal_occupancy).max(0.0));
         // A specified (or replaced) content height is definite, so in-flow
         // children may resolve percentage heights against it; a content-sized
         // parent is indefinite (CSS 2 §10.5) and only contributes a tentative
@@ -1031,10 +1201,11 @@ impl Solver<'_> {
         if establishes_fixed_containing {
             self.fixed_positioning_containing = Some((
                 PhysicalRect::new(
-                    content_x - padding.left,
+                    client_x,
                     content_y - padding.top,
-                    content_width + padding.horizontal(),
-                    child_containing_height + padding.vertical(),
+                    client_width,
+                    (child_containing_height + padding.vertical() - scrollbar_gutter.vertical())
+                        .max(0.0),
                 ),
                 self_rtl,
                 fragment,
@@ -1095,10 +1266,10 @@ impl Solver<'_> {
             }
         } else {
             PhysicalRect::new(
-                content_x - padding.left,
+                client_x,
                 content_y - padding.top,
-                content_width + padding.horizontal(),
-                specified_content_height.unwrap_or(0.0) + padding.vertical(),
+                client_width,
+                specified_content_height.unwrap_or(0.0) + padding.vertical() - horizontal_occupancy,
             )
         };
         let positioned_child_containing_rtl =
@@ -1539,7 +1710,7 @@ impl Solver<'_> {
                     containing.size.height,
                     containing_height_definite,
                     node.source,
-                    padding.vertical() + border.vertical(),
+                    nominal_non_content_height,
                     box_sizing,
                 );
                 let zero_vertical_edges = border.top == 0.0
@@ -1660,26 +1831,74 @@ impl Solver<'_> {
         } else {
             auto_height
         };
-        let content_height = self.apply_min_max_height(
+        // An auto-scrollbar generated solely by out-of-flow overflow cannot
+        // grow a zero-height auto box. Forced scrollbars still reserve their
+        // thickness; a nonempty padding box or positive min-height may grow.
+        let empty_auto_port = nominal_specified_height.is_none()
+            && auto_height <= 0.0
+            && nominal_padding_height <= 0.0
+            && horizontal_occupancy > 0.0
+            && scrollbar_rules(style, self.options.scrollbar_metrics)
+                .is_some_and(|rules| rules.x == Overflow::Auto)
+            && self.apply_min_max_height(
+                style,
+                auto_height,
+                intrinsic_height,
+                containing.size.height,
+                containing_height_definite,
+                node.source,
+                nominal_non_content_height,
+                box_sizing,
+            ) <= 0.0;
+        let auto_occupancy = if empty_auto_port {
+            0.0
+        } else {
+            horizontal_occupancy
+        };
+        let nominal_height = self.apply_min_max_height(
             style,
-            specified_content_height.unwrap_or(auto_height),
-            intrinsic_height,
+            nominal_specified_height.unwrap_or(auto_height + auto_occupancy),
+            intrinsic_height + auto_occupancy,
             containing.size.height,
             containing_height_definite,
             node.source,
-            padding.vertical() + border.vertical(),
+            nominal_non_content_height,
             box_sizing,
         );
+        // A max-height may cap an auto box below even the scrollbar thickness.
+        // Keep its border-box constraint rather than growing it to fit.
+        let final_gutter =
+            horizontal_thickness.min(nominal_height.max(0.0) + nominal_padding_height);
+        let final_occupancy = final_gutter.min(nominal_height.max(0.0));
+        if final_occupancy.partial_cmp(&horizontal_occupancy) != Some(std::cmp::Ordering::Equal)
+            || final_gutter.partial_cmp(&scrollbar_gutter.bottom) != Some(std::cmp::Ordering::Equal)
+        {
+            padding.bottom += final_occupancy - horizontal_occupancy;
+            scrollbar_gutter.bottom = final_gutter;
+            self.scrollbar_gutters.insert(fragment, scrollbar_gutter);
+            if final_gutter > final_occupancy {
+                self.scrollbar_padding_overlap
+                    .insert(fragment, final_gutter - final_occupancy);
+            } else {
+                self.scrollbar_padding_overlap.remove(&fragment);
+            }
+            if let Some(entry) = self.fragment_mut(fragment)
+                && let FragmentKind::Box(geometry) = &mut entry.kind
+            {
+                geometry.padding = padding;
+            }
+        }
+        let content_height = (nominal_height - final_occupancy).max(0.0);
         self.finish_box(fragment, content_height, children.clone());
         if establishes_fixed_containing {
             // Now that the used content height is known, expose the final
             // padding box to positioned children and descendants.
             self.fixed_positioning_containing = Some((
                 PhysicalRect::new(
-                    content_x - padding.left,
+                    client_x,
                     content_y - padding.top,
-                    content_width + padding.horizontal(),
-                    content_height + padding.vertical(),
+                    client_width,
+                    (content_height + padding.vertical() - final_gutter).max(0.0),
                 ),
                 self_rtl,
                 fragment,
@@ -1718,10 +1937,10 @@ impl Solver<'_> {
             }
         } else {
             PhysicalRect::new(
-                content_x - padding.left,
+                client_x,
                 content_y - padding.top,
-                content_width + padding.horizontal(),
-                content_height + padding.vertical(),
+                client_width,
+                (content_height + padding.vertical() - final_gutter).max(0.0),
             )
         };
         // Absolute boxes are appended after layout. Recover their tree order
@@ -1788,6 +2007,15 @@ impl Solver<'_> {
         }
         self.set_children(fragment, children);
         if position == Position::Relative {
+            if relative_offset.0 != 0.0 || relative_offset.1 != 0.0 {
+                self.scroll_flow_relative_offsets.insert(
+                    fragment,
+                    PhysicalPoint {
+                        x: relative_offset.0,
+                        y: relative_offset.1,
+                    },
+                );
+            }
             self.translate_fragment_subtree(fragment, relative_offset.0, relative_offset.1);
         }
         if position == Position::Sticky {
@@ -1854,6 +2082,13 @@ impl Solver<'_> {
             }
         }
         self.fixed_positioning_containing = saved_fixed_containing;
+        if matches!(
+            effective_bottom.partial_cmp(&margin_bottom),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Greater)
+        ) {
+            self.scroll_flow_block_end_margins
+                .insert(fragment, effective_bottom);
+        }
         let border_height = border.vertical() + padding.vertical() + content_height;
         Some(BlockResult {
             fragment,

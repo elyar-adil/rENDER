@@ -8,7 +8,37 @@ use render_dom::NodeId;
 use crate::geometry::PhysicalPoint;
 use crate::scrollport::{ClipMode, ScrollportGeometry};
 use crate::solver::LayoutOutput;
-use crate::solver::tests::{find, fragment, pipeline};
+use crate::solver::tests::{find, fragment, pipeline_with_options};
+
+// These pre-existing mode/range/sticky tests intentionally describe overlay
+// geometry (no reserved track). Keep those same assertions portable instead
+// of reading a host-dependent classic policy. Classic occupancy is exercised
+// independently below against measured browser geometry.
+fn pipeline(
+    html: &str,
+    css: &str,
+    width: f32,
+) -> (
+    render_html::ParseOutput,
+    std::collections::BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle>,
+    LayoutOutput,
+) {
+    pipeline_with_options(
+        html,
+        css,
+        crate::LayoutOptions {
+            viewport: crate::PhysicalSize {
+                width,
+                height: 600.0,
+            },
+            scrollbar_metrics: crate::ScrollbarMetrics {
+                normal: 0.0,
+                thin: 0.0,
+            },
+            ..crate::LayoutOptions::default()
+        },
+    )
+}
 
 const RESET: &str = "html, body, div { display: block; margin: 0; padding: 0 }";
 
@@ -232,7 +262,10 @@ fn the_scrollport_rectangle_is_the_padding_box_not_the_border_box() {
     assert!(near(feed.clip.size.height, 54.0), "{feed:?} {box_rect:?}");
     // The content is laid out inside the padding box, so what it reaches is
     // measured from the clip's own origin and includes the padding below it.
-    assert!(near(feed.scrollable.height, 87.0), "{feed:?}");
+    // Independent Chrome reports 94px: 7px start padding + 80px children
+    // + 7px end padding. The previous 87px calculation omitted the trailing
+    // padding; occupancy (classic/overlay) doesn't change this extent.
+    assert!(near(feed.scrollable.height, 94.0), "{feed:?}");
 }
 
 #[test]
@@ -431,5 +464,753 @@ fn nested_scroll_ranges_are_independent_for_cssom_and_wheel_axes() {
         let w = port.max_scroll_offset();
         assert_eq!((p.x, p.y), programmatic, "{overflow}");
         assert_eq!((w.x, w.y), wheel, "{overflow}");
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one measured table asserts gutter/client/outer geometry across all policy combinations"
+)]
+fn stable_classic_gutter_reduces_client_area_without_changing_outer_box() {
+    use crate::{
+        FormattingLimits, LayoutOptions, PhysicalSize, ScrollbarMetrics, SimpleTextMeasurer,
+        build_formatting_tree, layout_formatting_tree,
+    };
+    // Independently measured in Chromium on a 400 CSS px viewport: the
+    // 200px content-box + 5px padding/3px border is always 216px outside;
+    // thin both-edges reserves 10 CSS px on each inline edge.
+    for (
+        gutter,
+        direction,
+        width,
+        overflow,
+        box_sizing,
+        expected_outer,
+        expected_child_x,
+        expected_child_width,
+        expected_client_width,
+    ) in [
+        (
+            "stable both-edges",
+            "ltr",
+            "thin",
+            "auto",
+            "content-box",
+            216.0,
+            18.0,
+            180.0,
+            190.0,
+        ),
+        (
+            "both-edges stable",
+            "ltr",
+            "thin",
+            "hidden",
+            "border-box",
+            200.0,
+            18.0,
+            164.0,
+            174.0,
+        ),
+        (
+            "stable",
+            "rtl",
+            "thin",
+            "auto",
+            "content-box",
+            216.0,
+            18.0,
+            190.0,
+            200.0,
+        ),
+        (
+            "stable",
+            "ltr",
+            "thin",
+            "auto",
+            "content-box",
+            216.0,
+            8.0,
+            190.0,
+            200.0,
+        ),
+        (
+            "stable both-edges",
+            "ltr",
+            "none",
+            "auto",
+            "content-box",
+            216.0,
+            8.0,
+            200.0,
+            210.0,
+        ),
+        (
+            "stable both-edges",
+            "ltr",
+            "thin",
+            "visible",
+            "content-box",
+            216.0,
+            8.0,
+            200.0,
+            210.0,
+        ),
+        (
+            "stable both-edges",
+            "ltr",
+            "thin",
+            "clip",
+            "content-box",
+            216.0,
+            8.0,
+            200.0,
+            210.0,
+        ),
+        (
+            "stable both-edges",
+            "ltr",
+            "auto",
+            "auto",
+            "content-box",
+            216.0,
+            23.0,
+            170.0,
+            180.0,
+        ),
+    ] {
+        let css = format!(
+            "{RESET} #box{{width:200px;height:80px;padding:5px;border:3px solid black;scrollbar-gutter:{gutter};scrollbar-width:{width};overflow:{overflow};direction:{direction};box-sizing:{box_sizing}}} #child{{height:20px}} "
+        );
+        let (parsed, styles, _) = pipeline(
+            "<!doctype html><body><div id=box><div id=child></div></div></body>",
+            &css,
+            400.0,
+        );
+        let formatting = build_formatting_tree(&parsed.dom, &styles, &FormattingLimits::default());
+        for (metrics, classic) in [
+            (
+                ScrollbarMetrics {
+                    normal: 15.0,
+                    thin: 10.0,
+                },
+                true,
+            ),
+            (
+                ScrollbarMetrics {
+                    normal: 0.0,
+                    thin: 0.0,
+                },
+                false,
+            ),
+        ] {
+            let layout = layout_formatting_tree(
+                &parsed.dom,
+                &formatting,
+                &styles,
+                LayoutOptions {
+                    viewport: PhysicalSize {
+                        width: 400.0,
+                        height: 300.0,
+                    },
+                    scrollbar_metrics: metrics,
+                    ..LayoutOptions::default()
+                },
+                &SimpleTextMeasurer,
+            );
+            let box_fragment = fragment(&layout, find(&parsed.dom, "#box"));
+            let child = fragment(&layout, find(&parsed.dom, "#child"));
+            let crate::fragment::FragmentKind::Box(box_geo) = &box_fragment.kind else {
+                panic!("expected box")
+            };
+            let gutter_used = layout
+                .fragments
+                .scrollport(box_fragment.id)
+                .map_or_else(Default::default, |port| port.gutter);
+            let client = box_geo.client_rect(gutter_used);
+            let label = (gutter, direction, width, overflow, box_sizing, classic);
+            assert!(
+                near(box_fragment.rect.size.width, expected_outer),
+                "{label:?} {box_fragment:?}"
+            );
+            assert!(
+                near(
+                    child.rect.origin.x - box_fragment.rect.origin.x,
+                    if classic { expected_child_x } else { 8.0 }
+                ),
+                "{label:?} {child:?}"
+            );
+            assert!(
+                near(
+                    child.rect.size.width,
+                    if classic {
+                        expected_child_width
+                    } else {
+                        expected_outer - 16.0
+                    }
+                ),
+                "{label:?} {child:?}"
+            );
+            assert!(
+                near(
+                    client.size.width,
+                    if classic {
+                        expected_client_width
+                    } else {
+                        expected_outer - 6.0
+                    }
+                ),
+                "{label:?} {client:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn classic_forced_and_solved_auto_scrollbars_occupy_both_real_axes() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    let html = "<!doctype html><body><div id=box><div id=child></div></div></body>";
+    // Actual Chrome headless independent oracle (200px width, 5px padding,
+    // 3px border, thin 10px bars): geometry is unrelated to painting a thumb.
+    for (height, x, y, child_w, child_h, outer_h, client_w, client_h, scroll_w, scroll_h) in [
+        (
+            "80px", "auto", "auto", 100, 20, 96.0, 210.0, 90.0, 210.0, 90.0,
+        ),
+        (
+            "80px", "auto", "auto", 300, 20, 96.0, 210.0, 80.0, 310.0, 80.0,
+        ),
+        (
+            "80px", "auto", "auto", 100, 160, 96.0, 200.0, 90.0, 200.0, 170.0,
+        ),
+        (
+            "80px", "auto", "auto", 300, 160, 96.0, 200.0, 80.0, 310.0, 170.0,
+        ),
+        (
+            "80px", "scroll", "scroll", 100, 20, 96.0, 200.0, 80.0, 200.0, 80.0,
+        ),
+        (
+            "80px", "auto", "hidden", 300, 160, 96.0, 210.0, 80.0, 310.0, 170.0,
+        ),
+        (
+            "80px", "hidden", "auto", 300, 160, 96.0, 200.0, 90.0, 310.0, 170.0,
+        ),
+        (
+            "auto", "scroll", "auto", 300, 20, 46.0, 210.0, 30.0, 310.0, 30.0,
+        ),
+        (
+            "5px", "scroll", "scroll", 100, 20, 21.0, 200.0, 5.0, 200.0, 30.0,
+        ),
+        (
+            "80px", "auto", "auto", 200, 160, 96.0, 200.0, 80.0, 210.0, 170.0,
+        ),
+    ] {
+        let css = format!(
+            "{RESET} #box {{width:200px;height:{height};padding:5px;border:3px solid black;overflow-x:{x};overflow-y:{y};scrollbar-width:thin}} #child{{width:{child_w}px;height:{child_h}px}}"
+        );
+        let (parsed, _, layout) = pipeline_with_options(
+            html,
+            &css,
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 400.0,
+                    height: 300.0,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.0,
+                    thin: 10.0,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let node = find(&parsed.dom, "#box");
+        let rect = fragment(&layout, node).rect;
+        let port = scrollport(&layout, node);
+        let label = (height, x, y, child_w, child_h);
+        assert!(
+            near(rect.size.width, 216.0) && near(rect.size.height, outer_h),
+            "{label:?} {rect:?}"
+        );
+        assert!(
+            near(port.clip.size.width, client_w) && near(port.clip.size.height, client_h),
+            "{label:?} {port:?}"
+        );
+        assert!(
+            near(port.scrollable.width, scroll_w) && near(port.scrollable.height, scroll_h),
+            "{label:?} {port:?}"
+        );
+        assert!(
+            layout
+                .diagnostics
+                .iter()
+                .all(|d| d.code != crate::LayoutDiagnosticCode::ScrollbarFeedbackLimit),
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "table keeps measured root, body and positioned descendant geometry together"
+)]
+fn explicit_root_gutter_shortens_initial_containing_block_not_root_padding() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    let html = "<!doctype html><body><div id=child></div><div id=absolute></div><div id=fixed></div></body>";
+    // Independent Chrome standards-mode oracle at 800x600. The browser
+    // viewport's scrollbar is overlay/hidden while classic stable space
+    // remains reserved; clientWidth is the raw viewport.
+    for (root, body, html_x, html_w, fixed_x, abs_x, scroll_w) in [
+        ("", "", 10.0, 780.0, 780.0, 0.0, 800.0),
+        (
+            "scrollbar-gutter:stable",
+            "",
+            10.0,
+            765.0,
+            765.0,
+            0.0,
+            785.0,
+        ),
+        (
+            "scrollbar-gutter:stable both-edges",
+            "",
+            25.0,
+            750.0,
+            765.0,
+            15.0,
+            770.0,
+        ),
+        (
+            "direction:rtl;scrollbar-gutter:stable",
+            "",
+            10.0,
+            765.0,
+            765.0,
+            0.0,
+            785.0,
+        ),
+        (
+            "scrollbar-gutter:stable;scrollbar-width:thin",
+            "",
+            10.0,
+            770.0,
+            770.0,
+            0.0,
+            790.0,
+        ),
+        (
+            "scrollbar-gutter:stable;scrollbar-width:none",
+            "",
+            10.0,
+            780.0,
+            780.0,
+            0.0,
+            800.0,
+        ),
+        (
+            "",
+            "overflow:auto;scrollbar-gutter:stable",
+            10.0,
+            780.0,
+            780.0,
+            0.0,
+            800.0,
+        ),
+        (
+            "scrollbar-gutter:stable;overflow:clip",
+            "",
+            10.0,
+            765.0,
+            765.0,
+            0.0,
+            785.0,
+        ),
+    ] {
+        let css = format!(
+            "{RESET} html{{margin:10px;padding:10px;border:5px solid black;{root}}} body{{height:100px;margin:10px;{body}}} #child{{width:100%;height:10px}} #absolute{{position:absolute;left:0;top:0;width:20px;height:20px}} #fixed{{position:fixed;right:0;top:0;width:20px;height:20px}}"
+        );
+        let (parsed, _, layout) = pipeline_with_options(
+            html,
+            &css,
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 800.0,
+                    height: 600.0,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.0,
+                    thin: 10.0,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let rect = fragment(&layout, find(&parsed.dom, "html")).rect;
+        assert!(
+            near(rect.origin.x, html_x) && near(rect.size.width, html_w),
+            "{root} {body} {rect:?}"
+        );
+        assert!(
+            near(
+                fragment(&layout, find(&parsed.dom, "#fixed")).rect.origin.x,
+                fixed_x
+            ),
+            "{root} {body}"
+        );
+        assert!(
+            near(
+                fragment(&layout, find(&parsed.dom, "#absolute"))
+                    .rect
+                    .origin
+                    .x,
+                abs_x
+            ),
+            "{root} {body}"
+        );
+        assert!(
+            near(layout.fragments.scrollable_content_size.width, scroll_w),
+            "{root} {body} {:?}",
+            layout.fragments.scrollable_content_size
+        );
+        assert_eq!(layout.fragments.viewport.width, 800.0);
+        assert_eq!(layout.fragments.max_scroll_offset().x, 0.0);
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the measured table covers each independent overflow and block-margin combination"
+)]
+fn trailing_scrollport_padding_follows_only_static_flow_margin_area() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // Independent Chrome classical scrollbars, not the hidden scrollbar
+    // screenshot mode. Visual nested/positioned overflow remains reachable,
+    // but the parent padding is not appended again to every border box.
+    for (css, nested, client_w, client_h, scroll_w, scroll_h) in [
+        (
+            "#c{height:100px;margin-bottom:-10px}",
+            false,
+            100.,
+            100.,
+            100.,
+            100.,
+        ),
+        (
+            "#c{height:100px;margin-bottom:0}",
+            false,
+            85.,
+            100.,
+            85.,
+            110.,
+        ),
+        (
+            "#c{height:100px;margin-bottom:10px}",
+            false,
+            85.,
+            100.,
+            85.,
+            120.,
+        ),
+        (
+            "#c{height:130px;margin-bottom:-30px}",
+            false,
+            85.,
+            100.,
+            85.,
+            130.,
+        ),
+        (
+            "#c{height:80px}#d{height:100px}",
+            true,
+            100.,
+            100.,
+            100.,
+            100.,
+        ),
+        (
+            "#c{height:80px;margin-bottom:10px}#d{height:100px;margin-bottom:-20px}",
+            true,
+            100.,
+            100.,
+            100.,
+            100.,
+        ),
+        (
+            "#c{height:100px;width:100px;position:absolute;left:0;top:0}",
+            false,
+            100.,
+            100.,
+            100.,
+            100.,
+        ),
+        (
+            "#c{height:100px;width:100px;position:relative;left:5px}",
+            false,
+            85.,
+            85.,
+            110.,
+            110.,
+        ),
+        (
+            "#c{height:20px;width:100px;margin-right:-10px}",
+            false,
+            100.,
+            100.,
+            100.,
+            100.,
+        ),
+        ("#c{height:20px;width:100px}", false, 100., 85., 110., 85.),
+        (
+            "#c{height:20px;width:80px}#d{height:20px;width:110px}",
+            true,
+            100.,
+            85.,
+            110.,
+            85.,
+        ),
+    ] {
+        let markup = if nested {
+            "<!doctype html><body><div id=p><div id=c><div id=d></div></div></div></body>"
+        } else {
+            "<!doctype html><body><div id=p><div id=c></div></div></body>"
+        };
+        let (parsed, _, layout) = pipeline_with_options(
+            markup,
+            &format!(
+                "{RESET} #p{{position:relative;width:100px;height:100px;box-sizing:border-box;overflow:auto;padding-right:10px;padding-bottom:10px}} {css}"
+            ),
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 800.,
+                    height: 600.,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.,
+                    thin: 10.,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let port = scrollport(&layout, find(&parsed.dom, "#p"));
+        assert!(
+            near(port.clip.size.width, client_w) && near(port.clip.size.height, client_h),
+            "{css} {port:?}"
+        );
+        assert!(
+            near(port.scrollable.width, scroll_w) && near(port.scrollable.height, scroll_h),
+            "{css} {port:?}"
+        );
+    }
+}
+
+#[test]
+fn forced_classic_scrollbars_keep_physical_axes_in_orthogonal_writing_mode() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // Chrome uses the same physical overflow-x/y tracks in all writing modes
+    // for these empty inline-blocks. This does not assert full orthogonal flow.
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for (axis, height, client_w) in [("x", 17., 100.), ("y", 2., 85.)] {
+            let (parsed, _, layout) = pipeline_with_options(
+                "<!doctype html><body><div id=p></div></body>",
+                &format!(
+                    "{RESET} #p{{display:inline-block;width:100px;border:1px solid black;writing-mode:{mode};overflow-{axis}:scroll}}"
+                ),
+                LayoutOptions {
+                    viewport: PhysicalSize {
+                        width: 800.,
+                        height: 600.,
+                    },
+                    scrollbar_metrics: ScrollbarMetrics {
+                        normal: 15.,
+                        thin: 10.,
+                    },
+                    ..LayoutOptions::default()
+                },
+            );
+            let node = find(&parsed.dom, "#p");
+            assert!(
+                near(fragment(&layout, node).rect.size.height, height),
+                "{mode} {axis}"
+            );
+            let port = scrollport(&layout, node);
+            assert!(
+                near(port.clip.size.width, client_w) && near(port.clip.size.height, 0.),
+                "{mode} {axis} {port:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overflow_clip_margin_limits_descendant_overflow_forwarding_and_not_client_box() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    for (margin, extent, client) in [(0., 100., 100.), (10., 110., 85.), (100., 150., 85.)] {
+        let (parsed, _, layout) = pipeline_with_options(
+            "<!doctype html><body><div id=p><div id=clip><div id=child></div></div></div></body>",
+            &format!(
+                "{RESET} #p{{width:100px;height:100px;overflow:auto}} #clip{{width:100px;height:100px;overflow:clip;overflow-clip-margin:{margin}px}} #child{{width:200px;height:200px;position:relative;left:-50px;top:-50px}}"
+            ),
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 800.,
+                    height: 600.,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.,
+                    thin: 10.,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let outer = scrollport(&layout, find(&parsed.dom, "#p"));
+        let inner = scrollport(&layout, find(&parsed.dom, "#clip"));
+        assert!(
+            near(outer.clip.size.width, client) && near(outer.clip.size.height, client),
+            "{margin} {outer:?}"
+        );
+        assert!(
+            near(outer.scrollable.width, extent) && near(outer.scrollable.height, extent),
+            "{margin} {outer:?}"
+        );
+        assert!(near(inner.clip.size.width, 100.) && near(inner.clip.size.height, 100.));
+        assert!(near(inner.paint_clip_rect().size.width, 100. + 2. * margin));
+        assert_eq!(inner.max_programmatic_offset(), PhysicalPoint::default());
+    }
+}
+
+#[test]
+fn scrollable_clip_margin_can_shrink_but_border_box_cannot_expand_track_clip() {
+    for (value, expected) in [
+        ("content-box", 100.),
+        ("padding-box -10px", 100.),
+        ("padding-box 20px", 120.),
+        ("border-box -1000px", 120.),
+    ] {
+        let (parsed, _, layout) = pipeline(
+            "<!doctype html><body><div id=clip><div id=child></div></div></body>",
+            &format!(
+                "{RESET} #clip{{width:100px;height:100px;padding:10px;border:5px solid black;overflow:hidden;overflow-clip-margin:{value}}} #child{{width:200px;height:200px}}"
+            ),
+            800.,
+        );
+        let port = scrollport(&layout, find(&parsed.dom, "#clip"));
+        assert!(
+            near(port.clip.size.width, 120.) && near(port.paint_clip_rect().size.width, expected),
+            "{value} {port:?}"
+        );
+    }
+}
+
+#[test]
+fn collapsed_last_child_margin_does_not_invent_an_auto_scrollbar() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // Real Chrome CSS overflow-negative-margin-dynamic geometry: the
+    // auto-height parent's +10px and last child's -20px collapse to -10px.
+    let (parsed, _, layout) = pipeline_with_options(
+        "<!doctype html><body><div id=p><div id=c><div id=d></div></div><div id=target></div></div></body>",
+        &format!(
+            "{RESET} #p{{position:relative;width:100px;height:100px;box-sizing:border-box;overflow:auto;padding-bottom:10px}} #c{{margin-bottom:10px}} #d{{height:100px;margin-bottom:-20px}} #target{{position:absolute;top:10px;left:0}}"
+        ),
+        LayoutOptions {
+            viewport: PhysicalSize {
+                width: 800.,
+                height: 600.,
+            },
+            scrollbar_metrics: ScrollbarMetrics {
+                normal: 15.,
+                thin: 10.,
+            },
+            ..LayoutOptions::default()
+        },
+    );
+    let p = scrollport(&layout, find(&parsed.dom, "#p"));
+    assert!(
+        near(p.clip.size.width, 100.) && near(p.clip.size.height, 100.),
+        "{p:?}"
+    );
+    assert!(
+        near(p.scrollable.width, 100.) && near(p.scrollable.height, 100.),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn empty_auto_scrollport_does_not_grow_due_to_positioned_overflow() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // Chrome classical scrollbar oracle: an overflow:auto box with a
+    // zero-height flow child remains 0px tall, unlike overflow:scroll.
+    for (mode, flow_height, expected_height) in
+        [("auto", 0., 0.), ("auto", 1., 16.), ("scroll", 0., 15.)]
+    {
+        let (parsed, _, layout) = pipeline_with_options(
+            "<!doctype html><body><div id=p><div id=c><div id=d></div></div></div></body>",
+            &format!(
+                "{RESET} #p{{width:300px;overflow:{mode}}} #c{{height:{flow_height}px;position:relative}} #d{{position:absolute;top:0;left:0;width:300px;height:300px}}"
+            ),
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 800.,
+                    height: 600.,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.,
+                    thin: 10.,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let p = scrollport(&layout, find(&parsed.dom, "#p"));
+        assert!(
+            near(p.clip.size.width, 285.) && near(p.clip.size.height, flow_height),
+            "{p:?}"
+        );
+        assert!(
+            near(p.clip.size.height + p.gutter.bottom, expected_height),
+            "{p:?}"
+        );
+        assert!(
+            near(p.scrollable.width, 300.) && near(p.scrollable.height, 300.),
+            "{p:?}"
+        );
+    }
+}
+
+#[test]
+fn paint_containment_clips_overflow_from_ancestor_but_retains_own_extent() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    for declaration in ["contain:paint", "content-visibility:auto"] {
+        let (parsed, _, layout) = pipeline_with_options(
+            "<!doctype html><body><div id=p><div id=c><div id=d></div></div></div></body>",
+            &format!(
+                "{RESET} #p{{width:200px;height:150px;overflow:auto}} #c{{width:100px;height:100px;{declaration}}} #d{{width:400px;height:90px}}"
+            ),
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 800.,
+                    height: 600.,
+                },
+                scrollbar_metrics: ScrollbarMetrics {
+                    normal: 15.,
+                    thin: 10.,
+                },
+                ..LayoutOptions::default()
+            },
+        );
+        let p = scrollport(&layout, find(&parsed.dom, "#p"));
+        let c = scrollport(&layout, find(&parsed.dom, "#c"));
+        assert!(
+            near(p.clip.size.width, 200.) && near(p.clip.size.height, 150.),
+            "{p:?}"
+        );
+        assert!(
+            near(p.scrollable.width, 200.) && near(p.scrollable.height, 150.),
+            "{p:?}"
+        );
+        assert!(
+            c.clips_content && near(c.clip.size.width, 100.) && near(c.scrollable.width, 400.),
+            "{c:?}"
+        );
+        assert_eq!(c.max_scroll_offset(), PhysicalPoint::default());
+        assert_eq!(c.max_programmatic_offset(), PhysicalPoint::default());
     }
 }

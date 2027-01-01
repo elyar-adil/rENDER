@@ -922,6 +922,106 @@ keyword_enum!(Overflow {
     Scroll => "scroll",
     Auto => "auto",
 });
+keyword_enum!(OverflowClipMarginBox {
+    ContentBox => "content-box",
+    PaddingBox => "padding-box",
+    BorderBox => "border-box",
+});
+
+/// CSS Overflow: visual edge and signed length of the overflow paint clip.
+/// The used clip is bounded to the scrollport for scrollable overflow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverflowClipMargin {
+    pub visual_box: OverflowClipMarginBox,
+    pub offset: LengthPercentage,
+}
+
+impl OverflowClipMargin {
+    fn parse<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Self> {
+        let mut visual_box = None;
+        let mut offset = None;
+        while !input.is_exhausted() {
+            if visual_box.is_none()
+                && let Ok(value) =
+                    input.try_parse(|parser| parse_keyword(parser, OverflowClipMarginBox::parse))
+            {
+                visual_box = Some(value);
+            } else if offset.is_none() {
+                let value = parse_length_percentage(input, false)?;
+                if !value.is_length_only() {
+                    return Err(input.new_custom_error(()));
+                }
+                offset = Some(value);
+            } else {
+                return Err(input.new_custom_error(()));
+            }
+        }
+        if visual_box.is_none() && offset.is_none() {
+            return Err(input.new_custom_error(()));
+        }
+        Ok(Self {
+            visual_box: visual_box.unwrap_or(OverflowClipMarginBox::PaddingBox),
+            offset: offset.unwrap_or(LengthPercentage::Zero),
+        })
+    }
+
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        let offset = self.offset.to_css();
+        if self.visual_box == OverflowClipMarginBox::PaddingBox {
+            offset
+        } else if offset == "0px" {
+            self.visual_box.as_str().to_owned()
+        } else {
+            format!("{} {offset}", self.visual_box.as_str())
+        }
+    }
+}
+
+keyword_enum!(ScrollbarWidth {
+    Auto => "auto",
+    Thin => "thin",
+    None => "none",
+});
+
+/// CSS Overflow's `auto | stable && both-edges?` gutter grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbarGutter {
+    Auto,
+    Stable,
+    StableBothEdges,
+}
+
+impl ScrollbarGutter {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stable => "stable",
+            Self::StableBothEdges => "stable both-edges",
+        }
+    }
+
+    fn parse<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Self> {
+        let location = input.current_source_location();
+        let first = input.expect_ident_cloned()?;
+        if first.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if first.eq_ignore_ascii_case("stable") {
+            if input.is_exhausted() {
+                return Ok(Self::Stable);
+            }
+            input.expect_ident_matching("both-edges")?;
+            return Ok(Self::StableBothEdges);
+        }
+        if first.eq_ignore_ascii_case("both-edges") {
+            input.expect_ident_matching("stable")?;
+            return Ok(Self::StableBothEdges);
+        }
+        Err(location.new_custom_error(()))
+    }
+}
+
 keyword_enum!(Visibility {
     Visible => "visible",
     Hidden => "hidden",
@@ -1674,6 +1774,33 @@ pub enum CssColor {
     Alpha(Box<super::color::AlphaColor>),
 }
 
+/// CSS Scrollbars 1: an inherited UA palette or a thumb/track color pair.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScrollbarColor {
+    Auto,
+    Colors(CssColor, CssColor),
+}
+
+impl ScrollbarColor {
+    fn parse<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Self> {
+        if input
+            .try_parse(|parser| parser.expect_ident_matching("auto"))
+            .is_ok()
+        {
+            return Ok(Self::Auto);
+        }
+        Ok(Self::Colors(parse_color(input)?, parse_color(input)?))
+    }
+
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Colors(thumb, track) => format!("{} {}", thumb.to_css(), track.to_css()),
+        }
+    }
+}
+
 /// CSS UI 4 §7.1: the inherited accent color or the UA's default.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AccentColor {
@@ -1842,6 +1969,10 @@ pub enum TypedPropertyValue {
     BoxSizing(BoxSizing),
     MarginTrim(MarginTrim),
     Overflow(Overflow),
+    OverflowClipMargin(OverflowClipMargin),
+    ScrollbarColor(ScrollbarColor),
+    ScrollbarWidth(ScrollbarWidth),
+    ScrollbarGutter(ScrollbarGutter),
     Visibility(Visibility),
     Contain(Containment),
     ContainIntrinsicSize(ContainIntrinsicSize),
@@ -1919,6 +2050,10 @@ impl TypedPropertyValue {
             Self::BoxSizing(_) => "box-sizing",
             Self::MarginTrim(_) => "margin-trim",
             Self::Overflow(_) => "overflow",
+            Self::OverflowClipMargin(_) => "overflow-clip-margin",
+            Self::ScrollbarColor(_) => "scrollbar-color",
+            Self::ScrollbarWidth(_) => "scrollbar-width",
+            Self::ScrollbarGutter(_) => "scrollbar-gutter",
             Self::Visibility(_) => "visibility",
             Self::Contain(_) => "contain",
             Self::ContainIntrinsicSize(_) => "contain-intrinsic-size",
@@ -1996,6 +2131,10 @@ impl TypedPropertyValue {
             Self::BoxSizing(value) => value.as_str().to_owned(),
             Self::MarginTrim(value) => value.to_css(),
             Self::Overflow(value) => value.as_str().to_owned(),
+            Self::OverflowClipMargin(value) => value.to_css(),
+            Self::ScrollbarColor(value) => value.to_css(),
+            Self::ScrollbarWidth(value) => value.as_str().to_owned(),
+            Self::ScrollbarGutter(value) => value.as_str().to_owned(),
             Self::Visibility(value) => value.as_str().to_owned(),
             Self::Contain(value) => value.to_css(),
             Self::ContainIntrinsicSize(value) => value.to_css(),
@@ -2332,6 +2471,10 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "contain-intrinsic-block-size",
     "overflow-x",
     "overflow-y",
+    "scrollbar-width",
+    "scrollbar-gutter",
+    "overflow-clip-margin",
+    "scrollbar-color",
     "visibility",
     "object-fit",
     "object-position",
@@ -2645,6 +2788,16 @@ fn parse_property<'i>(
         "box-sizing" => parse_keyword(input, BoxSizing::parse).map(TypedPropertyValue::BoxSizing),
         "margin-trim" => MarginTrim::parse(input).map(TypedPropertyValue::MarginTrim),
         "overflow-x" | "overflow-y" => parse_overflow(input).map(TypedPropertyValue::Overflow),
+        "overflow-clip-margin" => {
+            OverflowClipMargin::parse(input).map(TypedPropertyValue::OverflowClipMargin)
+        }
+        "scrollbar-color" => ScrollbarColor::parse(input).map(TypedPropertyValue::ScrollbarColor),
+        "scrollbar-width" => {
+            parse_keyword(input, ScrollbarWidth::parse).map(TypedPropertyValue::ScrollbarWidth)
+        }
+        "scrollbar-gutter" => {
+            ScrollbarGutter::parse(input).map(TypedPropertyValue::ScrollbarGutter)
+        }
         "visibility" => parse_keyword(input, Visibility::parse).map(TypedPropertyValue::Visibility),
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
         "contain-intrinsic-width"
@@ -6511,6 +6664,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_overflow_clip_margin_visual_boxes_and_signed_lengths() {
+        for (source, canonical) in [
+            ("10px", "10px"),
+            ("padding-box 0px", "0px"),
+            ("content-box 0px", "content-box"),
+            ("10px border-box", "border-box 10px"),
+            ("padding-box -10px", "-10px"),
+            (
+                "border-box calc(0.5em + 100px)",
+                "border-box calc(0.5em + 100px)",
+            ),
+        ] {
+            assert_eq!(parse("overflow-clip-margin", source).to_css(), canonical);
+        }
+        for invalid in [
+            "margin-box",
+            "10%",
+            "calc(10px + 1%)",
+            "1px 2px",
+            "border-box padding-box",
+        ] {
+            assert!(
+                parse_typed_property("overflow-clip-margin", invalid)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            parse("scrollbar-color", "red blue"),
+            TypedPropertyValue::ScrollbarColor(super::ScrollbarColor::Colors(_, _))
+        ));
+        for invalid in ["auto auto", "red", "auto red"] {
+            assert!(
+                parse_typed_property("scrollbar-color", invalid)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn parses_direction_keywords() {
         assert_eq!(
             parse("direction", "rtl"),
@@ -6591,6 +6785,42 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_scrollbar_width_and_gutter_without_accepting_invalid_combinations() {
+        for (source, expected) in [
+            ("auto", "auto"),
+            ("stable", "stable"),
+            ("stable both-edges", "stable both-edges"),
+            ("both-edges stable", "stable both-edges"),
+            ("STABLE BOTH-EDGES", "stable both-edges"),
+        ] {
+            assert_eq!(parse("scrollbar-gutter", source).to_css(), expected);
+        }
+        for invalid in [
+            "auto both-edges",
+            "stable stable",
+            "both-edges",
+            "stable auto",
+            "1px",
+        ] {
+            assert!(
+                super::parse_typed_property("scrollbar-gutter", invalid)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        for width in ["auto", "thin", "none"] {
+            assert_eq!(parse("scrollbar-width", width).to_css(), width);
+        }
+        for invalid in ["thick", "10px", "thin none"] {
+            assert!(
+                super::parse_typed_property("scrollbar-width", invalid)
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

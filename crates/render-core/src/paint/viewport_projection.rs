@@ -405,6 +405,7 @@ pub(crate) fn build(
         if let (Some(node), Some(port)) = (fragment.source, fragments.scrollport(id)) {
             let max = port.max_programmatic_offset();
             if port.clips_content {
+                let paint_clip = port.paint_clip_rect();
                 let index = scroll.len();
                 child_placement.scroll = Some(index);
                 scroll.push(ScrollStep {
@@ -412,10 +413,10 @@ pub(crate) fn build(
                     node,
                     max,
                     clip: ElementRect {
-                        x: port.clip.origin.x,
-                        y: port.clip.origin.y,
-                        width: port.clip.size.width,
-                        height: port.clip.size.height,
+                        x: paint_clip.origin.x,
+                        y: paint_clip.origin.y,
+                        width: paint_clip.size.width,
+                        height: paint_clip.size.height,
                     },
                     space,
                     transform: chain,

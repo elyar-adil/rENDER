@@ -24,7 +24,7 @@
 //! reachable extent and does not claim RTL scroll-origin mirroring. That is the
 //! remaining RTL sub-case for overflow, kept explicit rather than approximated.
 
-use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::geometry::{EdgeSizes, PhysicalPoint, PhysicalRect, PhysicalSize};
 
 /// What a box does with the content that exceeds its padding box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +55,13 @@ pub struct ScrollportGeometry {
     pub clips_content: bool,
     /// CSS overflow is applied at the viewport, not at this element.
     pub overflow_propagated: bool,
-    /// The padding box in document space. Content is painted only inside it and
+    /// Reserved classic scrollbar strips; zero for overlay/default scrollports.
+    pub gutter: EdgeSizes,
+    /// The padding box, excluding any reserved scrollbar strips, in document space. Content is painted only inside it and
     /// the scroll offset moves the content within it.
     pub clip: PhysicalRect,
+    /// An explicitly adjusted overflow paint edge, not CSSOM client geometry.
+    pub paint_clip: Option<PhysicalRect>,
     /// The content extent reachable by scrolling, measured from the clip's
     /// origin. Never smaller than the clip itself, so a box with nothing to
     /// scroll has a zero range.
@@ -70,6 +74,11 @@ pub struct ScrollportGeometry {
 }
 
 impl ScrollportGeometry {
+    #[must_use]
+    pub fn paint_clip_rect(&self) -> PhysicalRect {
+        self.paint_clip.unwrap_or(self.clip)
+    }
+
     /// Largest positive physical offset reachable by user input.
     #[must_use]
     pub fn max_scroll_offset(&self) -> PhysicalPoint {

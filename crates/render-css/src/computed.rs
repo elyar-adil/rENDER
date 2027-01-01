@@ -106,6 +106,7 @@ impl PropertyRegistry {
             ("color", "canvastext"),
             ("color-scheme", "normal"),
             ("accent-color", "auto"),
+            ("scrollbar-color", "auto"),
             ("direction", "ltr"),
             ("font-family", "system-ui"),
             ("font-size", "medium"),
@@ -251,6 +252,9 @@ impl PropertyRegistry {
             ("zoom", "1"),
             ("overflow-x", "visible"),
             ("overflow-y", "visible"),
+            ("scrollbar-width", "auto"),
+            ("scrollbar-gutter", "auto"),
+            ("overflow-clip-margin", "0px"),
             ("box-sizing", "content-box"),
             ("margin-trim", "none"),
             ("z-index", "auto"),
@@ -2024,6 +2028,18 @@ fn apply_registered_property(
     {
         match typed {
             Ok(value) => {
+                // This pair has canonical keyword serialization, including the
+                // unordered gutter grammar. Keep computed CSS text consistent.
+                if matches!(
+                    value,
+                    TypedPropertyValue::ScrollbarWidth(_)
+                        | TypedPropertyValue::ScrollbarGutter(_)
+                        | TypedPropertyValue::OverflowClipMargin(_)
+                        | TypedPropertyValue::ScrollbarColor(_)
+                ) && let Ok(tokens) = tokenize(&value.to_css(), limits)
+                {
+                    computed = Some(ComputedValue::new(tokens));
+                }
                 let value = Arc::new(value);
                 typed_properties.insert(name.to_owned(), Arc::clone(&value));
                 typed_value = Some(value);

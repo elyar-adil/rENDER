@@ -5,7 +5,9 @@
 //! positioned layout and `offsetParent`.
 
 use crate::computed::ComputedStyle;
-use crate::properties::{ContentVisibility, Position, TransformList, TypedPropertyValue};
+use crate::properties::{
+    Containment, ContentVisibility, Position, TransformList, TypedPropertyValue,
+};
 
 #[must_use]
 pub fn position(style: Option<&ComputedStyle>) -> Position {
@@ -15,6 +17,33 @@ pub fn position(style: Option<&ComputedStyle>) -> Position {
     }
 }
 
+/// The containment behavior applied to a principal box. CSS Containment 2
+/// makes layout, style and paint containment active for `content-visibility`
+/// `auto` and `hidden`, without changing the computed value of `contain`.
+/// Hidden skips contents and therefore applies size containment too. Auto's
+/// size containment depends on whether contents are skipped; this engine's
+/// conservative visible-layout path does not skip offscreen auto contents.
+#[must_use]
+pub fn effective_containment(style: Option<&ComputedStyle>) -> Containment {
+    let mut contain = match style.and_then(|style| style.typed("contain")) {
+        Some(TypedPropertyValue::Contain(value)) => *value,
+        _ => Containment::default(),
+    };
+    if let Some(TypedPropertyValue::ContentVisibility(
+        visibility @ (ContentVisibility::Auto | ContentVisibility::Hidden),
+    )) = style.and_then(|style| style.typed("content-visibility"))
+    {
+        contain.layout = true;
+        contain.style = true;
+        contain.paint = true;
+        if *visibility == ContentVisibility::Hidden {
+            contain.size = true;
+            contain.inline_size = false;
+        }
+    }
+    contain
+}
+
 /// A principal box can establish both absolute and fixed-position containing
 /// blocks even with `position: static` (CSS Position 3 §2.1, CSS Contain 2).
 #[must_use]
@@ -22,13 +51,9 @@ pub fn establishes_fixed_containing_block(style: Option<&ComputedStyle>) -> bool
     let Some(style) = style else {
         return false;
     };
-    if matches!(style.typed("contain"), Some(TypedPropertyValue::Contain(value)) if value.has_layout_containment() || value.has_paint_containment())
-        || matches!(
-            style.typed("content-visibility"),
-            Some(TypedPropertyValue::ContentVisibility(
-                ContentVisibility::Hidden | ContentVisibility::Auto
-            ))
-        )
+    let contain = effective_containment(Some(style));
+    if contain.has_layout_containment()
+        || contain.has_paint_containment()
         || matches!(style.typed("transform"), Some(TypedPropertyValue::Transform(TransformList(functions))) if !functions.is_empty())
     {
         return true;

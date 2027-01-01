@@ -35,8 +35,8 @@ pub use linebreak::{
 pub use scrollport::{ClipMode, ScrollAxisMode, ScrollportGeometry};
 pub use solver::{
     ImageResourceProvider, LayoutDiagnostic, LayoutDiagnosticCode, LayoutLimits, LayoutOptions,
-    LayoutOutput, SimpleTextMeasurer, TextMeasure, TextMeasurer, TextSpacing, TextStyle,
-    is_word_separator, layout_formatting_tree, layout_formatting_tree_with_containers,
+    LayoutOutput, ScrollbarMetrics, SimpleTextMeasurer, TextMeasure, TextMeasurer, TextSpacing,
+    TextStyle, is_word_separator, layout_formatting_tree, layout_formatting_tree_with_containers,
     layout_formatting_tree_with_images, layout_formatting_tree_with_images_and_containers,
 };
 pub use sticky::{
