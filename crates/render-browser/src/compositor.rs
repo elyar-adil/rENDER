@@ -32,6 +32,44 @@ use crate::worker::{
     RenderWorkerStartError,
 };
 
+/// A small browser-shell overlay already composited over current page
+/// pixels. It is expressed in absolute physical window coordinates, so both
+/// presenters can incorporate it before the single accepted page present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedPageOverlay {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl PackedPageOverlay {
+    /// Reject malformed or out-of-page overlays before touching the native
+    /// backing store. The caller can recover through a full frame.
+    #[must_use]
+    pub fn fits_page(
+        &self,
+        window: (u32, u32),
+        page_origin: (u32, u32),
+        page_size: (u32, u32),
+    ) -> bool {
+        let right = self.x.checked_add(self.width);
+        let bottom = self.y.checked_add(self.height);
+        self.width != 0
+            && self.height != 0
+            && (self.width as usize).checked_mul(self.height as usize) == Some(self.pixels.len())
+            && self.x >= page_origin.0
+            && self.y >= page_origin.1
+            && right.is_some_and(|right| {
+                right <= window.0 && right <= page_origin.0.saturating_add(page_size.0)
+            })
+            && bottom.is_some_and(|bottom| {
+                bottom <= window.1 && bottom <= page_origin.1.saturating_add(page_size.1)
+            })
+    }
+}
+
 /// A platform surface the shell can present an accepted page frame into.
 ///
 /// The browser shell implements this over its native window buffer. The trait
@@ -74,6 +112,13 @@ pub trait PlatformPresenter: Send {
         false
     }
 
+    /// Whether the installed native sink can consume the worker's original
+    /// RGBA surface directly, without needing a packed CPU viewport.
+    /// Other presenters retain the existing packed acceptance path.
+    fn prefers_rgba_page(&self) -> bool {
+        false
+    }
+
     /// Composites one page surface at `origin` into the last full frame and
     /// presents the window without touching the chrome.
     ///
@@ -105,6 +150,25 @@ pub trait PlatformPresenter: Send {
         origin_y: u32,
     ) -> Result<Duration, String> {
         self.present_page(page, origin_x, origin_y)
+    }
+
+    /// Present current page pixels and an already composited native overlay
+    /// atomically. Presenters without overlay support must fail closed rather
+    /// than showing a page with an erased scrollbar or other overlay.
+    /// # Errors
+    /// Returns the platform's failure text if the overlay or present fails.
+    fn present_packed_page_with_overlay(
+        &mut self,
+        page: &Surface,
+        packed_rgb: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+        overlay: Option<&PackedPageOverlay>,
+    ) -> Result<Duration, String> {
+        if overlay.is_some() {
+            return Err("native page overlays are not supported".to_owned());
+        }
+        self.present_packed_page(page, packed_rgb, origin_x, origin_y)
     }
 }
 
@@ -298,6 +362,24 @@ pub fn present_packed_page(
     let sink = presenter.as_mut()?;
     let elapsed = sink
         .present_packed_page(page, packed_rgb, origin.0, origin.1)
+        .ok()?;
+    (!sink.needs_present_retry()).then_some(elapsed)
+}
+
+/// Presents a page and its native overlay in the same platform operation.
+/// The drawable retry gate is identical to the existing packed path.
+#[must_use]
+pub fn present_packed_page_with_overlay(
+    presenter: &SharedPresenter,
+    page: &Surface,
+    packed_rgb: &[u32],
+    origin: (u32, u32),
+    overlay: Option<&PackedPageOverlay>,
+) -> Option<Duration> {
+    let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
+    let sink = presenter.as_mut()?;
+    let elapsed = sink
+        .present_packed_page_with_overlay(page, packed_rgb, origin.0, origin.1, overlay)
         .ok()?;
     (!sink.needs_present_retry()).then_some(elapsed)
 }

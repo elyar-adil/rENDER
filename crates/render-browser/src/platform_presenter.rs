@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use render_browser::compositor::PlatformPresenter;
+use render_browser::compositor::{PackedPageOverlay, PlatformPresenter};
 use render_core::paint::Surface;
 use softbuffer::{Context, Surface as WindowSurface};
 use winit::window::Window;
@@ -163,9 +163,29 @@ impl PlatformPresenter for SoftbufferPresenter {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String> {
+        self.present_packed_page_with_overlay(page, packed_rgb, origin_x, origin_y, None)
+    }
+
+    fn present_packed_page_with_overlay(
+        &mut self,
+        page: &Surface,
+        packed_rgb: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+        overlay: Option<&PackedPageOverlay>,
+    ) -> Result<Duration, String> {
         let started = Instant::now();
         if self.width == 0 || self.height == 0 || self.base.is_empty() {
             return Err("no full window frame has been presented yet".to_owned());
+        }
+        if overlay.is_some_and(|patch| {
+            !patch.fits_page(
+                (self.width, self.height),
+                (origin_x, origin_y),
+                (page.width(), page.height()),
+            )
+        }) {
+            return Err("native overlay exceeds current page".to_owned());
         }
         let damage = replace_page_pixels(
             &mut self.base,
@@ -174,12 +194,23 @@ impl PlatformPresenter for SoftbufferPresenter {
             (page.width(), page.height()),
             (origin_x, origin_y),
         )?;
+        if let Some(patch) = overlay {
+            replace_overlay_pixels(&mut self.base, self.width, patch);
+        }
         if let Some(damage) = damage {
             self.write_base_damage(&[damage])?;
         } else {
             self.write_base()?;
         }
         Ok(started.elapsed())
+    }
+}
+
+fn replace_overlay_pixels(base: &mut [u32], width: u32, patch: &PackedPageOverlay) {
+    let count = patch.width as usize;
+    for (row, pixels) in patch.pixels.chunks_exact(count).enumerate() {
+        let start = (patch.y as usize + row) * width as usize + patch.x as usize;
+        base[start..start + count].copy_from_slice(pixels);
     }
 }
 
@@ -249,5 +280,57 @@ mod tests {
         );
         assert!(replace_page_pixels(&mut window, (6, 5), &page[..11], (4, 3), (0, 0)).is_err());
         assert_eq!(window, unchanged);
+    }
+
+    #[test]
+    fn accepted_overlay_replaces_only_current_thumb_and_rejects_bad_bounds() {
+        let mut window = vec![0x00ab_cdef; 40];
+        let page = (0..30).collect::<Vec<_>>();
+        let patch = PackedPageOverlay {
+            x: 3,
+            y: 2,
+            width: 2,
+            height: 3,
+            pixels: vec![0x42; 6],
+        };
+        assert!(patch.fits_page((5, 8), (0, 2), (5, 6)));
+        replace_page_pixels(&mut window, (5, 8), &page, (5, 6), (0, 2)).unwrap();
+        replace_overlay_pixels(&mut window, 5, &patch);
+        assert_eq!(&window[..10], &[0x00ab_cdef; 10]);
+        for (index, pixel) in page.iter().enumerate() {
+            let y = index / 5 + 2;
+            let x = index % 5;
+            assert_eq!(
+                window[index + 10],
+                if (3..5).contains(&x) && (2..5).contains(&y) {
+                    0x42
+                } else {
+                    *pixel
+                }
+            );
+        }
+        let moved = PackedPageOverlay {
+            y: 5,
+            ..patch.clone()
+        };
+        replace_page_pixels(&mut window, (5, 8), &page, (5, 6), (0, 2)).unwrap();
+        replace_overlay_pixels(&mut window, 5, &moved);
+        // Replacing raw page pixels removed the previous thumb before the new
+        // one was composited. Nothing stale remains under the old rectangle.
+        assert_eq!(&window[13..15], &[3, 4]);
+        assert!(
+            !PackedPageOverlay {
+                y: 6,
+                ..patch.clone()
+            }
+            .fits_page((5, 8), (0, 2), (5, 6))
+        );
+        assert!(
+            !PackedPageOverlay {
+                pixels: vec![],
+                ..patch
+            }
+            .fits_page((5, 8), (0, 2), (5, 6))
+        );
     }
 }

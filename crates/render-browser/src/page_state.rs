@@ -3,6 +3,7 @@
 use crate::ACTIVE_PAGE_TURN_BUDGET;
 use crate::fetch_handles::CachedBatchHandle;
 use crate::fetch_handles::CachedRequestHandle;
+use crate::frame::surface_to_softbuffer;
 use crate::interaction_state;
 use crate::interaction_state::FocusSource;
 use crate::page_selection::PageSelection;
@@ -54,6 +55,7 @@ use render_core::paint::Color;
 use render_core::paint::CompositorCache;
 use render_core::paint::DisplayList;
 use render_core::paint::PaintScene;
+use render_core::paint::Surface;
 use render_core::script::ScriptScheduling;
 use render_net::Url;
 use render_net::{FetchResponse, FetchResult};
@@ -196,7 +198,13 @@ pub(super) struct PageState {
     /// zero, and resubmitting a zero-sized viewport would cancel the tab
     /// instead of rendering the document the request was made for.
     pub(super) render_dirty_viewport: Option<WindowSize<u32>>,
+    /// Canonical packed CPU raster when a full frame or CPU fallback owns
+    /// the current pixels. Empty when the accepted GPU page owns RGBA below.
     pub(super) frame: Vec<u32>,
+    /// A GPU-presented scroll frame can retain the worker's original RGBA
+    /// allocation without also packing a complete CPU viewport. Exactly one
+    /// of these representations owns the accepted page pixels at a time.
+    pub(super) accepted_rgba: Option<Surface>,
     /// CSS-pixel viewport this document is laid out in. Script geometry, media
     /// queries, hit testing and scroll offsets all use this unit.
     pub(super) viewport: WindowSize<u32>,
@@ -477,6 +485,48 @@ fn page_scene<'a>(
 }
 
 impl PageState {
+    pub(super) fn has_accepted_raster(&self) -> bool {
+        self.accepted_rgba.is_some() || !self.frame.is_empty()
+    }
+
+    pub(super) fn clear_accepted_raster(&mut self) {
+        self.accepted_rgba = None;
+        self.frame.clear();
+    }
+
+    pub(super) fn install_packed_raster(&mut self, pixels: Vec<u32>) {
+        self.accepted_rgba = None;
+        self.frame = pixels;
+    }
+
+    pub(super) fn install_surface_as_packed(&mut self, surface: &Surface) {
+        // The accepted worker frame supersedes the previous RGBA allocation
+        // even if the installed presenter now needs CPU pixels. Release the
+        // old RGBA before allocating the new packed representation.
+        self.accepted_rgba = None;
+        self.frame = surface_to_softbuffer(surface);
+    }
+
+    pub(super) fn install_rgba_raster(&mut self, surface: Surface) {
+        // Release the old packed allocation rather than retaining two
+        // viewport-sized representations of an accepted GPU page.
+        self.frame = Vec::new();
+        self.accepted_rgba = Some(surface);
+    }
+
+    pub(super) fn ensure_packed_raster(&mut self) {
+        if let Some(surface) = self.accepted_rgba.take() {
+            self.frame = surface_to_softbuffer(&surface);
+            if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+                eprintln!(
+                    "render-browser materialized accepted GPU page rgba_bytes={} packed_bytes={}",
+                    std::mem::size_of_val(surface.pixels()),
+                    std::mem::size_of_val(self.frame.as_slice())
+                );
+            }
+        }
+    }
+
     pub(super) fn new(source: PageSource) -> Self {
         let mut first_entry = HistoryEntry::new(source.target.history_url());
         first_entry.document = Some(FIRST_DOCUMENT_SERIAL);
@@ -543,6 +593,7 @@ impl PageState {
             render_dirty: false,
             render_dirty_viewport: None,
             frame: Vec::new(),
+            accepted_rgba: None,
             viewport: WindowSize::new(0, 0),
             surface_size: WindowSize::new(0, 0),
             requested_viewport: WindowSize::new(0, 0),
@@ -714,7 +765,7 @@ impl PageState {
         self.initial_script_scan_completed = false;
         self.render_dirty = false;
         self.render_dirty_viewport = None;
-        self.frame.clear();
+        self.clear_accepted_raster();
         self.viewport = WindowSize::new(0, 0);
         self.surface_size = WindowSize::new(0, 0);
         self.requested_viewport = WindowSize::new(0, 0);

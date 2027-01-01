@@ -22,8 +22,9 @@ use crate::fetch_handles::CachedRequestHandle;
 use crate::fetch_handles::CachedRequestState;
 use crate::frame::FrameDamage;
 use crate::frame::FrameRect;
+use crate::frame::ScrollbarPatchPixels;
 use crate::frame::blit_page;
-use crate::frame::surface_to_softbuffer;
+use crate::frame::prepare_scrollbar_patch;
 use crate::interaction_state::FocusSource;
 use crate::page_source::PageSource;
 use crate::page_source::error_source;
@@ -82,7 +83,7 @@ use render_browser::compositor::CompositorScroll;
 use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
-use render_browser::compositor::present_packed_page;
+use render_browser::compositor::present_packed_page_with_overlay;
 use render_browser::cors;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
@@ -904,7 +905,7 @@ impl BrowserApp {
         }
         if viewport.width == 0 || viewport.height == 0 {
             page.render_generation = page.render_generation.saturating_add(1);
-            page.frame.clear();
+            page.clear_accepted_raster();
             page.viewport = viewport;
             page.surface_size = WindowSize::new(0, 0);
             page.expected_render = None;
@@ -1321,6 +1322,10 @@ impl BrowserApp {
     /// is deliberately on the app event thread, after the exact current
     /// active-page identity is accepted. A cancelled, inactive, or superseded
     /// worker result cannot reach the platform sink before this gate.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the exact identity, current overlay and native accepted presentation stay ordered"
+    )]
     fn commit_compositor_frame(&mut self, completed: CompletedRender<CompositorFrame>) {
         let identity = completed.identity;
         let Some(id) = self
@@ -1373,7 +1378,6 @@ impl BrowserApp {
             }
         };
         page.surface_size = WindowSize::new(frame.surface.width(), frame.surface.height());
-        page.frame = surface_to_softbuffer(&frame.surface);
         page.page.runtime_mut().install_viewport(
             page.viewport.width as f32,
             page.viewport.height as f32,
@@ -1388,27 +1392,97 @@ impl BrowserApp {
         let needs_resubmit = dirty;
         let can_present = active
             && !page.has_page_selection()
+            && self.content_editor.is_none()
             && self.popup.is_none()
             && self.address_menu.is_none();
+        let direct_rgba = can_present
+            && self
+                .presenter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|sink| sink.prefers_rgba_page());
+        if !direct_rgba {
+            page.install_surface_as_packed(&frame.surface);
+        }
         let present_time = if can_present {
             self.layout.as_ref().and_then(|layout| {
-                present_packed_page(
+                // The worker returns raw document pixels, not the browser's
+                // own scrollbar. A native window must present its current
+                // thumb in the same operation, never erase it with raw page
+                // pixels. Focused native caret/selection use the ordinary
+                // full-compose path above. Test sinks without a window still
+                // receive canonical raw pixels.
+                let overlay = if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    if self.frame_size != size {
+                        return None;
+                    }
+                    if let Some(geometry) = scrollbar_geometry(
+                        layout.content,
+                        page.scroll.content_height(),
+                        page.scroll.viewport_height(),
+                        page.scroll.offset_y(),
+                        layout.scale,
+                    ) {
+                        let pixels = if direct_rgba {
+                            ScrollbarPatchPixels::Rgba(frame.surface.pixels())
+                        } else {
+                            ScrollbarPatchPixels::Packed(&page.frame)
+                        };
+                        Some(prepare_scrollbar_patch(
+                            &mut self.frame,
+                            size,
+                            (pixels, page.surface_size, layout.chrome_height),
+                            &geometry,
+                            (
+                                self.scrollbar_hot || self.scrollbar_drag.is_some(),
+                                self.scrollbar_drag.is_some(),
+                            ),
+                            self.theme,
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                present_packed_page_with_overlay(
                     &self.presenter,
                     &frame.surface,
-                    &page.frame,
+                    if direct_rgba { &[] } else { &page.frame },
                     (0, layout.chrome_height),
+                    overlay.as_ref(),
                 )
             })
         } else {
             None
         };
+        if direct_rgba {
+            if present_time.is_some() {
+                // The GPU already uploaded the exact accepted RGBA surface.
+                // Move that allocation into the page; no full packed buffer
+                // or duplicate viewport is needed until a CPU consumer asks.
+                page.install_rgba_raster(frame.surface);
+            } else {
+                // A rejected overlay/drawable/device cannot leave the old
+                // page as canonical. Install this accepted worker frame in
+                // the CPU representation before ordinary compose/retry.
+                page.install_surface_as_packed(&frame.surface);
+            }
+        }
         if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            let rgba_bytes = page
+                .accepted_rgba
+                .as_ref()
+                .map_or(0, |surface| std::mem::size_of_val(surface.pixels()));
             eprintln!(
-                "render-browser composited scroll page={} generation={} render_time_us={} present_time_us={:?}",
+                "render-browser composited scroll page={} generation={} render_time_us={} present_time_us={:?} rgba_bytes={rgba_bytes} packed_capacity_bytes={}",
                 identity.tab_id,
                 identity.generation,
                 frame.render_time.as_micros(),
-                present_time.map(|time| time.as_micros())
+                present_time.map(|time| time.as_micros()),
+                page.frame.capacity() * std::mem::size_of::<u32>()
             );
         }
         if active {
@@ -1479,7 +1553,7 @@ impl BrowserApp {
                 && page
                     .committed_render
                     .is_none_or(|previous| completed.identity.generation > previous.generation)
-                && (page.frame.is_empty()
+                && (!page.has_accepted_raster()
                     || completed.identity.scroll_offset.y.to_bits()
                         == page.scroll.offset_y().to_bits())
         });
@@ -1589,7 +1663,7 @@ impl BrowserApp {
             if let Some(worker) = &self.compositor_worker {
                 worker.cancel_tab(id.as_u64());
             }
-            page.frame = frame.frame;
+            page.install_packed_raster(frame.frame);
             page.surface_size = frame.viewport;
             page.viewport = WindowSize::new(
                 completed.identity.viewport.width,
@@ -1909,7 +1983,8 @@ impl BrowserApp {
         } else {
             0x00ff_ffff
         });
-        if let Some(page) = self.pages.get(&self.tabs.active_id()) {
+        if let Some(page) = self.pages.get_mut(&self.tabs.active_id()) {
+            page.ensure_packed_raster();
             let preview = preview_visible
                 .then(|| {
                     page.navigation
@@ -2722,6 +2797,22 @@ impl BrowserApp {
     }
 
     pub(super) fn present(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.cpu_frame_stale && !self.frame_damage.full && self.frame_damage.rects.is_empty() {
+            // An accepted dedicated page already reached the platform; an
+            // otherwise empty RedrawRequested has nothing to present. Do not
+            // rewrite the entire stale CPU frame merely to return on empty
+            // damage below. Drawable/device retries still require composition.
+            let presenter = self
+                .presenter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if presenter
+                .as_ref()
+                .is_some_and(|sink| !sink.needs_present_retry())
+            {
+                return Ok(());
+            }
+        }
         if self.cpu_frame_stale
             && let Some(size) = self.window.as_ref().map(|window| window.inner_size())
         {
@@ -6621,7 +6712,7 @@ impl BrowserApp {
     /// iframe's painted image into an event dispatched in its outer document.
     fn content_pointer_target(&self) -> Option<render_core::dom::NodeId> {
         let page = self.pages.get(&self.tabs.active_id())?;
-        if page.frame.is_empty() && page.display_list.is_none() {
+        if !page.has_accepted_raster() && page.display_list.is_none() {
             return None;
         }
         let dom = page.page.document().dom();
@@ -7395,8 +7486,10 @@ impl BrowserApp {
             // Scrolling moves the content under a stationary pointer, so the
             // hover chain changes even without a CursorMoved event.
             let hover_changed = self.refresh_content_hover();
+            let dedicated =
+                viewport.is_some_and(|viewport| self.can_composite_scroll(id, viewport));
             if let Some(viewport) = viewport {
-                if self.can_composite_scroll(id, viewport) {
+                if dedicated {
                     // A hover change needs a new style pass, but it must not
                     // displace the scroll frame: the retained compositor keeps
                     // the page moving while the styled frame builds in the
@@ -7422,7 +7515,19 @@ impl BrowserApp {
             {
                 self.start_images(id);
             }
-            self.repaint_chrome();
+            // A fixed/sticky scene cannot be provisionally shifted. Keep its
+            // last exact native page and thumb until the dedicated worker's
+            // accepted frame replaces them together; browser chrome did not
+            // change. The shifted/fallback/selection paths retain the
+            // previous full-compose behavior and damage bookkeeping.
+            if shifted
+                || !dedicated
+                || self.content_editor.is_some()
+                || self.popup.is_some()
+                || self.address_menu.is_some()
+            {
+                self.repaint_chrome();
+            }
         }
         changed
     }
@@ -7456,6 +7561,10 @@ impl BrowserApp {
         else {
             return false;
         };
+        // This provisional document-only bitmap path is a genuine CPU
+        // consumer. Materialize the exact current GPU page before shifting;
+        // fixed/sticky scenes returned above and keep their lazy RGBA.
+        page.ensure_packed_raster();
         let width = page.surface_size.width as usize;
         let height = page.surface_size.height as usize;
         if width == 0 || height == 0 || page.frame.len() != width.saturating_mul(height) {

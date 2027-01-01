@@ -443,3 +443,203 @@ fn actual_display_list_native_hit_regions_at_sticky_offset() {
         }
     }
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the actual app identity, ownership, full fallback and drawable retry oracles remain in one state sequence"
+)]
+fn gpu_scroll_owns_worker_rgba_and_cpu_retry_materializes_only_current_pixels() {
+    use std::sync::atomic::AtomicBool;
+
+    struct RgbaSink {
+        accepted: Arc<Mutex<Vec<(usize, usize)>>>,
+        retry: Arc<AtomicBool>,
+    }
+
+    impl PlatformPresenter for RgbaSink {
+        fn prefers_rgba_page(&self) -> bool {
+            true
+        }
+
+        fn needs_present_retry(&self) -> bool {
+            self.retry.load(Ordering::SeqCst)
+        }
+
+        fn present_full(&mut self, _: &[u32], _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn present_page(&mut self, _: &Surface, _: u32, _: u32) -> Result<Duration, String> {
+            Err("the current accepted page must go through the overlay-aware path".into())
+        }
+
+        fn present_packed_page_with_overlay(
+            &mut self,
+            page: &Surface,
+            packed: &[u32],
+            _: u32,
+            _: u32,
+            _: Option<&render_browser::compositor::PackedPageOverlay>,
+        ) -> Result<Duration, String> {
+            assert!(
+                packed.is_empty(),
+                "RGBA-capable sink must not allocate an entire packed viewport"
+            );
+            self.accepted.lock().unwrap().push((
+                page.pixels().as_ptr() as usize,
+                std::mem::size_of_val(page.pixels()),
+            ));
+            Ok(Duration::ZERO)
+        }
+    }
+
+    let Fixture {
+        mut app,
+        tab,
+        viewport,
+        ..
+    } = fixture();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let retry = Arc::new(AtomicBool::new(false));
+    *app.presenter.lock().unwrap() = Some(Box::new(RgbaSink {
+        accepted: Arc::clone(&accepted),
+        retry: Arc::clone(&retry),
+    }));
+    let expected = |app: &BrowserApp| {
+        let page = &app.pages[&tab];
+        render_core::paint::CpuRasterizer
+            .rasterize_request(
+                render_core::paint::RasterRequest::new(
+                    page.paint_scene.as_ref().unwrap(),
+                    page.raster_background,
+                    app.fonts.as_ref(),
+                )
+                .with_images(&page.paint_images)
+                .with_viewport_origin(PhysicalPoint {
+                    x: 0.0,
+                    y: page.scroll.offset_y(),
+                }),
+                &render_core::paint::NoRasterCancellation,
+            )
+            .unwrap()
+            .surface
+    };
+
+    app.schedule_page_render(tab, viewport, true);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    let full = expected(&app);
+    let page = &app.pages[&tab];
+    let surface = page.accepted_rgba.as_ref().expect("GPU-owned worker frame");
+    let (accepted_ptr, accepted_bytes) = accepted.lock().unwrap()[0];
+    assert_eq!(surface.pixels().as_ptr() as usize, accepted_ptr);
+    assert_eq!(accepted_bytes, std::mem::size_of_val(surface.pixels()));
+    assert_eq!(*surface, full);
+    assert!(page.has_accepted_raster());
+    assert_eq!(page.frame.capacity(), 0, "no duplicate packed allocation");
+    assert!(app.cpu_frame_stale);
+
+    // The empty packed vector must not bypass current-scroll validation of a
+    // stale full frame. This is the former first-paint guard in the app.
+    let stale = test_render_identity(tab, page.document_serial, 999, viewport, 0.0);
+    app.commit_render(CompletedRender {
+        identity: stale,
+        result: Ok(empty_render_frame(viewport, 0x00aa_bbcc, 1)),
+    });
+    assert_eq!(
+        app.pages[&tab]
+            .accepted_rgba
+            .as_ref()
+            .unwrap()
+            .pixels()
+            .as_ptr() as usize,
+        accepted_ptr
+    );
+
+    // A genuine full CPU composition materializes this exact accepted GPU
+    // frame, not the previous raw page or the stale packed allocation.
+    app.compose_frame(app.frame_size);
+    assert!(app.pages[&tab].accepted_rgba.is_none());
+    assert_eq!(app.pages[&tab].frame, surface_to_softbuffer(&full));
+    assert!(!app.cpu_frame_stale);
+
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.0));
+    app.schedule_page_render(tab, viewport, true);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    let full = expected(&app);
+    assert_eq!(app.pages[&tab].accepted_rgba.as_ref(), Some(&full));
+    assert_eq!(app.pages[&tab].frame.capacity(), 0);
+
+    // A genuine document-only wheel can provisionally shift its bitmap.
+    // Materialize the current RGBA source exactly before that old CPU path;
+    // the next exact accepted GPU frame must again drop packed storage.
+    let mut shifted = surface_to_softbuffer(&full);
+    let size = app.pages[&tab].surface_size;
+    shift_frame_rows(
+        &mut shifted,
+        size.width as usize,
+        size.height as usize,
+        16,
+        0x00ff_ffff,
+    );
+    let layout = app.layout.as_ref().unwrap();
+    app.cursor = Point {
+        x: 40.0,
+        y: layout.chrome_height as f32 + 40.0,
+    };
+    app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -16.0,
+    )));
+    assert!(app.flush_pending_scroll());
+    assert!(app.pages[&tab].accepted_rgba.is_none());
+    assert_eq!(app.pages[&tab].frame, shifted);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    assert_eq!(
+        app.pages[&tab].accepted_rgba.as_ref(),
+        Some(&expected(&app))
+    );
+    assert_eq!(app.pages[&tab].frame.capacity(), 0);
+
+    // A missing drawable must install the newly accepted frame in packed
+    // form before the ordinary CPU retry path, never retain the old RGBA.
+    retry.store(true, Ordering::SeqCst);
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(-100.0));
+    app.schedule_page_render(tab, viewport, true);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    let full = expected(&app);
+    assert!(app.pages[&tab].accepted_rgba.is_none());
+    assert_eq!(app.pages[&tab].frame, surface_to_softbuffer(&full));
+    assert_eq!(accepted.lock().unwrap().len(), 4);
+
+    retry.store(false, Ordering::SeqCst);
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(40.0));
+    app.schedule_page_render(tab, viewport, true);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    assert!(app.pages[&tab].accepted_rgba.is_some());
+    assert_eq!(accepted.lock().unwrap().len(), 5);
+    app.install_source(
+        tab,
+        PageSource {
+            html: "<main>new</main>".into(),
+            title: "new".to_owned(),
+            target: NavigationTarget::Url(Url::parse("file:///new-rgba-document.html").unwrap()),
+        },
+        true,
+    );
+    assert!(app.pages[&tab].accepted_rgba.is_none());
+}
