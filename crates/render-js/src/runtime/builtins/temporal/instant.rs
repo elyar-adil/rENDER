@@ -372,11 +372,16 @@ impl JsRuntime {
                 let text = self.instant_to_string(dom, nanos, &first)?;
                 Ok(JsValue::String((text).into()))
             }
-            // `toJSON` and `toLocaleString` take no options, so none are read.
-            TemporalMethod::ToJSON | TemporalMethod::ToLocaleString => {
+            // toJSON ignores arguments; locale formatting is a distinct
+            // ECMA-402 operation over the original nanosecond instant.
+            TemporalMethod::ToJSON => {
                 let nanos = self.instant_of(receiver)?;
                 let text = self.instant_to_string(dom, nanos, &JsValue::Undefined)?;
                 Ok(JsValue::String((text).into()))
+            }
+            TemporalMethod::ToLocaleString => {
+                let nanos = self.instant_of(receiver)?;
+                self.intl_temporal_to_locale_string(dom, TemporalValue::Instant(nanos), arguments)
             }
             TemporalMethod::ToZonedDateTimeIso => {
                 let nanos = self.instant_of(receiver)?;

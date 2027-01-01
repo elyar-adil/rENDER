@@ -977,3 +977,39 @@ fn duration_locale_format_and_relative_zoned_day_use_actual_providers() {
         "PT0S|PT0S"
     );
 }
+
+#[test]
+fn instant_and_plain_time_locale_methods_use_intrinsic_options() {
+    assert_eq!(
+        ok(
+            r"const i=Temporal.Instant.from('2024-03-12T00:30:45.123456789Z'); const d=new Date(Number(i.epochMilliseconds));const rows=[];for(const locale of ['en-US','de','zh-CN','ar-EG'])for(const opts of [{timeZone:'UTC'},{timeZone:'America/New_York'},{dateStyle:'long'},{timeStyle:'short'},{timeZoneName:'short'},{fractionalSecondDigits:3},{year:'numeric'}])rows.push(i.toLocaleString(locale,opts)===d.toLocaleString(locale,opts));rows.every(Boolean)"
+        ),
+        "true"
+    );
+    assert_eq!(
+        ok(
+            r"const t=Temporal.PlainTime.from('00:30:45.123456789'); [t.toLocaleString('en',{timeZone:'Pacific/Apia',hour:'numeric',minute:'numeric',second:'numeric',hourCycle:'h23'}),t.toLocaleString('en',{fractionalSecondDigits:3}),t.toJSON()].join('|')"
+        ),
+        "00:30:45|123|00:30:45.123456789"
+    );
+    assert_eq!(
+        throws("Temporal.PlainTime.from('00:30').toLocaleString('en',{dateStyle:'short'})"),
+        "TypeError"
+    );
+    assert_eq!(
+        throws("Temporal.PlainTime.from('00:30').toLocaleString('en',{year:'numeric'})"),
+        "TypeError"
+    );
+    assert_eq!(
+        throws(
+            "Temporal.Instant.fromEpochMilliseconds(0).toLocaleString('en',{timeStyle:'short',hour:'numeric'})"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        ok(
+            r"const i=Temporal.Instant.fromEpochMilliseconds(0);const t=Temporal.PlainTime.from('00:30');Intl.DateTimeFormat=()=>{throw Error('tampered')}; [i.toLocaleString('en',{year:'numeric',timeZone:'UTC'}),t.toLocaleString('en',{minute:'numeric'})].join('|')"
+        ),
+        "1970|30"
+    );
+}
