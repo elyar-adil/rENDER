@@ -7644,17 +7644,22 @@ fn late_meta_navigation_decodes_text_and_applies_resources_once() {
     let peer = std::thread::spawn(move || {
         let (mut doc, _) = server.accept().unwrap();
         assert!(read_http_request(&mut doc).request_line.contains("/late"));
-        let html = format!(
-            "<!doctype html><head><link rel=stylesheet href=/style><script defer src=/code></script><!--{}--><!--春--><script defer src='/中文.js'></script><meta charset=utf-8><title>Loading</title></head><body><p id=target>春夏秋冬天地山河</p>",
+        let prefix = format!(
+            "<!doctype html><head><link rel=stylesheet href=/style><script defer src=/code></script><!--{}-->",
             "x".repeat(1400)
         );
-        write!(doc, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
-        drop(doc);
+        let tail = "<!--春--><script defer src='/中文.js'></script><meta charset=utf-8><title>Loading</title></head><body><p id=target>春夏秋冬天地山河</p>";
+        write!(doc, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prefix}", prefix.len() + tail.len()).unwrap();
+        // Keep the document incomplete until actual ASCII CSS and script
+        // transfers have arrived. No Unicode URL can be discovered yet.
+        let mut doc = Some(doc);
         server.set_nonblocking(true).unwrap();
         let mut seen = Vec::new();
+        let mut seen_favicon = false;
         let start = Instant::now();
         loop {
             if stop.try_recv().is_ok() {
+                assert!(doc.is_none(), "document tail was never released");
                 break;
             }
             assert!(
@@ -7668,6 +7673,18 @@ fn late_meta_navigation_decodes_text_and_applies_resources_once() {
             socket.set_nonblocking(false).unwrap();
             let request = read_http_request(&mut socket);
             let path = request.request_line.split_whitespace().nth(1).unwrap();
+            // The native browser also requests its independent favicon
+            // fallback. Count it separately and reject any duplicate.
+            if path == "/favicon.ico" {
+                assert!(!seen_favicon, "duplicate favicon request");
+                seen_favicon = true;
+                write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                continue;
+            }
             assert!(
                 !seen.iter().any(|item| item == path),
                 "duplicate resource {path}"
@@ -7681,6 +7698,15 @@ fn late_meta_navigation_decodes_text_and_applies_resources_once() {
             };
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
             socket.write_all(body).unwrap();
+            drop(socket);
+            if doc.is_some()
+                && seen.iter().any(|path| path == "/style")
+                && seen.iter().any(|path| path == "/code")
+            {
+                assert_eq!(seen.len(), 2, "unexpected resource before document EOF");
+                let mut stream = doc.take().unwrap();
+                stream.write_all(tail.as_bytes()).unwrap();
+            }
         }
         seen
     });

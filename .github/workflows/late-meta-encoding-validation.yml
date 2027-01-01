@@ -15,7 +15,9 @@ jobs:
     timeout-minutes: 90
     env:
       BASELINE: 17509ba8f84801e878941eca7147ac38ad1d5018
-      ENGINE_CANDIDATE: 869765ca98af3071469cda6efc1957eb059c38bd
+      ENGINE_CRATES_TREE: 031e279caede0b0a37f9b52dd26664873971a095
+      ENGINE_CARGO_MANIFEST: 0632ef2f46c2bfa9a4f7b07db5c7de10640fb42f
+      ENGINE_CARGO_LOCK: e6f9556c7888f02253cbc97581f30f4e91706590
       CARGO_BUILD_JOBS: 2
       CARGO_TERM_COLOR: never
     defaults:
@@ -40,9 +42,13 @@ jobs:
           rustc --version --verbose | tee evidence/rust-version.txt
       - name: Verify source identity and build same-runner baseline
         run: |
-          git diff --exit-code "$ENGINE_CANDIDATE" HEAD -- crates Cargo.toml Cargo.lock
+          # The validation commit is published by exact tree, not local-only
+          # commit ancestry. Bind all production and test source blobs.
+          test "$(git rev-parse HEAD:crates)" = "$ENGINE_CRATES_TREE"
+          test "$(git rev-parse HEAD:Cargo.toml)" = "$ENGINE_CARGO_MANIFEST"
+          test "$(git rev-parse HEAD:Cargo.lock)" = "$ENGINE_CARGO_LOCK"
           git log -1 --format='%H %T' "$BASELINE" | tee evidence/baseline-identity.txt
-          git log -1 --format='%H %T' "$ENGINE_CANDIDATE" | tee evidence/candidate-identity.txt
+          printf '%s\n' "$ENGINE_CRATES_TREE" "$ENGINE_CARGO_MANIFEST" "$ENGINE_CARGO_LOCK" | tee evidence/candidate-source-identity.txt
           git log -1 --format='%H %T' HEAD | tee evidence/validation-identity.txt
           git worktree add --detach "$RUNNER_TEMP/late-meta-baseline" "$BASELINE"
           target="$GITHUB_WORKSPACE/target"

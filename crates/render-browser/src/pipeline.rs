@@ -716,6 +716,25 @@ impl Discovery {
     }
 }
 
+/// Admission state for speculative resource discovery while the decoding
+/// decision is tentative. The closed state retains the proven byte count for
+/// a possible canonical restart, but cannot admit further resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TentativeAsciiPrefix {
+    NotTentative,
+    Open(usize),
+    Closed(usize),
+}
+
+impl TentativeAsciiPrefix {
+    fn len(self) -> Option<usize> {
+        match self {
+            Self::NotTentative => None,
+            Self::Open(len) | Self::Closed(len) => Some(len),
+        }
+    }
+}
+
 struct State {
     discovery: Discovery,
     cancelled: Arc<AtomicBool>,
@@ -727,8 +746,7 @@ struct State {
     // Only a tentative fallback may be re-decoded. Before its first
     // non-ASCII/stateful byte, parser-created resource URLs are invariant
     // across HTML-compatible encodings and can be fetched speculatively.
-    tentative_ascii_prefix: Option<usize>,
-    tentative_ascii_open: bool,
+    tentative_ascii_prefix: TentativeAsciiPrefix,
     stopped: bool,
     document: Option<Document>,
     source: Option<Arc<str>>,
@@ -1010,8 +1028,7 @@ impl NavigationStream {
                     consumed: 0,
                     decoder: None,
                     decoded_bytes: 0,
-                    tentative_ascii_prefix: None,
-                    tentative_ascii_open: false,
+                    tentative_ascii_prefix: TentativeAsciiPrefix::NotTentative,
                     stopped: false,
                     document: None,
                     source: None,
@@ -1450,14 +1467,17 @@ impl State {
     }
 
     fn feed(&mut self, bytes: &[u8], last: bool) {
-        if self.tentative_ascii_prefix.is_none() {
-            self.feed_decoded(bytes, last, true);
-            return;
-        }
-        if !self.tentative_ascii_open {
-            self.feed_decoded(bytes, last, false);
-            return;
-        }
+        let prefix = match self.tentative_ascii_prefix {
+            TentativeAsciiPrefix::NotTentative => {
+                self.feed_decoded(bytes, last, true);
+                return;
+            }
+            TentativeAsciiPrefix::Closed(_) => {
+                self.feed_decoded(bytes, last, false);
+                return;
+            }
+            TentativeAsciiPrefix::Open(prefix) => prefix,
+        };
         // Printable ASCII plus TAB/CR/LF is encoding-invariant in the
         // initial state of supported HTML encodings. In particular, do not
         // consider ESC or any other stateful/control byte safe. Complete
@@ -1467,16 +1487,15 @@ impl State {
             .iter()
             .position(|byte| !matches!(*byte, b'\t' | b'\r' | b'\n' | 0x20..=0x7e))
             .unwrap_or(bytes.len());
-        if let Some(prefix) = self.tentative_ascii_prefix.as_mut() {
-            *prefix += safe;
-        }
+        let prefix = prefix + safe;
         if safe == bytes.len() {
+            self.tentative_ascii_prefix = TentativeAsciiPrefix::Open(prefix);
             self.feed_decoded(bytes, last, true);
         } else {
             if safe != 0 {
                 self.feed_decoded(&bytes[..safe], false, true);
             }
-            self.tentative_ascii_open = false;
+            self.tentative_ascii_prefix = TentativeAsciiPrefix::Closed(prefix);
             if !self.stopped {
                 self.feed_decoded(&bytes[safe..], last, false);
             }
@@ -1517,6 +1536,7 @@ impl State {
 
     fn verified_tentative_prefix(&self, response: &[u8], canonical: &str) -> bool {
         self.tentative_ascii_prefix
+            .len()
             .and_then(|len| response.get(..len))
             .and_then(|prefix| std::str::from_utf8(prefix).ok())
             .is_some_and(|prefix| {
@@ -1570,8 +1590,11 @@ impl State {
         // prefix work until the authoritative decode. Ordinary ASCII head
         // CSS/scripts still overlap transfer. BOM/transport/early-meta
         // streaming is unchanged.
-        self.tentative_ascii_open = decision.source == HtmlEncodingSource::Fallback;
-        self.tentative_ascii_prefix = self.tentative_ascii_open.then_some(0);
+        self.tentative_ascii_prefix = if decision.source == HtmlEncodingSource::Fallback {
+            TentativeAsciiPrefix::Open(0)
+        } else {
+            TentativeAsciiPrefix::NotTentative
+        };
         // A BOM can override the explicit charset. The provisional parser
         // must use the same UTF-8 encoding its admission proof assumes.
         self.preview_eligible &= decision.encoding == encoding_rs::UTF_8;
@@ -2577,8 +2600,10 @@ mod tests {
         loop {
             let state = lock(&parser.state);
             if state.consumed >= prefix.len() {
-                assert_eq!(state.tentative_ascii_prefix, Some(ascii.len() + 4));
-                assert!(!state.tentative_ascii_open);
+                assert_eq!(
+                    state.tentative_ascii_prefix,
+                    TentativeAsciiPrefix::Closed(ascii.len() + 4)
+                );
                 assert_eq!(state.discovery.resources.requests.len(), 2);
                 assert!(
                     state
@@ -2639,7 +2664,10 @@ mod tests {
         loop {
             let state = lock(&parser.state);
             if state.consumed >= prefix.len() {
-                assert_eq!(state.tentative_ascii_prefix, Some(prefix.len()));
+                assert_eq!(
+                    state.tentative_ascii_prefix,
+                    TentativeAsciiPrefix::Open(prefix.len())
+                );
                 assert_eq!(state.discovery.resources.requests.len(), 1);
                 assert_eq!(
                     state.discovery.resources.requests[0].request.url.path(),
