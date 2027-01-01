@@ -1414,11 +1414,14 @@ struct Parser<'src> {
     /// Set by an array element, a spread, an object property value or a
     /// for-head left side just before it calls `assignment`: the expression may
     /// still become an assignment pattern, so a `{ name = value }` inside it is
-    /// not yet an error. `assignment` consumes the flag on entry.
+    /// not yet an error. Duplicate static prototype setters are likewise
+    /// allowed only if the object is reinterpreted as an assignment pattern.
+    /// `assignment` consumes the flag on entry.
     pattern_candidate: bool,
-    /// Count of `{ name = value }` (`CoverInitializedName`) members parsed and not
-    /// yet resolved by an `=` that makes them a pattern. An expression's own
-    /// unresolved members are the difference of this count across its parse.
+    /// Count of `{ name = value }` (`CoverInitializedName`) and duplicate
+    /// static `__proto__: value` members parsed but not yet resolved by an `=`
+    /// that makes them a pattern. An expression's own unresolved members are
+    /// the difference of this count across its parse.
     pending_covers: usize,
 }
 
@@ -2929,7 +2932,7 @@ impl<'src> Parser<'src> {
                 let iterable = self.expression()?;
                 self.validate_assignment_target(&expression)?;
                 if covers != pattern_cover_count(&expression) {
-                    return Err(self.error("invalid shorthand property initializer"));
+                    return Err(self.error("invalid object property outside an assignment pattern"));
                 }
                 self.pending_covers = self.pending_covers.saturating_sub(covers);
                 self.require(&TokenKind::RightParen, "expected ')' after for-in clauses")?;
@@ -2984,7 +2987,7 @@ impl<'src> Parser<'src> {
                 self.no_in = false;
                 self.validate_assignment_target(&expression)?;
                 if covers != pattern_cover_count(&expression) {
-                    return Err(self.error("invalid shorthand property initializer"));
+                    return Err(self.error("invalid object property outside an assignment pattern"));
                 }
                 self.pending_covers = self.pending_covers.saturating_sub(covers);
                 let iterable = self.assignment()?;
@@ -3010,7 +3013,7 @@ impl<'src> Parser<'src> {
                 });
             }
             if covers > 0 {
-                return Err(self.error("invalid shorthand property initializer"));
+                return Err(self.error("invalid object property outside an assignment pattern"));
             }
             self.require(&TokenKind::Semicolon, "expected ';' after for initializer")?;
             Some(Box::new(Statement::Expression(expression)))
@@ -3164,12 +3167,12 @@ impl<'src> Parser<'src> {
             // Only a plain `=` makes its left side a pattern, and each cover
             // member must sit in a pattern position of that left side.
             if covers != pattern_cover_count(&target) {
-                return Err(self.error("invalid shorthand property initializer"));
+                return Err(self.error("invalid object property outside an assignment pattern"));
             }
             self.pending_covers = self.pending_covers.saturating_sub(covers);
             return self.assignment_value(target, None, parenthesized_target);
         }
-        // A shorthand initializer must belong to a destructuring pattern.
+        // Pattern-only members must belong to a destructuring pattern.
         let operator = match self.current().kind {
             TokenKind::PlusEqual => BinaryOp::Add,
             TokenKind::MinusEqual => BinaryOp::Subtract,
@@ -3187,10 +3190,10 @@ impl<'src> Parser<'src> {
             TokenKind::OrOrEqual => BinaryOp::LogicalOr,
             TokenKind::QuestionQuestionEqual => BinaryOp::Nullish,
             _ if covers == 0 || pattern_candidate => return Ok(target),
-            _ => return Err(self.error("invalid shorthand property initializer")),
+            _ => return Err(self.error("invalid object property outside an assignment pattern")),
         };
         if covers > 0 {
-            return Err(self.error("invalid shorthand property initializer"));
+            return Err(self.error("invalid object property outside an assignment pattern"));
         }
         self.cursor += 1;
         match operator {
@@ -4486,7 +4489,16 @@ impl<'src> Parser<'src> {
             return Err(self.error("expected '(' after method name"));
         }
         let initializer = if self.take(&TokenKind::Equal) {
-            Some(self.with_super_property(Self::assignment)?)
+            // Class field Initializer[~Yield, ~Await] closes over the outer
+            // scope, but does not inherit its yield/await expression grammar.
+            // The already-parsed computed property key still uses the outer
+            // context, and nested async/generator functions set their own.
+            let previous_async = std::mem::replace(&mut self.in_async, false);
+            let previous_generator = std::mem::replace(&mut self.in_generator, false);
+            let initializer = self.with_super_property(Self::assignment);
+            self.in_async = previous_async;
+            self.in_generator = previous_generator;
+            Some(initializer?)
         } else {
             None
         };
@@ -4929,8 +4941,18 @@ impl<'src> Parser<'src> {
         self.in_allowed(|parser| {
             let mut properties = Vec::new();
             let mut trailing_comma = false;
+            let mut seen_prototype_setter = false;
             while !parser.at(&TokenKind::RightBrace) {
                 let property = parser.object_member()?;
+                // A duplicate prototype setter is an early error for an
+                // object literal, but can be a valid destructuring target.
+                // Reuse the pattern-only cover resolution instead of deciding
+                // before the surrounding assignment or for-of/in is known.
+                if is_prototype_setter(&property)
+                    && std::mem::replace(&mut seen_prototype_setter, true)
+                {
+                    parser.pending_covers = parser.pending_covers.saturating_add(1);
+                }
                 trailing_comma = parser.take(&TokenKind::Comma);
                 if properties.is_empty() {
                     properties.reserve_exact(if trailing_comma { 2 } else { 1 });
@@ -5768,14 +5790,10 @@ fn validate_strict_class(
         }
         if let Some(initializer) = &element.initializer {
             validate_strict_expression(initializer)?;
-            // Class field initializers may not reference `await`/`yield`.
-            validate_reserved_expression(
-                initializer,
-                ReservedContext {
-                    async_context: true,
-                    generator_context: true,
-                },
-            )?;
+            // The field's own grammar is [~Await, ~Yield]. A Script's
+            // outer `await` identifier is valid here; Module and strict
+            // restrictions are enforced by their own parser/validator.
+            validate_reserved_expression(initializer, ReservedContext::default())?;
         }
         if element
             .parameters
@@ -5813,21 +5831,37 @@ fn is_cover_initialized(property: &ObjectProperty) -> bool {
     property.shorthand && matches!(property.value, Expr::Assignment { .. })
 }
 
-/// The number of still-unresolved cover-initialized members that `expression`
-/// holds in pattern positions, reached through array elements, spreads and
-/// object values. An assignment is opaque: its own `=` already resolved the
+/// Only the static colon form is a prototype setter (ECMA-262 Annex B.3.1).
+/// Computed keys, methods, accessors and shorthand remain ordinary properties.
+fn is_prototype_setter(property: &ObjectProperty) -> bool {
+    matches!(&property.key, PropertyKey::Static(key) if key.as_str() == "__proto__")
+        && property.accessor.is_none()
+        && !property.shorthand
+        && !property.method
+}
+
+/// The number of still-unresolved pattern-only members (cover initializers
+/// and duplicate prototype setters) that `expression` holds in pattern
+/// positions, reached through array elements, spreads and object values. An assignment is opaque: its own `=` already resolved the
 /// members in its target. A member anywhere else (a call argument, a member
 /// object) is not counted, so the caller reports it.
 fn pattern_cover_count(expression: &Expr) -> usize {
     match expression {
         Expr::Array { elements, .. } => elements.iter().map(pattern_cover_count).sum(),
         Expr::Spread(rest) => pattern_cover_count(rest),
-        Expr::Object { properties, .. } => properties
-            .iter()
-            .map(|property| {
-                usize::from(is_cover_initialized(property)) + pattern_cover_count(&property.value)
-            })
-            .sum(),
+        Expr::Object { properties, .. } => {
+            let mut seen_prototype_setter = false;
+            properties
+                .iter()
+                .map(|property| {
+                    let duplicate = is_prototype_setter(property)
+                        && std::mem::replace(&mut seen_prototype_setter, true);
+                    usize::from(duplicate)
+                        + usize::from(is_cover_initialized(property))
+                        + pattern_cover_count(&property.value)
+                })
+                .sum()
+        }
         _ => 0,
     }
 }
@@ -5952,13 +5986,7 @@ fn validate_reserved_class(elements: &[ClassElement]) -> Result<(), JsError> {
             validate_reserved_expression(key, ReservedContext::default())?;
         }
         if let Some(initializer) = &element.initializer {
-            validate_reserved_expression(
-                initializer,
-                ReservedContext {
-                    async_context: true,
-                    generator_context: true,
-                },
-            )?;
+            validate_reserved_expression(initializer, ReservedContext::default())?;
         }
         let context = ReservedContext {
             async_context: element.is_async,
@@ -7287,6 +7315,52 @@ mod tests {
         assert!(!script_is_syntax_error(
             "var o = { async foo(arguments) {} };"
         ));
+    }
+
+    #[test]
+    fn duplicate_prototype_setters_are_early_errors_only_for_object_literals() {
+        for invalid in [
+            "({__proto__:null, '__proto__':null});",
+            "({outer:{__proto__:null,__proto__:null}});",
+            "({x = {__proto__:null,__proto__:null}} = object);",
+            "({[({__proto__:null,__proto__:null})]:x} = object);",
+        ] {
+            assert!(script_is_syntax_error(invalid), "{invalid}");
+        }
+        for valid in [
+            "({__proto__:null,['__proto__']:1,['__proto__']:2});",
+            "var __proto__; ({__proto__:null,__proto__,__proto__(){}});",
+            "({__proto__:null,get __proto__(){},set __proto__(v){}});",
+            "({__proto__:a,'__proto__':b}=object);",
+            "({outer:{__proto__:a,__proto__:b}}=object);",
+            "for ({__proto__:a,__proto__:b} of objects) {}",
+            "var {__proto__:a,__proto__:b}=object;",
+        ] {
+            assert!(!script_is_syntax_error(valid), "{valid}");
+        }
+    }
+
+    #[test]
+    fn class_field_initializers_do_not_inherit_await_or_yield_expression_grammar() {
+        for valid in [
+            "var await=1; async function f(){return class{x=await}};",
+            "async()=>class{[await 1]=2};",
+            "class C{x=async()=>await 1};",
+            "function* g(){return class{[yield 1]=2}};",
+            "class C{x=function*(){yield 1}};",
+        ] {
+            assert!(!script_is_syntax_error(valid), "{valid}");
+        }
+        for invalid in [
+            "async()=>class{x=await 1};",
+            "async()=>class{static x=await 1};",
+            "function* g(){return class{x=yield 1}};",
+        ] {
+            assert!(script_is_syntax_error(invalid), "{invalid}");
+        }
+        assert!(module_is_syntax_error("async()=>class{x=await};"));
+        assert!(module_is_syntax_error("async()=>class{x=await 1};"));
+        assert!(!module_is_syntax_error("async()=>class{[await 1]=2};"));
     }
 
     #[test]
