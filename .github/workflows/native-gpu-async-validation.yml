@@ -41,9 +41,15 @@ jobs:
           baseline=17509ba8f84801e878941eca7147ac38ad1d5018
           git worktree add --detach "$RUNNER_TEMP/synchronous-baseline" "$baseline"
           test "$(git -C "$RUNNER_TEMP/synchronous-baseline" rev-parse HEAD)" = "$baseline"
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
-          (cd "$RUNNER_TEMP/synchronous-baseline" && cargo build --locked --release -p render-browser --bin render-browser)
-          cp target/release/render-browser "$RUNNER_TEMP/synchronous-browser"
+          # Never share target fingerprints between different source worktrees.
+          # Cargo may otherwise accept a baseline rlib in the candidate binary.
+          baseline_target="$RUNNER_TEMP/synchronous-target"
+          (cd "$RUNNER_TEMP/synchronous-baseline" && CARGO_TARGET_DIR="$baseline_target" cargo build --locked --release -p render-browser --bin render-browser)
+          cp "$baseline_target/release/render-browser" "$RUNNER_TEMP/synchronous-browser"
+          # The exact baseline executable is retained for the paired native
+          # oracle; reclaim only its disposable derived build storage.
+          rm -rf -- "$baseline_target"
+          test ! -e "$GITHUB_WORKSPACE/target/release/librender_browser.rlib"
           { git -C "$RUNNER_TEMP/synchronous-baseline" show -s --format='%H %T'; sha256sum "$RUNNER_TEMP/synchronous-browser"; } >> "$RUNNER_TEMP/native-async-proof/provenance.txt"
       - name: Unchanged strict and focused native presenter raw tests
         shell: bash
