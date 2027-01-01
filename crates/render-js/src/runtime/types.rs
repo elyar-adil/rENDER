@@ -952,6 +952,9 @@ pub struct ElementMetrics {
     /// are empty. Extra fragment storage is allocated only for split boxes.
     pub border: ElementRect,
     pub fragmented_borders: Option<Vec<ElementRect>>,
+    /// Non-replaced inline boxes have CSSOM border fragments but no client
+    /// area and do not participate in `ResizeObserver` size observations.
+    pub non_replaced_inline: bool,
     pub client_width: f32,
     pub client_height: f32,
     pub client_left: f32,

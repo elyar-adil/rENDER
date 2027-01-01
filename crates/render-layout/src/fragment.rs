@@ -205,6 +205,42 @@ pub struct Fragment {
     pub children: Vec<FragmentId>,
 }
 
+/// A non-replaced inline's border-box segment contributed by an actual
+/// laid-out run. It is separate from painted boxes so geometry publication
+/// does not duplicate a glyph, background, or display item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineBoxSegment {
+    pub source: NodeId,
+    pub rect: PhysicalRect,
+}
+
+/// One flat allocation for all contributed segments. Use a sparse index
+/// rather than a heap allocation for every inline text-run anchor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct InlineBoxSegments {
+    segments: Vec<InlineBoxSegment>,
+    by_anchor: BTreeMap<FragmentId, std::ops::Range<usize>>,
+}
+
+impl InlineBoxSegments {
+    pub(crate) fn push(&mut self, anchor: FragmentId, segment: InlineBoxSegment) {
+        let index = self.segments.len();
+        self.segments.push(segment);
+        self.by_anchor
+            .entry(anchor)
+            .and_modify(|range| {
+                debug_assert_eq!(range.end, index, "segments for one anchor are contiguous");
+                range.end += 1;
+            })
+            .or_insert(index..index + 1);
+    }
+
+    fn get(&self, anchor: FragmentId) -> &[InlineBoxSegment] {
+        self.by_anchor
+            .get(&anchor)
+            .map_or(&[], |range| &self.segments[range.clone()])
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct FragmentTree {
     pub dom_revision: DomRevision,
@@ -220,6 +256,8 @@ pub struct FragmentTree {
     /// The actual document element, when the solver has a DOM.
     document_element: Option<NodeId>,
     fragments: Vec<Fragment>,
+    /// Sparse geometry owned by finalized text fragments, in content order.
+    inline_boxes: InlineBoxSegments,
     /// Sticky boxes and the geometry that constrains them, keyed by fragment.
     /// Sticky does not move a box during layout (§4.1), so this is the only
     /// record that the box is sticky at all.
@@ -353,9 +391,22 @@ impl FragmentTree {
             root,
             document_element,
             fragments,
+            inline_boxes: InlineBoxSegments::default(),
             sticky: BTreeMap::new(),
             clips: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_inline_boxes(mut self, boxes: InlineBoxSegments) -> Self {
+        self.inline_boxes = boxes;
+        self
+    }
+
+    /// Actual inline border-box segments anchored to this finalized fragment.
+    /// Their content order follows the fragment tree, not a physical sort.
+    #[must_use]
+    pub fn inline_boxes(&self, anchor: FragmentId) -> &[InlineBoxSegment] {
+        self.inline_boxes.get(anchor)
     }
 
     pub(crate) fn with_viewport_scrollport_size(mut self, size: PhysicalSize) -> Self {

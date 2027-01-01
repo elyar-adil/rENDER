@@ -401,6 +401,17 @@ pub(crate) fn build(
             affected.insert(source.as_u64());
             placements.insert(id, placement);
         }
+        if space == PaintCoordinateSpace::Viewport
+            || sticky_index.is_some()
+            || scroll_index.is_some()
+            || affine
+        {
+            let segments = fragments.inline_boxes(id);
+            if !segments.is_empty() {
+                placements.insert(id, placement);
+                affected.extend(segments.iter().map(|segment| segment.source.as_u64()));
+            }
+        }
         let mut child_placement = placement;
         if let (Some(node), Some(port)) = (fragment.source, fragments.scrollport(id)) {
             let max = port.max_programmatic_offset();
@@ -459,6 +470,20 @@ fn collect_projected_boxes(
     // so the union and client rect list use the same order and empty-box rules.
     let mut boxes: BTreeMap<u64, Vec<ProjectedBox>> = BTreeMap::new();
     for fragment in fragments.reachable_fragments() {
+        for segment in fragments.inline_boxes(fragment.id) {
+            let node = segment.source.as_u64();
+            if affected.contains(&node) {
+                boxes.entry(node).or_default().push(ProjectedBox {
+                    border: ElementRect {
+                        x: segment.rect.origin.x,
+                        y: segment.rect.origin.y,
+                        width: segment.rect.size.width,
+                        height: segment.rect.size.height,
+                    },
+                    placement: placements.get(&fragment.id).copied().unwrap_or_default(),
+                });
+            }
+        }
         let (FragmentKind::Box(geometry), Some(source)) = (&fragment.kind, fragment.source) else {
             continue;
         };
@@ -550,6 +575,78 @@ html,body{margin:0}body{height:1600px}
         let raw = crate::document::element_metrics_from_layout(&output.layout.fragments);
         assert_eq!(raw[&by_id("host")].border.x, 200.0);
         assert_eq!(raw[&by_id("host")].border.width, 100.0);
+    }
+
+    #[test]
+    fn non_replaced_inline_segments_share_actual_transformed_viewport_placement() {
+        let document = Document::parse(
+            "<!doctype html><style>html,body{margin:0}#host{position:absolute;left:30px;top:40px;width:100px;transform:translate(12px,5px)}span{font-size:16px;line-height:24px}</style><div id=host><span id=outer>AB<span id=inner>CD</span></span></div>",
+        );
+        let output = document.render(
+            DocumentRenderOptions::default(),
+            DocumentBackends {
+                text_measurer: &SimpleTextMeasurer,
+                text_shaper: &ReferenceTextShaper,
+                glyph_masks: &NoGlyphMasks,
+                font_face_installer: None,
+            },
+        );
+        let owner = |name: &str| {
+            output
+                .layout
+                .fragments
+                .reachable_fragments()
+                .flat_map(|fragment| output.layout.fragments.inline_boxes(fragment.id))
+                .find(|segment| {
+                    document
+                        .dom()
+                        .attribute(segment.source, "id")
+                        .ok()
+                        .flatten()
+                        == Some(name)
+                })
+                .expect("actual inline geometry")
+                .source
+                .as_u64()
+        };
+        let raw = crate::document::element_metrics_from_layout(&output.layout.fragments);
+        let projection = build(
+            document.dom(),
+            &output.formatting,
+            &output.styles,
+            &output.layout.fragments,
+        )
+        .expect("ancestor transform");
+        let viewport = ElementRect {
+            x: 3.0,
+            y: 11.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let projected = projection.project(viewport);
+        for (name, count) in [("outer", 2), ("inner", 1)] {
+            let base = &raw[&owner(name)];
+            let moved = &projected[&owner(name)];
+            assert!(base.non_replaced_inline);
+            assert_eq!(base.client_width.to_bits(), 0.0_f32.to_bits());
+            assert_eq!(base.client_height.to_bits(), 0.0_f32.to_bits());
+            let before = base
+                .fragmented_borders
+                .clone()
+                .unwrap_or_else(|| vec![base.border]);
+            let after = moved
+                .fragmented_borders
+                .clone()
+                .unwrap_or_else(|| vec![moved.border]);
+            assert_eq!(before.len(), count);
+            assert_eq!(after.len(), count);
+            for (a, b) in before.iter().zip(after) {
+                assert_eq!(b.x.to_bits(), (a.x + 12.0 - viewport.x).to_bits());
+                assert_eq!(b.y.to_bits(), (a.y + 5.0 - viewport.y).to_bits());
+                assert_eq!(b.width.to_bits(), a.width.to_bits());
+                assert_eq!(b.height.to_bits(), a.height.to_bits());
+            }
+        }
     }
 
     #[test]

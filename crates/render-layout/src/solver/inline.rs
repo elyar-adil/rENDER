@@ -1,5 +1,6 @@
 //! Deterministic reference layout for block and inline formatting contexts.
 
+use super::inline_boundary::{BoundaryCandidate, BoundaryTracker};
 use crate::font::{
     FontRequest, FontStyle, computed_font_style, computed_font_synthesis, computed_font_weight,
 };
@@ -300,6 +301,7 @@ pub(super) struct InlineTextStyle<'a> {
 /// first line counts as the first formatted line of the parent.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InlineTextContextSource {
+    pub container_fragment: FragmentId,
     pub style_source: Option<NodeId>,
     pub is_first_child: bool,
     pub containing_height: Option<f32>,
@@ -715,19 +717,35 @@ impl<'a> Solver<'a> {
         depth: usize,
         floats: &[FloatArea],
     ) -> (Vec<FragmentId>, f32) {
-        let mut atoms = self.collect_inline_content_atoms(roots, depth);
+        let (mut atoms, boundary_candidates) = self.collect_inline_content_atoms(roots, depth);
+        let container_style = source
+            .style_source
+            .and_then(|source| self.styles.get(&source));
+        let rtl = inline_direction(container_style);
+        let simple_boundary_context = !rtl
+            && floats.is_empty()
+            && !container_style.is_some_and(super::inline_geometry::clips_or_reorders_line);
         if atoms.is_empty()
             || atoms.iter().all(|atom| {
                 atom.atomic.is_none() && !atom.forced_break && atom.character.is_whitespace()
             })
         {
+            // Invisible line boxes still own a real zero-height cursor. No
+            // glyph, text atom or synthetic line height is introduced.
+            let left_aligned = matches!(
+                self.text_align(source.style_source),
+                TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft | TextAlign::Justify
+            );
+            let bounded = boundary_candidates.len() <= self.options.limits.max_fragments;
+            let mut boundaries = BoundaryTracker::new(
+                boundary_candidates,
+                simple_boundary_context && left_aligned && bounded,
+            );
+            boundaries.place(usize::MAX, 0, containing.origin.x, false);
+            boundaries.line(0, containing.origin.y, 0.0, 0.0, false);
+            self.store_inline_boundaries(source.container_fragment, containing, boundaries);
             return (Vec::new(), 0.0);
         }
-        let rtl = inline_direction(
-            source
-                .style_source
-                .and_then(|source| self.styles.get(&source)),
-        );
         assign_bidi_levels(&mut atoms, rtl);
         // The UAX #14 opportunities for the whole sequence, which is what CSS
         // Text 3 §1.5 asks for: adjacency ignores the inline box boundaries
@@ -735,6 +753,15 @@ impl<'a> Solver<'a> {
         // array so that the line filler below reads the opportunity and the
         // character from one place.
         assign_inline_breaks(&mut atoms);
+        let bounded = boundary_candidates.len() <= self.options.limits.max_fragments;
+        let mut boundaries = BoundaryTracker::new(
+            boundary_candidates,
+            simple_boundary_context
+                && bounded
+                && atoms
+                    .iter()
+                    .all(|atom| atom.atomic.is_none() && atom.bidi_level == 0),
+        );
         let atoms = atoms;
         // CSS 2.1 §9.4.2: a line box exists only for in-flow inline content.
         // An out-of-flow box keeps an atom so it can be laid out at its static
@@ -830,10 +857,15 @@ impl<'a> Solver<'a> {
         let mut ellipsized = false;
 
         while cursor < atoms.len() {
+            boundaries.place(cursor, line_index, line_x, pending_space.is_some());
             let atom = atoms[cursor];
             if atom.forced_break {
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                line_y += self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                boundaries.resolve_pending(line_index, 0.0);
+                let (height, ascent) =
+                    self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                boundaries.line(line_index, line_top, ascent, height, true);
+                line_y += height;
                 line_items.clear();
                 line_index += 1;
                 if legacy_clamp == Some(line_index) {
@@ -949,12 +981,14 @@ impl<'a> Solver<'a> {
                         && line_overflows(line_used, outer.size.width, line_capacity)
                     {
                         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                        line_y += self.align_inline_line(
+                        let (height, ascent) = self.align_inline_line(
                             &line_items,
                             line_top,
                             strut,
                             current_line_height,
                         );
+                        boundaries.line(line_index, line_top, ascent, height, true);
+                        line_y += height;
                         line_items.clear();
                         line_index += 1;
                         if legacy_clamp == Some(line_index) {
@@ -1041,6 +1075,9 @@ impl<'a> Solver<'a> {
                 continue;
             }
             if atom.character.is_whitespace() {
+                if pending_space.is_some() {
+                    boundaries.ambiguous_pending(line_index);
+                }
                 pending_space = Some(atom);
                 cursor += 1;
                 continue;
@@ -1084,7 +1121,11 @@ impl<'a> Solver<'a> {
                 && line_overflows(line_used + space_width, segment_width, line_capacity)
             {
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                line_y += self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                boundaries.resolve_pending(line_index, 0.0);
+                let (height, ascent) =
+                    self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                boundaries.line(line_index, line_top, ascent, height, true);
+                line_y += height;
                 line_items.clear();
                 line_index += 1;
                 if legacy_clamp == Some(line_index) {
@@ -1121,6 +1162,7 @@ impl<'a> Solver<'a> {
                     false,
                     previous_unit.as_ref(),
                 );
+                boundaries.resolve_pending(line_index, width);
                 self.push_character(
                     &mut current_run,
                     &mut fragments,
@@ -1141,7 +1183,11 @@ impl<'a> Solver<'a> {
                 });
             }
 
-            for atom in segment {
+            boundaries.resolve_pending(line_index, 0.0);
+            for (offset, atom) in segment.iter().enumerate() {
+                if offset != 0 {
+                    boundaries.place(cursor + offset, line_index, line_x, false);
+                }
                 // CSS Text 3 §7.2 inserts the gap between two units and nothing
                 // at the start of a line, so the wrap decision comes first: it
                 // decides what this unit's spacing even is. Measuring before the
@@ -1192,8 +1238,10 @@ impl<'a> Solver<'a> {
                 let leading_spacing;
                 if wraps {
                     self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                    line_y +=
+                    let (height, ascent) =
                         self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                    boundaries.line(line_index, line_top, ascent, height, true);
+                    line_y += height;
                     line_items.clear();
                     line_index += 1;
                     if legacy_clamp == Some(line_index) {
@@ -1244,12 +1292,14 @@ impl<'a> Solver<'a> {
                             line_index,
                         );
                         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                        line_y += self.align_inline_line(
+                        let (height, ascent) = self.align_inline_line(
                             &line_items,
                             line_top,
                             strut,
                             current_line_height,
                         );
+                        boundaries.line(line_index, line_top, ascent, height, true);
+                        line_y += height;
                         line_items.clear();
                         line_index += 1;
                         if legacy_clamp == Some(line_index) {
@@ -1320,15 +1370,21 @@ impl<'a> Solver<'a> {
                 cursor = segment_end;
             }
         }
+        boundaries.place(atoms.len(), line_index, line_x, pending_space.is_some());
+        boundaries.resolve_pending(line_index, 0.0);
         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
         // `line_items` is empty only when the last line was already aligned and
         // closed above (an ellipsis ended it) or a forced break ended it; in
         // that case the next line has no content and must not add a line box.
         let trailing_line_height =
             if ends_with_forced_break || !has_in_flow_line_content || line_items.is_empty() {
+                boundaries.line(line_index, line_top, 0.0, 0.0, false);
                 0.0
             } else {
-                self.align_inline_line(&line_items, line_top, strut, current_line_height)
+                let (height, ascent) =
+                    self.align_inline_line(&line_items, line_top, strut, current_line_height);
+                boundaries.line(line_index, line_top, ascent, height, true);
+                height
             };
         let full_height = line_y - containing.origin.y + trailing_line_height;
         let actual_lines = line_index + usize::from(trailing_line_height > 0.0);
@@ -1354,7 +1410,14 @@ impl<'a> Solver<'a> {
             (TextAlign::End, true) => TextAlign::Left,
             (value, _) => value,
         };
-        self.finish_inline_lines(&fragments, containing, text_align, &line_bands);
+        self.finish_inline_lines(
+            &fragments,
+            containing,
+            text_align,
+            &line_bands,
+            &mut boundaries,
+        );
+        self.store_inline_boundaries(source.container_fragment, containing, boundaries);
         (fragments, height)
     }
 
@@ -1520,7 +1583,7 @@ impl<'a> Solver<'a> {
         line_top: f32,
         strut: LineStrut,
         minimum_height: f32,
-    ) -> f32 {
+    ) -> (f32, f32) {
         // A line box starts with the container's strut. The engine has always
         // let a line made only of atomic inline boxes be sized by those boxes
         // themselves (their own text baselines or their bottom edges), which is
@@ -1594,7 +1657,7 @@ impl<'a> Solver<'a> {
                 self.translate_fragment_subtree(item.fragment, 0.0, dy);
             }
         }
-        line_height
+        (line_height, ascent)
     }
 
     /// The baseline of an atomic inline box, measured from its margin box top.
@@ -1766,6 +1829,7 @@ impl<'a> Solver<'a> {
         containing: PhysicalRect,
         text_align: TextAlign,
         line_bands: &[(f32, f32)],
+        boundaries: &mut BoundaryTracker,
     ) {
         let needs_work = line_bands.iter().any(|(left, right)| {
             (*left - containing.origin.x).abs() > f32::EPSILON
@@ -1850,6 +1914,7 @@ impl<'a> Solver<'a> {
                 TextAlign::Center | TextAlign::LegacyCenter => band_left + free / 2.0,
             };
             let offset = target_left - start_x;
+            boundaries.shift_line(line, offset);
             if offset != 0.0 {
                 for (fragment, _) in &units {
                     self.translate_fragment_subtree(*fragment, offset, 0.0);
@@ -1870,12 +1935,19 @@ impl<'a> Solver<'a> {
         &mut self,
         roots: &[FormattingNodeId],
         depth: usize,
-    ) -> Vec<InlineAtom<'a>> {
+    ) -> (Vec<InlineAtom<'a>>, Vec<BoundaryCandidate>) {
         let mut atoms = Vec::new();
+        let mut boundaries = Vec::new();
         for root in roots {
-            self.collect_inline_atoms(*root, &mut atoms, depth, VerticalAlignContext::default());
+            self.collect_inline_atoms(
+                *root,
+                &mut atoms,
+                &mut boundaries,
+                depth,
+                VerticalAlignContext::default(),
+            );
         }
-        atoms
+        (atoms, boundaries)
     }
 
     pub(super) fn measure_inline_segment(
@@ -2348,15 +2420,20 @@ impl<'a> Solver<'a> {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep recursive atom and empty-boundary collection in one ordered formatting-tree traversal"
+    )]
     fn collect_inline_atoms(
         &mut self,
         node_id: FormattingNodeId,
         atoms: &mut Vec<InlineAtom<'a>>,
+        boundaries: &mut Vec<BoundaryCandidate>,
         depth: usize,
         parent_align: VerticalAlignContext,
-    ) {
+    ) -> bool {
         if depth > self.options.limits.max_depth {
-            return;
+            return false;
         }
         let Some(node) = self.formatting.get(node_id).cloned() else {
             self.diagnostics.push(LayoutDiagnostic {
@@ -2364,7 +2441,7 @@ impl<'a> Solver<'a> {
                 code: LayoutDiagnosticCode::MissingFormattingNode,
                 message: "inline layout referenced an unknown formatting node".to_owned(),
             });
-            return;
+            return false;
         };
         if content_visibility_hidden(
             node.style_source
@@ -2373,7 +2450,7 @@ impl<'a> Solver<'a> {
             // `content-visibility: hidden` skips the element's contents
             // (CSS Containment 2 §4.1); its own inline box has nothing to
             // contribute to this inline formatting context.
-            return;
+            return false;
         }
         if let FormattingNodeKind::Text(text) = node.kind {
             self.collect_text_atoms(
@@ -2384,7 +2461,12 @@ impl<'a> Solver<'a> {
                 parent_align,
                 atoms,
             );
-            return;
+            return super::inline_boundary::collapsible(&text)
+                && node
+                    .style_source
+                    .and_then(|source| self.styles.get(&source))
+                    .and_then(|style| style.get("white-space"))
+                    .is_none_or(|value| matches!(value.css_text().trim(), "normal" | "nowrap"));
         }
         let typography = self.inline_text_style(node.style_source);
         let line_breaking = self.line_break_options(node.style_source);
@@ -2409,7 +2491,7 @@ impl<'a> Solver<'a> {
                 vertical_align,
                 bidi_level: 0,
             });
-            return;
+            return false;
         }
         if node.source.is_some_and(|source| {
             matches!(
@@ -2430,7 +2512,7 @@ impl<'a> Solver<'a> {
                 vertical_align,
                 bidi_level: 0,
             });
-            return;
+            return false;
         }
         if matches!(node.kind, FormattingNodeKind::AtomicInline { .. }) {
             atoms.push(InlineAtom {
@@ -2446,7 +2528,7 @@ impl<'a> Solver<'a> {
                 vertical_align,
                 bidi_level: 0,
             });
-            return;
+            return false;
         }
         // Use the actual formatting box, since a flex/grid item can keep its
         // specified inline display after blockification. Its anonymous text
@@ -2456,9 +2538,33 @@ impl<'a> Solver<'a> {
         } else {
             VerticalAlignContext::default()
         };
+        let before_atom = atoms.len();
+        let mut empty_or_collapsible = true;
         for child in node.children {
-            self.collect_inline_atoms(child, atoms, depth.saturating_add(1), child_align);
+            empty_or_collapsible &= self.collect_inline_atoms(
+                child,
+                atoms,
+                boundaries,
+                depth.saturating_add(1),
+                child_align,
+            );
         }
+        let plain_empty_inline = empty_or_collapsible
+            && matches!(node.kind, FormattingNodeKind::Inline)
+            && node.source.is_some()
+            && node
+                .style_source
+                .and_then(|source| self.styles.get(&source))
+                .is_some_and(super::inline_geometry::plain_inline_style);
+        if plain_empty_inline {
+            boundaries.push(BoundaryCandidate {
+                owner: node_id,
+                before_atom,
+            });
+        }
+        // A non-inline box or an unsupported decorated/positioned inline is
+        // not evidence that its enclosing inline is itself empty.
+        plain_empty_inline
     }
 
     #[allow(

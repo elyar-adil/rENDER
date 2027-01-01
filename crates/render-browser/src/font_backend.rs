@@ -2515,11 +2515,143 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn assert_windows_sfnt_line_metrics(
+        backend: &SystemFontBackend,
+        request: &FontRequest<'_>,
+        pair: (usize, usize),
+        expected: &str,
+    ) {
+        let slot = &backend.installed.loaded[pair.0][pair.1];
+        let super::FaceSlot::Lazy(installed) = slot else {
+            panic!("expected an installed Windows system face");
+        };
+        let bytes = installed.file.bytes().expect("read real system font bytes");
+        let sfnt = ttf_parser::Face::parse(&bytes, installed.collection_index)
+            .expect("read the actual selected TTC member");
+        let name = sfnt
+            .names()
+            .into_iter()
+            .filter(|name| name.name_id == ttf_parser::name_id::FULL_NAME && name.is_unicode())
+            .filter_map(|name| {
+                String::from_utf16(
+                    &name
+                        .name
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_be_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .ok()
+            })
+            .find(|name| {
+                name.contains(expected) && (request.weight != 700 || name.contains("Bold"))
+            })
+            .expect("actual selected SFNT full name and bold weight must match");
+        assert_eq!(sfnt.weight().to_number(), request.weight);
+        let decoded = slot.font().expect("real face decodes");
+        let metrics = decoded
+            .horizontal_line_metrics(16.0)
+            .expect("real Windows font metrics");
+        let measured = backend.normal_line_height(16.0, request);
+        assert_eq!(measured.to_bits(), metrics.new_line_size.to_bits());
+        eprintln!(
+            "WINDOWS_REAL_FACE name={name:?} path={} index={} weight={} ascent={} descent={} gap={} line_height={measured}",
+            installed.file.path.display(),
+            installed.collection_index,
+            sfnt.weight().to_number(),
+            metrics.ascent,
+            metrics.descent,
+            metrics.line_gap
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    fn assert_windows_cjk_faces(
+        backend: &SystemFontBackend,
+        arial: &FontRequest<'_>,
+        cjk_request: &FontRequest<'_>,
+    ) {
+        let latin = selected_pair(backend, arial, ' ', true).expect("Arial must decode on Windows");
+        assert_eq!(backend.installed.families[latin.0].name, "Arial");
+        let regular = selected_pair(backend, cjk_request, ' ', true)
+            .expect("Windows Microsoft YaHei requires the real system msyh.ttc face");
+        assert_eq!(
+            backend.installed.families[regular.0].name,
+            "Microsoft YaHei"
+        );
+        assert_ne!(latin.0, regular.0);
+        assert_eq!(
+            backend.installed.families[regular.0].faces[regular.1].weight,
+            400
+        );
+        assert_eq!(
+            selected_pair(backend, cjk_request, '汉', true),
+            Some(regular)
+        );
+        let bold_request = FontRequest {
+            weight: 700,
+            ..*cjk_request
+        };
+        let bold = selected_pair(backend, &bold_request, ' ', true)
+            .expect("Windows Microsoft YaHei must provide a real bold face");
+        assert_eq!(bold.0, regular.0);
+        assert_ne!(bold.1, regular.1);
+        assert_eq!(backend.installed.families[bold.0].faces[bold.1].weight, 700);
+        assert_eq!(
+            selected_pair(backend, &bold_request, '汉', true),
+            Some(bold)
+        );
+        // A missing first family must continue in author order. Do not
+        // manufacture a PingFang alias merely to make this test green.
+        let stack = FontRequest::of_family("\"PingFang SC\", \"Microsoft YaHei\", Arial");
+        for character in [' ', '汉'] {
+            assert_eq!(
+                selected_pair(backend, &stack, character, true),
+                Some(regular)
+            );
+        }
+        let missing_before_latin =
+            FontRequest::of_family("\"A Deliberately Unavailable Family\", Arial");
+        assert_eq!(
+            selected_pair(backend, &missing_before_latin, ' ', true),
+            Some(latin)
+        );
+        for (request, pair) in [
+            (arial, latin),
+            (cjk_request, regular),
+            (&bold_request, bold),
+        ] {
+            assert_windows_sfnt_line_metrics(
+                backend,
+                request,
+                pair,
+                if pair == latin {
+                    "Arial"
+                } else {
+                    "Microsoft YaHei"
+                },
+            );
+        }
+        assert_eq!(
+            backend.normal_line_height(16.0, &stack).to_bits(),
+            backend.normal_line_height(16.0, cjk_request).to_bits()
+        );
+    }
+
     #[test]
     fn normal_line_height_follows_the_selected_face() {
         let backend = SystemFontBackend::load().expect("system fonts load");
         let arial = FontRequest::of_family("Arial");
-        let pingfang = FontRequest::of_family("PingFang SC");
+        // Windows does not ship Apple's PingFang. Select the real native
+        // Simplified Chinese face; Linux deliberately aliases PingFang via
+        // its fontconfig-compatible Noto mapping, and macOS discovers it.
+        #[cfg(target_os = "windows")]
+        let cjk_request = FontRequest::of_family("Microsoft YaHei");
+        #[cfg(not(target_os = "windows"))]
+        let cjk_request = FontRequest::of_family("PingFang SC");
         // Linux hosts must provide the declared faces, not merely any system
         // fallback. Otherwise a missing Noto package gives both requests the
         // same Latin face and hides the alias/ascender regression.
@@ -2527,7 +2659,7 @@ mod tests {
         {
             let (latin, _) = selected_pair(&backend, &arial, ' ', false)
                 .expect("Arial's Linux substitute requires fonts-liberation");
-            let (cjk, cjk_face) = selected_pair(&backend, &pingfang, ' ', false)
+            let (cjk, cjk_face) = selected_pair(&backend, &cjk_request, ' ', false)
                 .expect("PingFang's Linux substitute requires fonts-noto-cjk");
             assert_eq!(
                 backend.installed.families[latin].name, "Liberation Sans",
@@ -2549,7 +2681,7 @@ mod tests {
             );
             let bold_request = FontRequest {
                 weight: 700,
-                ..pingfang
+                ..cjk_request
             };
             let (bold_family, bold_face) =
                 selected_pair(&backend, &bold_request, ' ', false).expect("match Noto SC bold");
@@ -2564,19 +2696,22 @@ mod tests {
                 bold.name()
             );
         }
+        #[cfg(target_os = "windows")]
+        assert_windows_cjk_faces(&backend, &arial, &cjk_request);
         let arial_height = backend.normal_line_height(16.0, &arial);
-        let pingfang_height = backend.normal_line_height(16.0, &pingfang);
+        let cjk_height = backend.normal_line_height(16.0, &cjk_request);
         assert!(
             (16.0..24.0).contains(&arial_height),
             "Arial 16px normal line height is {arial_height}"
         );
         assert!(
-            (16.0..28.0).contains(&pingfang_height),
-            "PingFang 16px normal line height is {pingfang_height}"
+            (16.0..28.0).contains(&cjk_height),
+            "{} 16px normal line height is {cjk_height}",
+            cjk_request.family
         );
         assert!(
-            pingfang_height > arial_height,
-            "a CJK face's larger ascent/descent ({pingfang_height}) must not collapse to the Arial line box ({arial_height})"
+            cjk_height > arial_height,
+            "a CJK face's larger ascent/descent ({cjk_height}) must not collapse to the Arial line box ({arial_height})"
         );
     }
 

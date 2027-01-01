@@ -1015,3 +1015,31 @@ fn text_overflow_clip_leaves_the_text_alone() {
     assert_eq!(runs[0].0, "abcdefghij", "{runs:?}");
     let _ = find(&output.dom, "#d");
 }
+
+#[test]
+fn inherited_line_height_lengths_use_declaration_font_but_numbers_use_child_font() {
+    use std::fmt::Write as _;
+    let cases = [
+        ("150%", 30.0_f32),
+        ("1.5em", 30.0),
+        ("calc(100% + 10px)", 30.0),
+        ("calc(1em + 10px)", 30.0),
+        ("min(2em,35px)", 35.0),
+        ("calc(3 / 2)", 15.0),
+        ("max(1.2,1.5)", 15.0),
+        ("1.5", 15.0),
+    ];
+    let mut html = String::from("<!doctype html>");
+    for (i, (value, _)) in cases.iter().enumerate() {
+        write!(html, "<div style='font-size:20px;line-height:{value}'><div id=c{i} style='font-size:10px'>Abc</div></div>").expect("write to String");
+    }
+    let (parsed, _, output) = pipeline(&html, RESET, 400.0);
+    for (i, (specified, expected)) in cases.iter().enumerate() {
+        let node = find(&parsed.dom, &format!("#c{i}"));
+        assert_eq!(
+            box_rect(&output, node).size.height.to_bits(),
+            expected.to_bits(),
+            "{specified}"
+        );
+    }
+}
