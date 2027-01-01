@@ -29,10 +29,10 @@ pub(super) struct DateBag {
 }
 
 #[derive(Clone, Debug, Default)]
-struct CalendarBag {
-    date: DateBag,
-    era: Option<String>,
-    era_year: Option<f64>,
+pub(super) struct CalendarBag {
+    pub(super) date: DateBag,
+    pub(super) era: Option<String>,
+    pub(super) era_year: Option<f64>,
 }
 
 impl JsRuntime {
@@ -135,7 +135,7 @@ impl JsRuntime {
 
     /// Validate required fields before range reconciliation. ICU4X receives
     /// only already-coerced fields, so it never changes JS observable ordering.
-    fn calendar_date_from_bag(
+    pub(super) fn calendar_date_from_bag(
         &mut self,
         calendar: CalendarId,
         bag: &CalendarBag,
@@ -192,7 +192,7 @@ impl JsRuntime {
 
     /// `Get` then `ToIntegerWithTruncation` for one numeric field, or `None`
     /// when the property is `undefined`.
-    fn read_integer_field(
+    pub(super) fn read_integer_field(
         &mut self,
         dom: &mut Dom,
         object: ObjectId,
@@ -292,7 +292,7 @@ impl JsRuntime {
                 if let Some(value) = self.temporal_host(*object) {
                     let date = match value {
                         TemporalValue::PlainDate(date) => date,
-                        TemporalValue::PlainDateTime(datetime) => CalendarDate::iso(datetime.date),
+                        TemporalValue::PlainDateTime(datetime) => datetime.calendar_date(),
                         TemporalValue::ZonedDateTime(zoned) => CalendarDate::iso(
                             zoned
                                 .local()
@@ -665,16 +665,17 @@ impl JsRuntime {
                 self.zoned_value(nanos, zone)
             }
             TemporalMethod::ToPlainDateTime => {
-                let date = self.date_of(receiver)?;
+                let date = self.calendar_date_of(receiver)?;
                 let time = if matches!(first, JsValue::Undefined) {
                     MIDNIGHT
                 } else {
                     self.to_temporal_plain_time(dom, &first, None)?
                 };
-                self.temporal_instance(
-                    TemporalKind::PlainDateTime,
-                    TemporalValue::PlainDateTime(IsoDateTime { date, time }),
-                )
+                self.calendar_date_time_value(calendar::CalendarDateTime {
+                    date: date.iso,
+                    time,
+                    calendar: date.calendar,
+                })
             }
             TemporalMethod::ToPlainYearMonth => {
                 let date = self.date_of(receiver)?;
@@ -701,6 +702,14 @@ impl JsRuntime {
         method: TemporalMethod,
     ) -> Result<JsValue, JsError> {
         let date = self.calendar_date_of(receiver)?;
+        self.calendar_date_getter_value(date, method)
+    }
+
+    pub(super) fn calendar_date_getter_value(
+        &mut self,
+        date: CalendarDate,
+        method: TemporalMethod,
+    ) -> Result<JsValue, JsError> {
         if date.calendar == CalendarId::Iso {
             return plain_date_getter_value(date.iso, method);
         }

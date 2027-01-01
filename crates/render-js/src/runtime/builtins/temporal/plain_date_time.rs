@@ -1,13 +1,14 @@
 //! `Temporal.PlainDateTime`: a date and a time of day, with no zone.
 
+use super::calendar::{self, CalendarDate, CalendarDateTime, CalendarId};
 use super::duration::{DurationRecord, balance_time};
-use super::format::{calendar_text, date_text, time_text};
+use super::format::{date_text, time_text};
 use super::iso::{
-    IsoDate, IsoDateTime, IsoTime, NANOS_PER_DAY, add_iso_date, datetime_within_limits,
-    difference_iso_date, time_from_nanos, time_nanos,
+    IsoDateTime, IsoTime, NANOS_PER_DAY, add_iso_date, datetime_epoch_nanos,
+    datetime_from_epoch_nanos, datetime_within_limits, time_from_nanos, time_nanos,
 };
 use super::options::UnitGroup;
-use super::plain_date::{DateBag, order_dates};
+use super::plain_date::{CalendarBag, order_dates};
 use super::rounding::{RoundingMode, Unit, increment_is_valid, round_to_increment};
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
 use crate::JsError;
@@ -19,7 +20,7 @@ use render_dom::Dom;
 
 impl JsRuntime {
     /// The date-time of `receiver`, or a `TypeError` for another value.
-    pub(super) fn datetime_of(&self, receiver: ObjectId) -> Result<IsoDateTime, JsError> {
+    pub(super) fn datetime_of(&self, receiver: ObjectId) -> Result<CalendarDateTime, JsError> {
         match self.temporal_host(receiver) {
             Some(TemporalValue::PlainDateTime(datetime)) => Ok(datetime),
             _ => Err(JsError::type_error(
@@ -33,7 +34,14 @@ impl JsRuntime {
         &mut self,
         datetime: IsoDateTime,
     ) -> Result<JsValue, JsError> {
-        if !datetime_within_limits(datetime) {
+        self.calendar_date_time_value(CalendarDateTime::from_iso(datetime, CalendarId::Iso))
+    }
+
+    pub(super) fn calendar_date_time_value(
+        &mut self,
+        datetime: CalendarDateTime,
+    ) -> Result<JsValue, JsError> {
+        if !datetime_within_limits(datetime.iso()) {
             return Err(
                 self.range_error("Temporal.PlainDateTime is outside the representable range")
             );
@@ -51,13 +59,14 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         object: ObjectId,
-    ) -> Result<(DateBag, [Option<f64>; 6]), JsError> {
-        let calendar = self.get_member(dom, object, "calendar")?;
-        self.calendar_id(&calendar)?;
-        let mut date = DateBag::default();
+        calendar: CalendarId,
+    ) -> Result<(CalendarBag, [Option<f64>; 6]), JsError> {
+        let mut bag = CalendarBag::default();
         let mut time = [None; 6];
         for name in [
             "day",
+            "era",
+            "eraYear",
             "hour",
             "microsecond",
             "millisecond",
@@ -68,23 +77,31 @@ impl JsRuntime {
             "second",
             "year",
         ] {
+            if matches!(name, "era" | "eraYear") && !calendar.has_era() {
+                continue;
+            }
             let value = self.get_member(dom, object, name)?;
             if matches!(value, JsValue::Undefined) {
                 continue;
             }
             let number = match name {
+                "era" => {
+                    bag.era = Some(self.temporal_field_string(dom, &value)?);
+                    continue;
+                }
                 "monthCode" => {
                     let code = self.temporal_field_string(dom, &value)?;
                     self.check_month_code_syntax(&code)?;
-                    date.month_code = Some(code);
+                    bag.date.month_code = Some(code);
                     continue;
                 }
                 _ => self.to_integer_with_truncation(dom, &value)?,
             };
             match name {
-                "day" => date.day = Some(number),
-                "month" => date.month = Some(number),
-                "year" => date.year = Some(number),
+                "day" => bag.date.day = Some(number),
+                "eraYear" => bag.era_year = Some(number),
+                "month" => bag.date.month = Some(number),
+                "year" => bag.date.year = Some(number),
                 "hour" => time[0] = Some(number),
                 "minute" => time[1] = Some(number),
                 "second" => time[2] = Some(number),
@@ -93,7 +110,7 @@ impl JsRuntime {
                 _ => time[5] = Some(number),
             }
         }
-        Ok((date, time))
+        Ok((bag, time))
     }
 
     /// `ToTemporalDateTime(item, options)`: a `PlainDateTime`, a `PlainDate` (at
@@ -103,28 +120,23 @@ impl JsRuntime {
         dom: &mut Dom,
         item: &JsValue,
         options: Option<ObjectId>,
-    ) -> Result<IsoDateTime, JsError> {
+    ) -> Result<CalendarDateTime, JsError> {
         match item {
             JsValue::Object(object) => {
                 if let Some(value) = self.temporal_host(*object) {
                     let datetime = match value {
                         TemporalValue::PlainDateTime(datetime) => datetime,
-                        TemporalValue::ZonedDateTime(zoned) => zoned
-                            .local()
-                            .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
-                        TemporalValue::PlainDate(date)
-                            if date.calendar == super::calendar::CalendarId::Iso =>
-                        {
-                            IsoDateTime {
-                                date: date.iso,
-                                time: IsoTime::default(),
-                            }
-                        }
-                        TemporalValue::PlainDate(_) => {
-                            return Err(self.range_error(
-                                "non-ISO calendar is not supported by PlainDateTime yet",
-                            ));
-                        }
+                        TemporalValue::ZonedDateTime(zoned) => CalendarDateTime::from_iso(
+                            zoned
+                                .local()
+                                .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
+                            CalendarId::Iso,
+                        ),
+                        TemporalValue::PlainDate(date) => CalendarDateTime {
+                            date: date.iso,
+                            time: IsoTime::default(),
+                            calendar: date.calendar,
+                        },
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-time value"));
                         }
@@ -132,18 +144,17 @@ impl JsRuntime {
                     self.overflow_option(dom, options)?;
                     return Ok(datetime);
                 }
-                let (date_bag, time_bag) = self.read_datetime_bag(dom, *object)?;
-                if date_bag.day.is_none()
-                    && date_bag.month.is_none()
-                    && date_bag.month_code.is_none()
-                    && date_bag.year.is_none()
-                {
-                    return Err(JsError::type_error("a date-time needs date fields"));
-                }
+                let calendar = self.get_member(dom, *object, "calendar")?;
+                let calendar = self.temporal_calendar_identifier(&calendar)?;
+                let (date_bag, time_bag) = self.read_datetime_bag(dom, *object, calendar)?;
                 let constrain = self.overflow_option(dom, options)?;
-                let date = self.date_from_bag(&date_bag, constrain)?;
+                let date = self.calendar_date_from_bag(calendar, &date_bag, constrain)?;
                 let time = self.time_from_bag(&time_bag, constrain)?;
-                Ok(IsoDateTime { date, time })
+                Ok(CalendarDateTime {
+                    date: date.iso,
+                    time,
+                    calendar,
+                })
             }
             JsValue::String(text) => {
                 let Some(parsed) = super::parse::parse_date_time(&(text).to_lossy()) else {
@@ -154,13 +165,11 @@ impl JsRuntime {
                         self.range_error("a date-time string may not have a UTC designator")
                     );
                 }
-                if parsed
-                    .calendar
-                    .as_deref()
-                    .is_some_and(|calendar| calendar != "iso8601")
-                {
-                    return Err(self.range_error("only the iso8601 calendar is supported"));
-                }
+                let calendar = match parsed.calendar.as_deref() {
+                    None => CalendarId::Iso,
+                    Some(id) => CalendarId::parse(id)
+                        .ok_or_else(|| self.range_error("unsupported calendar identifier"))?,
+                };
                 self.overflow_option(dom, options)?;
                 let date = super::iso::regulate_date(
                     parsed.date.year,
@@ -173,8 +182,12 @@ impl JsRuntime {
                     Some(time) => time,
                     None => super::iso::MIDNIGHT,
                 };
-                let datetime = IsoDateTime { date, time };
-                if !datetime_within_limits(datetime) {
+                let datetime = CalendarDateTime {
+                    date,
+                    time,
+                    calendar,
+                };
+                if !datetime_within_limits(datetime.iso()) {
                     return Err(self
                         .range_error("Temporal.PlainDateTime is outside the representable range"));
                 }
@@ -221,7 +234,7 @@ impl JsRuntime {
                 *slot = Some(self.to_integer_with_truncation(dom, &value)?);
             }
         }
-        self.calendar_id(&argument(arguments, 9))?;
+        let calendar = self.temporal_calendar_identifier(&argument(arguments, 9))?;
         if !(-1e6..=1e6).contains(&year)
             || !(-1e6..=1e6).contains(&month)
             || !(-1e6..=1e6).contains(&day)
@@ -233,8 +246,12 @@ impl JsRuntime {
             return Err(self.range_error("date fields are out of range"));
         };
         let time = self.time_from_bag(&time_fields, false)?;
-        let datetime = IsoDateTime { date, time };
-        if !datetime_within_limits(datetime) {
+        let datetime = CalendarDateTime {
+            date,
+            time,
+            calendar,
+        };
+        if !datetime_within_limits(datetime.iso()) {
             return Err(
                 self.range_error("Temporal.PlainDateTime is outside the representable range")
             );
@@ -266,25 +283,31 @@ impl JsRuntime {
         let carry = total.div_euclid(NANOS_PER_DAY) as i64;
         let time = time_from_nanos(total.rem_euclid(NANOS_PER_DAY));
         let exact = duration.exact();
-        let date = add_iso_date(
-            datetime.date,
-            sign * exact[0] as i64,
-            sign * exact[1] as i64,
-            sign * exact[2] as i64,
-            sign * exact[3] as i64 + carry,
+        let date = calendar::add(
+            datetime.calendar_date(),
+            [
+                sign * exact[0] as i64,
+                sign * exact[1] as i64,
+                sign * exact[2] as i64,
+                sign * exact[3] as i64 + carry,
+            ],
             constrain,
         )
         .ok_or_else(|| self.range_error("date-time arithmetic is out of range"))?;
-        self.plain_date_time_value(IsoDateTime { date, time })
+        self.calendar_date_time_value(CalendarDateTime {
+            date: date.iso,
+            time,
+            calendar: datetime.calendar,
+        })
     }
 
     /// `DifferenceISODateTime`: the calendar difference of the dates, with the
     /// later date stepped back a day when the times of day run the other way.
     fn datetime_difference_record(
-        from: IsoDateTime,
-        to: IsoDateTime,
+        from: CalendarDateTime,
+        to: CalendarDateTime,
         largest: Unit,
-    ) -> DurationRecord {
+    ) -> Option<DurationRecord> {
         let mut time_diff = time_nanos(to.time) - time_nanos(from.time);
         let time_sign = time_diff.signum() as i64;
         let date_sign = i64::from(order_dates(to.date, from.date));
@@ -294,7 +317,14 @@ impl JsRuntime {
             time_diff += i128::from(time_sign) * NANOS_PER_DAY;
         }
         let date_largest = largest.min(Unit::Day);
-        let (years, months, weeks, days) = difference_iso_date(from.date, adjusted, date_largest);
+        let [years, months, weeks, days] = calendar::difference(
+            from.calendar_date(),
+            CalendarDate {
+                iso: adjusted,
+                calendar: from.calendar,
+            },
+            date_largest,
+        )?;
         let (days, parts) = if largest.nanos().is_some() {
             let total = i128::from(days) * NANOS_PER_DAY + time_diff;
             let parts = balance_time(total, largest);
@@ -320,7 +350,7 @@ impl JsRuntime {
             parts[5] as f64,
             parts[6] as f64,
         ];
-        DurationRecord::from_array(record)
+        Some(DurationRecord::from_array(record))
     }
 
     /// `until` and `since` between two date-times.
@@ -333,6 +363,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let from = self.datetime_of(receiver)?;
         let to = self.to_temporal_datetime(dom, &argument(arguments, 0), None)?;
+        if from.calendar != to.calendar {
+            return Err(self.range_error("date-times use different calendars"));
+        }
         let options = Self::options_object(&argument(arguments, 1))?;
         let settings = self.difference_settings(
             dom,
@@ -342,10 +375,11 @@ impl JsRuntime {
             Unit::Nanosecond,
             Unit::Day,
         )?;
-        let record = Self::datetime_difference_record(from, to, settings.largest);
+        let record = Self::datetime_difference_record(from, to, settings.largest)
+            .ok_or_else(|| self.range_error("date-time difference out of range"))?;
         let rounded = if settings.smallest == Unit::Nanosecond && settings.increment == 1 {
             record
-        } else {
+        } else if from.calendar == CalendarId::Iso {
             self.round_record(
                 record,
                 settings.largest,
@@ -354,9 +388,113 @@ impl JsRuntime {
                 settings.mode,
                 Some(from.date),
             )?
+        } else {
+            Self::round_calendar_datetime_difference(
+                from,
+                to,
+                settings.largest,
+                settings.smallest,
+                settings.increment,
+                settings.mode,
+            )
+            .ok_or_else(|| self.range_error("rounded date-time difference out of range"))?
         };
         let rounded = if since { rounded.negated() } else { rounded };
         self.temporal_instance(TemporalKind::Duration, TemporalValue::Duration(rounded))
+    }
+
+    /// Round against actual civil-calendar anchors; fixed-unit tails are exact
+    /// nanoseconds, while year/month/week intervals use their real durations.
+    fn round_calendar_datetime_difference(
+        from: CalendarDateTime,
+        to: CalendarDateTime,
+        largest: Unit,
+        smallest: Unit,
+        increment: i128,
+        mode: RoundingMode,
+    ) -> Option<DurationRecord> {
+        let start = datetime_epoch_nanos(from.iso());
+        let end = datetime_epoch_nanos(to.iso());
+        let sign = (end - start).signum();
+        if sign == 0 {
+            return Some(DurationRecord::default());
+        }
+        let record = Self::datetime_difference_record(from, to, largest)?;
+        let exact = record.exact();
+        let anchor = |parts| {
+            let date = calendar::add(from.calendar_date(), parts, true)?;
+            Some(datetime_epoch_nanos(IsoDateTime {
+                date: date.iso,
+                time: from.time,
+            }))
+        };
+        let result = if let Some(unit) = smallest.nanos() {
+            let base = if largest.nanos().is_some() {
+                start
+            } else {
+                anchor([exact[0] as i64, exact[1] as i64, exact[2] as i64, 0])?
+            };
+            base.checked_add(round_to_increment(
+                end - base,
+                unit.checked_mul(increment)?,
+                mode,
+            ))?
+        } else {
+            let index = match smallest {
+                Unit::Year => 0,
+                Unit::Month => 1,
+                Unit::Week => 2,
+                _ => return None,
+            };
+            let inc = i64::try_from(increment).ok()?;
+            if inc <= 0 {
+                return None;
+            }
+            let mut lower = [
+                exact[0] as i64,
+                exact[1] as i64,
+                exact[2] as i64,
+                exact[3] as i64,
+            ];
+            lower[index] = lower[index].checked_div(inc)?.checked_mul(inc)?;
+            lower[index + 1..].fill(0);
+            let lower_time = anchor(lower)?;
+            if lower_time == end {
+                lower_time
+            } else {
+                let mut upper = lower;
+                upper[index] = upper[index].checked_add((sign as i64).checked_mul(inc)?)?;
+                let upper_time = anchor(upper)?;
+                let a = (end - lower_time) * sign;
+                let b = (upper_time - end) * sign;
+                if a < 0 || b < 0 {
+                    return None;
+                }
+                let upper = match mode {
+                    RoundingMode::Ceil => sign > 0,
+                    RoundingMode::Floor => sign < 0,
+                    RoundingMode::Expand => true,
+                    RoundingMode::Trunc => false,
+                    _ if a < b => false,
+                    _ if a > b => true,
+                    RoundingMode::HalfCeil => sign > 0,
+                    RoundingMode::HalfFloor => sign < 0,
+                    RoundingMode::HalfExpand => true,
+                    RoundingMode::HalfTrunc => false,
+                    RoundingMode::HalfEven => (lower[index] / inc).rem_euclid(2) != 0,
+                };
+                if upper { upper_time } else { lower_time }
+            }
+        };
+        let rounded = datetime_from_epoch_nanos(result);
+        if !datetime_within_limits(rounded) {
+            return None;
+        }
+        Self::datetime_difference_record(
+            from,
+            CalendarDateTime::from_iso(rounded, from.calendar),
+            largest,
+        )
     }
 
     /// `round(roundTo)`: the date-time rounded to a day or a time unit.
@@ -397,7 +535,11 @@ impl JsRuntime {
         let date = add_iso_date(datetime.date, 0, 0, 0, carry, true)
             .ok_or_else(|| self.range_error("date-time is outside the representable range"))?;
         let time = time_from_nanos(rounded.rem_euclid(NANOS_PER_DAY));
-        self.plain_date_time_value(IsoDateTime { date, time })
+        self.calendar_date_time_value(CalendarDateTime {
+            date,
+            time,
+            calendar: datetime.calendar,
+        })
     }
 
     /// `toString` and `toJSON`: the date, the time at the requested precision,
@@ -405,7 +547,7 @@ impl JsRuntime {
     fn datetime_to_string(
         &mut self,
         dom: &mut Dom,
-        datetime: IsoDateTime,
+        datetime: CalendarDateTime,
         options: &JsValue,
     ) -> Result<String, JsError> {
         let options = Self::options_object(options)?;
@@ -435,7 +577,7 @@ impl JsRuntime {
             "{}T{}{}",
             date_text(date),
             time_text(time, precision),
-            calendar_text(display)
+            calendar::annotation(datetime.calendar, display)
         ))
     }
 
@@ -452,12 +594,15 @@ impl JsRuntime {
             TemporalMethod::From => {
                 let options = Self::options_object(&argument(arguments, 1))?;
                 let datetime = self.to_temporal_datetime(dom, &first, options)?;
-                self.plain_date_time_value(datetime)
+                self.calendar_date_time_value(datetime)
             }
             TemporalMethod::Compare => {
                 let one = self.to_temporal_datetime(dom, &first, None)?;
                 let two = self.to_temporal_datetime(dom, &argument(arguments, 1), None)?;
-                Ok(JsValue::Number(f64::from(order_datetimes(one, two))))
+                Ok(JsValue::Number(f64::from(order_datetimes(
+                    one.iso(),
+                    two.iso(),
+                ))))
             }
             TemporalMethod::Add | TemporalMethod::Subtract => {
                 let sign = if method == TemporalMethod::Add { 1 } else { -1 };
@@ -481,9 +626,13 @@ impl JsRuntime {
                 let datetime = self.datetime_of(receiver)?;
                 Ok(JsValue::String(
                     (format!(
-                        "{}T{}",
+                        "{}T{}{}",
                         date_text(datetime.date),
-                        time_text(datetime.time, super::format::Precision::Auto)
+                        time_text(datetime.time, super::format::Precision::Auto),
+                        calendar::annotation(
+                            datetime.calendar,
+                            super::options::CalendarDisplay::Auto
+                        )
                     ))
                     .into(),
                 ))
@@ -499,23 +648,28 @@ impl JsRuntime {
                 } else {
                     self.to_temporal_plain_time(dom, &first, None)?
                 };
-                self.plain_date_time_value(IsoDateTime {
-                    date: datetime.date,
-                    time,
-                })
+                self.calendar_date_time_value(CalendarDateTime { time, ..datetime })
             }
             TemporalMethod::WithCalendar => {
                 let datetime = self.datetime_of(receiver)?;
-                self.calendar_id(&first)?;
-                self.plain_date_time_value(datetime)
+                let calendar = self.temporal_calendar_identifier(&first)?;
+                self.calendar_date_time_value(CalendarDateTime {
+                    calendar,
+                    ..datetime
+                })
             }
             TemporalMethod::ToZonedDateTime => {
                 let datetime = self.datetime_of(receiver)?;
+                if datetime.calendar != CalendarId::Iso {
+                    return Err(
+                        self.range_error("non-ISO calendar not yet supported by ZonedDateTime")
+                    );
+                }
                 let zone = self.to_temporal_zone(&first)?;
                 let options = Self::options_object(&argument(arguments, 1))?;
                 let choice = self.zoned_disambiguation_option(dom, options)?;
                 let nanos = zone
-                    .resolve(datetime, choice)
+                    .resolve(datetime.iso(), choice)
                     .ok_or_else(|| self.range_error("ambiguous or invalid zoned wall time"))?;
                 self.zoned_value(nanos, zone)
             }
@@ -523,7 +677,7 @@ impl JsRuntime {
                 let datetime = self.datetime_of(receiver)?;
                 self.temporal_instance(
                     TemporalKind::PlainDate,
-                    TemporalValue::PlainDate(super::calendar::CalendarDate::iso(datetime.date)),
+                    TemporalValue::PlainDate(datetime.calendar_date()),
                 )
             }
             TemporalMethod::ToPlainTime => {
@@ -548,37 +702,47 @@ impl JsRuntime {
         let JsValue::Object(object) = argument(arguments, 0) else {
             return Err(JsError::type_error("with() requires an object"));
         };
+        if self.temporal_host(object).is_some() {
+            return Err(JsError::type_error(
+                "with() requires a partial date-time object",
+            ));
+        }
         let calendar = self.get_member(dom, object, "calendar")?;
         if !matches!(calendar, JsValue::Undefined) {
             return Err(JsError::type_error("with() does not accept a calendar"));
         }
-        let (date_bag, time_bag) = self.read_datetime_bag(dom, object)?;
+        let zone = self.get_member(dom, object, "timeZone")?;
+        if !matches!(zone, JsValue::Undefined) {
+            return Err(JsError::type_error("with() does not accept a timeZone"));
+        }
+        let (mut date_bag, time_bag) = self.read_datetime_bag(dom, object, datetime.calendar)?;
         let any_time = time_bag.iter().any(Option::is_some);
-        let any_date = date_bag.day.is_some()
-            || date_bag.month.is_some()
-            || date_bag.month_code.is_some()
-            || date_bag.year.is_some();
+        let any_date = date_bag.date.day.is_some()
+            || date_bag.date.month.is_some()
+            || date_bag.date.month_code.is_some()
+            || date_bag.date.year.is_some()
+            || date_bag.era.is_some()
+            || date_bag.era_year.is_some();
         if !any_time && !any_date {
             return Err(JsError::type_error("with() requires at least one field"));
         }
         let options = Self::options_object(&argument(arguments, 1))?;
         let constrain = self.overflow_option(dom, options)?;
-        let replaces_month = date_bag.month.is_some() || date_bag.month_code.is_some();
-        let merged_date = DateBag {
-            day: Some(date_bag.day.unwrap_or(f64::from(datetime.date.day))),
-            month: if replaces_month {
-                date_bag.month
-            } else {
-                Some(f64::from(datetime.date.month))
-            },
-            month_code: if replaces_month {
-                date_bag.month_code
-            } else {
-                Some(super::iso::month_code(datetime.date.month))
-            },
-            year: Some(date_bag.year.unwrap_or(f64::from(datetime.date.year))),
-        };
-        let date = self.date_from_bag(&merged_date, constrain)?;
+        let base = datetime
+            .calendar_date()
+            .fields()
+            .ok_or_else(|| self.range_error("calendar date out of range"))?;
+        date_bag.date.day = Some(date_bag.date.day.unwrap_or(f64::from(base.day)));
+        if date_bag.date.month.is_none() && date_bag.date.month_code.is_none() {
+            date_bag.date.month_code = Some(base.month_code);
+            if datetime.calendar == CalendarId::Iso {
+                date_bag.date.month = Some(f64::from(base.month));
+            }
+        }
+        if date_bag.date.year.is_none() && date_bag.era.is_none() && date_bag.era_year.is_none() {
+            date_bag.date.year = Some(f64::from(base.year));
+        }
+        let date = self.calendar_date_from_bag(datetime.calendar, &date_bag, constrain)?;
         let time = datetime.time;
         let base = [
             f64::from(time.hour),
@@ -593,7 +757,11 @@ impl JsRuntime {
             *slot = Some(time_bag[index].unwrap_or(base[index]));
         }
         let time = self.time_from_bag(&merged_time, constrain)?;
-        self.plain_date_time_value(IsoDateTime { date, time })
+        self.calendar_date_time_value(CalendarDateTime {
+            date: date.iso,
+            time,
+            calendar: datetime.calendar,
+        })
     }
 
     /// The `PlainDateTime` getters, derived from the stored date and time.
@@ -603,7 +771,6 @@ impl JsRuntime {
         method: TemporalMethod,
     ) -> Result<JsValue, JsError> {
         let datetime = self.datetime_of(receiver)?;
-        let date: IsoDate = datetime.date;
         let time = datetime.time;
         Ok(match method {
             TemporalMethod::Hour => JsValue::Number(f64::from(time.hour)),
@@ -612,7 +779,7 @@ impl JsRuntime {
             TemporalMethod::Millisecond => JsValue::Number(f64::from(time.millisecond)),
             TemporalMethod::Microsecond => JsValue::Number(f64::from(time.microsecond)),
             TemporalMethod::Nanosecond => JsValue::Number(f64::from(time.nanosecond)),
-            _ => return super::plain_date::plain_date_getter_value(date, method),
+            _ => return self.calendar_date_getter_value(datetime.calendar_date(), method),
         })
     }
 }

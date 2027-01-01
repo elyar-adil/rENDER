@@ -326,6 +326,10 @@ pub(super) fn digital_format(locale: &str, numbering: &str) -> (&'static str, &'
     }
 }
 
+pub(super) fn decimal_symbol(locale: &str, numbering: &str) -> &'static str {
+    symbols(locale, numbering).decimal
+}
+
 fn symbols(locale: &str, numbering: &str) -> Symbols {
     let loc = data_locale(locale).unwrap_or("en");
     if let Some(value) = data().symbols.get(&(loc, numbering)) {

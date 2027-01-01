@@ -4,7 +4,7 @@
 //! fast arithmetic. Non-ISO calculations use pinned ICU4X calendar algorithms
 //! and bundled data (Unicode-3.0); unknown identifiers fail closed.
 
-use super::iso::{self, IsoDate};
+use super::iso::{self, IsoDate, IsoDateTime, IsoTime};
 use super::rounding::{RoundingMode, Unit};
 use icu_calendar::options::{
     DateAddOptions, DateDifferenceOptions, DateFromFieldsOptions, Overflow,
@@ -127,10 +127,23 @@ impl CalendarId {
         let year = date.year();
         let month = date.month();
         let era = year.era();
+        // The ECMAScript Japanese civil calendar starts contemporary era
+        // labels with the adoption of the Gregorian calendar on 1873-01-01.
+        // Earlier civil dates retain the proleptic CE/BCE era, even though
+        // ICU's general-purpose Japanese calendar can report Meiji from 1868.
+        let (era, era_year) = if self == Self::Japanese && iso.year < 1873 {
+            if iso.year > 0 {
+                (Some("ce".to_owned()), Some(iso.year))
+            } else {
+                (Some("bce".to_owned()), Some(1 - iso.year))
+            }
+        } else {
+            (era.map(|e| e.era.as_str().to_owned()), era.map(|e| e.year))
+        };
         Some(CalendarFields {
             year: date.extended_year(),
-            era: era.map(|e| e.era.as_str().to_owned()),
-            era_year: era.map(|e| e.year),
+            era,
+            era_year,
             month: month.ordinal,
             month_code: month.standard_code.0.as_str().to_owned(),
             day: date.day_of_month().0,
@@ -169,6 +182,40 @@ impl CalendarDate {
     }
 }
 
+/// `PlainDateTime` stores real ISO date/time coordinates plus a civil calendar.
+/// This lets clock operations remain fixed-unit without discarding calendar
+/// identity or treating civil fields as Gregorian coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CalendarDateTime {
+    pub(crate) date: IsoDate,
+    pub(crate) time: IsoTime,
+    pub(crate) calendar: CalendarId,
+}
+
+impl CalendarDateTime {
+    pub(crate) const fn from_iso(iso: IsoDateTime, calendar: CalendarId) -> Self {
+        Self {
+            date: iso.date,
+            time: iso.time,
+            calendar,
+        }
+    }
+
+    pub(crate) const fn iso(self) -> IsoDateTime {
+        IsoDateTime {
+            date: self.date,
+            time: self.time,
+        }
+    }
+
+    pub(crate) const fn calendar_date(self) -> CalendarDate {
+        CalendarDate {
+            iso: self.date,
+            calendar: self.calendar,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CalendarFields {
     pub(crate) year: i32,
@@ -202,13 +249,17 @@ fn overflow(constrain: bool) -> Overflow {
     }
 }
 
-fn provider_iso(date: &Date<AnyCalendar>) -> Option<IsoDate> {
+fn provider_iso_raw(date: &Date<AnyCalendar>) -> IsoDate {
     let date = date.to_iso();
-    let iso = IsoDate {
+    IsoDate {
         year: date.extended_year(),
         month: date.month().ordinal,
         day: date.day_of_month().0,
-    };
+    }
+}
+
+fn provider_iso(date: &Date<AnyCalendar>) -> Option<IsoDate> {
+    let iso = provider_iso_raw(date);
     iso::date_within_limits(iso).then_some(iso)
 }
 
@@ -223,6 +274,30 @@ pub(crate) fn from_fields(
     input.extended_year = fields.year;
     input.era = fields.era.as_deref().map(str::as_bytes);
     input.era_year = fields.era_year;
+    if calendar == CalendarId::Japanese
+        && let (Some(era), Some(year)) = (fields.era.as_deref(), fields.era_year)
+    {
+        // Era years are offsets from the first civil year, not restrictions
+        // to an era's date interval. The normalized date can lie in an older
+        // or newer era. Resolve the actual extended year, then validate the
+        // month/day and optional redundant year through the same provider.
+        let extended = match era {
+            "ce" | "ad" => year,
+            "bce" | "bc" => 1_i32.checked_sub(year)?,
+            "meiji" => 1867_i32.checked_add(year)?,
+            "taisho" => 1911_i32.checked_add(year)?,
+            "showa" => 1925_i32.checked_add(year)?,
+            "heisei" => 1988_i32.checked_add(year)?,
+            "reiwa" => 2018_i32.checked_add(year)?,
+            _ => return None,
+        };
+        if fields.year.is_some_and(|value| value != extended) {
+            return None;
+        }
+        input.extended_year = Some(extended);
+        input.era = None;
+        input.era_year = None;
+    }
     input.ordinal_month = fields.month;
     input.month_code = fields.month_code.as_deref().map(str::as_bytes);
     input.day = fields.day;
@@ -260,24 +335,40 @@ pub(crate) fn add(date: CalendarDate, parts: DateParts, constrain: bool) -> Opti
     {
         return None;
     }
-    let duration = DateDuration {
-        is_negative: negative,
-        years: u32::try_from(years.unsigned_abs()).ok()?,
-        months: u32::try_from(months.unsigned_abs()).ok()?,
-        weeks: u32::try_from(weeks.unsigned_abs()).ok()?,
-        days: days.unsigned_abs(),
+    let delta_days = weeks.checked_mul(7)?.checked_add(days)?;
+    let shifted = if years == 0 && months == 0 {
+        // Fixed days are independent of the civil month/era; don't run ICU
+        // day regulation when no calendar unit changes.
+        iso::epoch_days(date.iso).checked_add(delta_days)?
+    } else {
+        let original_day = date.calendar.project(date.iso)?.day_of_month().0;
+        let month_start = iso::date_from_epoch_days(
+            iso::epoch_days(date.iso).checked_sub(i64::from(original_day) - 1)?,
+        );
+        let anchor = date.calendar.project(month_start)?;
+        let duration = DateDuration {
+            is_negative: negative,
+            years: u32::try_from(years.unsigned_abs()).ok()?,
+            months: u32::try_from(months.unsigned_abs()).ok()?,
+            weeks: 0,
+            days: 0,
+        };
+        let mut options = DateAddOptions::default();
+        options.overflow = Some(overflow(constrain));
+        let month = anchor.try_added_with_options(duration, options).ok()?;
+        // Regulate the original day in the *final* target month. ICU4X 2.1
+        // rejects even an exactly-last day in overflow=reject, so use a
+        // valid day-one anchor and check the final inclusive day bound here.
+        let maximum_day = month.days_in_month();
+        if original_day > maximum_day && !constrain {
+            return None;
+        }
+        iso::epoch_days(provider_iso_raw(&month))
+            .checked_add(i64::from(original_day.min(maximum_day)) - 1)?
+            .checked_add(delta_days)?
     };
-    let mut options = DateAddOptions::default();
-    options.overflow = Some(overflow(constrain));
-    let value = date
-        .calendar
-        .project(date.iso)?
-        .try_added_with_options(duration, options)
-        .ok()?;
-    Some(CalendarDate {
-        iso: provider_iso(&value)?,
-        ..date
-    })
+    let iso = iso::date_from_epoch_days(shifted);
+    iso::date_within_limits(iso).then_some(CalendarDate { iso, ..date })
 }
 
 /// The duration between two civil dates in the same calendar.

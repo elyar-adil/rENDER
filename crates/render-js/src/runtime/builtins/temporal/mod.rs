@@ -1,6 +1,6 @@
 //! The `Temporal` namespace (TC39 Temporal proposal). `PlainDate` supports
-//! calendar-bearing dates via the shared calendar provider; other date-time
-//! values currently remain ISO-only. `ZonedDateTime` uses bundled IANA data.
+//! and `PlainDateTime` support calendar-bearing dates via the shared calendar
+//! provider; other date-time values currently remain ISO-only. `ZonedDateTime` uses bundled IANA data.
 //!
 //! Each class is one file that owns its constructor, static functions,
 //! getters and prototype methods, described by a [`Surface`] table. Instances
@@ -24,7 +24,7 @@ mod plain_month_day;
 mod plain_time;
 mod plain_year_month;
 mod rounding;
-mod time_zone;
+pub(in crate::runtime) mod time_zone;
 mod zoned_date_time;
 
 use crate::JsError;
@@ -37,7 +37,7 @@ use crate::value::ObjectHost;
 use render_dom::Dom;
 
 use duration::DurationRecord;
-use iso::{IsoDate, IsoDateTime, IsoTime};
+use iso::{IsoDate, IsoTime};
 
 /// The classes and the namespace object that owns the `Now` functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -188,7 +188,7 @@ pub(crate) enum TemporalValue {
     Instant(i128),
     ZonedDateTime(zoned_date_time::ZonedDateTime),
     PlainDate(calendar::CalendarDate),
-    PlainDateTime(IsoDateTime),
+    PlainDateTime(calendar::CalendarDateTime),
     PlainTime(IsoTime),
     /// The ISO year and month, with the reference day the spec keeps for it.
     PlainYearMonth(IsoDate),
@@ -295,7 +295,7 @@ impl JsRuntime {
     }
 
     /// The slots of `receiver` if it is a Temporal instance of any class.
-    pub(super) fn temporal_host(&self, receiver: ObjectId) -> Option<TemporalValue> {
+    pub(in crate::runtime) fn temporal_host(&self, receiver: ObjectId) -> Option<TemporalValue> {
         match self.realm.host(receiver) {
             Some(ObjectHost::Temporal(value)) => Some(*value.as_ref()),
             _ => None,

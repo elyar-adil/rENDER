@@ -1129,6 +1129,7 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "jiff",
+ "miniz_oxide 0.8.9",
  "mp4parse",
  "ps-rust_h264",
  "render-css",

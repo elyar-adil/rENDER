@@ -522,3 +522,65 @@ fn plain_date_calendar_bag_field_order_and_missing_type_priority() {
         "RangeError"
     );
 }
+
+#[test]
+fn plain_datetime_preserves_civil_calendar_with_real_arithmetic() {
+    assert_eq!(
+        ok(r"
+        const date = Temporal.PlainDate.from({
+            calendar:'hebrew', year:5784, monthCode:'M05L', day:12
+        });
+        const x = date.toPlainDateTime({hour:23,minute:45});
+        const y = x.add({years:1,hours:2});
+        [x.calendarId,x.year,x.month,x.monthCode,x.day,
+         x.toPlainDate().equals(date),
+         x.toPlainTime().toString(), y.toString(), y.calendarId,
+         x.equals(x.withCalendar('iso8601')),
+         Temporal.PlainDateTime.compare(x,x.withCalendar('iso8601'))].join('|')
+        "),
+        "hebrew|5784|6|M05L|12|true|23:45:00|2025-03-13T01:45:00[u-ca=hebrew]|hebrew|false|0"
+    );
+    assert_eq!(
+        ok(
+            "new Temporal.PlainDateTime(2019,1,31,12,0,0,0,0,0,'buddhist').add({months:2},{overflow:'reject'}).toString()"
+        ),
+        "2019-03-31T12:00:00[u-ca=buddhist]"
+    );
+    assert_eq!(
+        throws(
+            "new Temporal.PlainDateTime(2019,1,31,12,0,0,0,0,0,'buddhist').add({months:1},{overflow:'reject'})"
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        ok(r"
+        const before = Temporal.PlainDateTime.from({
+          calendar:'japanese',era:'meiji',eraYear:5,month:12,day:31
+        });
+        const after = before.add({days:1});
+        [before.era,before.eraYear,after.era,after.eraYear,after.toString()].join('|')
+        "),
+        "ce|1872|meiji|6|1873-01-01T00:00:00[u-ca=japanese]"
+    );
+}
+
+#[test]
+fn plain_datetime_reads_calendar_fields_in_temporal_order() {
+    assert_eq!(
+        ok(r"
+        const reads=[];
+        const fields=new Proxy({calendar:'gregory',year:2020,month:2,day:29,hour:23},{
+            get(t,k,r){reads.push(k);return Reflect.get(t,k,r)}
+        });
+        const d=Temporal.PlainDateTime.from(fields);
+        reads.join('|')+';'+d.add({hours:2}).toString()
+        "),
+        "calendar|day|era|eraYear|hour|microsecond|millisecond|minute|month|monthCode|nanosecond|second|year;2020-03-01T01:00:00[u-ca=gregory]"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.PlainDateTime.from('2020-02-29T23:45:00[u-ca=buddhist]').withPlainTime('00:01').calendarId"
+        ),
+        "buddhist"
+    );
+}

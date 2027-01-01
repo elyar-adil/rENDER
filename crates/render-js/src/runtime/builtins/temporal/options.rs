@@ -238,9 +238,9 @@ impl JsRuntime {
             JsValue::Undefined => Ok(CalendarId::Iso),
             JsValue::Object(object) => match self.temporal_host(*object) {
                 Some(TemporalValue::PlainDate(date)) => Ok(date.calendar),
+                Some(TemporalValue::PlainDateTime(datetime)) => Ok(datetime.calendar),
                 Some(
-                    TemporalValue::PlainDateTime(_)
-                    | TemporalValue::PlainMonthDay(_)
+                    TemporalValue::PlainMonthDay(_)
                     | TemporalValue::PlainYearMonth(_)
                     | TemporalValue::ZonedDateTime(_),
                 ) => Ok(CalendarId::Iso),

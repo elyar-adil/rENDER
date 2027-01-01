@@ -1,0 +1,2633 @@
+H	001	H	H h
+H	419	h	h H hB hb
+H	AC	H	H h hb hB
+H	AD	H	H hB
+H	AE	h	h hB hb H
+H	AF	H	H hb hB h
+H	AG	h	h hb H hB
+H	AI	H	H h hb hB
+H	AL	h	h H hB
+H	AM	H	H hB
+H	AO	H	H hB
+H	AR	h	h H hB hb
+H	AS	h	h H
+H	AT	H	H hB
+H	AU	h	h hb H hB
+H	AW	H	H hB
+H	AX	H	H
+H	AZ	H	H hB h
+H	BA	H	H hB h
+H	BB	h	h hb H hB
+H	BD	h	h hB H
+H	BE	H	H hB
+H	BF	H	H hB
+H	BG	H	H hB h
+H	BH	h	h hB hb H
+H	BI	H	H h
+H	BJ	H	H hB
+H	BL	H	H hB
+H	BM	h	h hb H hB
+H	BN	h	hb hB h H
+H	BO	h	h H hB hb
+H	BQ	H	H
+H	BR	H	H hB
+H	BS	h	h hb H hB
+H	BT	h	h H
+H	BW	H	H h hb hB
+H	BY	H	H h
+H	BZ	H	H h hb hB
+H	CA	h	h hb H hB
+H	CC	H	H h hb hB
+H	CD	H	hB H
+H	CF	H	H h hB
+H	CG	H	H hB
+H	CH	H	H hB h
+H	CI	H	H hB
+H	CK	H	H h hb hB
+H	CL	h	h H hB hb
+H	CM	H	H h hB
+H	CN	H	H hB hb h
+H	CO	h	h H hB hb
+H	CP	H	H
+H	CR	h	h H hB hb
+H	CU	h	h H hB hb
+H	CV	H	H hB
+H	CW	H	H hB
+H	CX	H	H h hb hB
+H	CY	h	h H hb hB
+H	CZ	H	H
+H	DE	H	H hB
+H	DG	H	H h hb hB
+H	DJ	h	h H
+H	DK	H	H
+H	DM	h	h hb H hB
+H	DO	h	h H hB hb
+H	DZ	h	h hB hb H
+H	EA	H	H h hB hb
+H	EC	h	h H hB hb
+H	EE	H	H hB
+H	EG	h	h hB hb H
+H	EH	h	h hB hb H
+H	ER	h	h H
+H	ES	H	H hB h hb
+H	ET	h	hB hb h H
+H	FI	H	H
+H	FJ	h	h hb H hB
+H	FK	H	H h hb hB
+H	FM	h	h hb H hB
+H	FO	H	H h
+H	FR	H	H hB
+H	GA	H	H hB
+H	GB	H	H h hb hB
+H	GD	h	h hb H hB
+H	GE	H	H hB h
+H	GF	H	H hB
+H	GG	H	H h hb hB
+H	GH	h	h H
+H	GI	H	H h hb hB
+H	GL	H	H h
+H	GM	h	h hb H hB
+H	GN	H	H hB
+H	GP	H	H hB
+H	GQ	H	H hB h hb
+H	GR	h	h H hb hB
+H	GS	H	H h hb hB
+H	GT	h	h H hB hb
+H	GU	h	h hb H hB
+H	GW	H	H hB
+H	GY	h	h hb H hB
+H	HK	h	h hB hb H
+H	HN	h	h H hB hb
+H	HR	H	H hB
+H	HU	H	H h
+H	IC	H	H h hB hb
+H	ID	H	H
+H	IE	H	H h hb hB
+H	IL	H	H hB
+H	IM	H	H h hb hB
+H	IN	h	h H
+H	IO	H	H h hb hB
+H	IQ	h	h hB hb H
+H	IR	H	hB H
+H	IS	H	H
+H	IT	H	H hB
+H	JE	H	H h hb hB
+H	JM	h	h hb H hB
+H	JO	h	h hB hb H
+H	JP	H	H K h
+H	KE	H	hB hb H h
+H	KG	H	H h hB hb
+H	KH	h	hB h H hb
+H	KI	h	h hb H hB
+H	KM	H	H h hB hb
+H	KN	h	h hb H hB
+H	KP	h	h H hB hb
+H	KR	h	h H hB hb
+H	KW	h	h hB hb H
+H	KY	h	h hb H hB
+H	KZ	H	H hB
+H	LA	H	H hb hB h
+H	LB	h	h hB hb H
+H	LC	h	h hb H hB
+H	LI	H	H hB h
+H	LK	H	H h hB hb
+H	LR	h	h hb H hB
+H	LS	h	h H
+H	LT	H	H h hb hB
+H	LU	H	H h hB
+H	LV	H	H hB hb h
+H	LY	h	h hB hb H
+H	MA	H	H h hB hb
+H	MC	H	H hB
+H	MD	H	H hB
+H	ME	H	H hB h
+H	MF	H	H hB
+H	MG	H	H h
+H	MH	h	h hb H hB
+H	MK	H	H h hb hB
+H	ML	H	H
+H	MM	H	hB hb H h
+H	MN	H	H h hb hB
+H	MO	h	h hB hb H
+H	MP	h	h hb H hB
+H	MQ	H	H hB
+H	MR	h	h hB hb H
+H	MS	H	H h hb hB
+H	MT	H	H h
+H	MU	H	H h
+H	MV	H	H h
+H	MW	h	h hb H hB
+H	MX	h	h H hB hb
+H	MY	h	hb hB h H
+H	MZ	H	H hB
+H	NA	h	h H hB hb
+H	NC	H	H hB
+H	NE	H	H
+H	NF	H	H h hb hB
+H	NG	H	H h hb hB
+H	NI	h	h H hB hb
+H	NL	H	H hB
+H	NO	H	H h
+H	NP	H	H h hB
+H	NR	H	H h hb hB
+H	NU	H	H h hb hB
+H	NZ	h	h hb H hB
+H	OM	h	h hB hb H
+H	PA	h	h H hB hb
+H	PE	h	h H hB hb
+H	PF	H	H h hB
+H	PG	h	h H
+H	PH	h	h hB hb H
+H	PK	h	h hB H
+H	PL	H	H h
+H	PM	H	H hB
+H	PN	H	H h hb hB
+H	PR	h	h H hB hb
+H	PS	h	h hB hb H
+H	PT	H	H hB
+H	PW	h	h H
+H	PY	h	h H hB hb
+H	QA	h	h hB hb H
+H	RE	H	H hB
+H	RO	H	H hB
+H	RS	H	H hB h
+H	RU	H	H
+H	RW	H	H h
+H	SA	h	h hB hb H
+H	SB	h	h hb H hB
+H	SC	H	H h hB
+H	SD	h	h hB hb H
+H	SE	H	H
+H	SG	h	h hb H hB
+H	SH	H	H h hb hB
+H	SI	H	H hB
+H	SJ	H	H
+H	SK	H	H
+H	SL	h	h hb H hB
+H	SM	H	H h hB
+H	SN	H	H h hB
+H	SO	h	h H
+H	SR	H	H hB
+H	SS	h	h hb H hB
+H	ST	H	H hB
+H	SV	h	h H hB hb
+H	SX	H	H h hb hB
+H	SY	h	h hB hb H
+H	SZ	h	h hb H hB
+H	TA	H	H h hb hB
+H	TC	h	h hb H hB
+H	TD	h	h H hB
+H	TF	H	H h hB
+H	TG	H	H hB
+H	TH	H	H h
+H	TJ	H	H h
+H	TL	H	H hB hb h
+H	TM	H	H h
+H	TN	h	h hB hb H
+H	TO	h	h H
+H	TR	H	H hB
+H	TT	h	h hb H hB
+H	TW	h	hB hb h H
+H	TZ	H	hB hb H h
+H	UA	H	H hB h
+H	UG	H	hB hb H h
+H	UM	h	h hb H hB
+H	US	h	h hb H hB
+H	UY	h	h H hB hb
+H	UZ	H	H hB h
+H	VA	H	H h hB
+H	VC	h	h hb H hB
+H	VE	h	h H hB hb
+H	VG	h	h hb H hB
+H	VI	h	h hb H hB
+H	VN	H	H h
+H	VU	h	h H
+H	WF	H	H hB
+H	WS	h	h H
+H	XK	H	H hB h
+H	YE	h	h hB hb H
+H	YT	H	H hB
+H	ZA	H	H h hb hB
+H	ZM	h	h hb H hB
+H	ZW	H	H h
+H	af-ZA	H	H h hB hb
+H	ar-001	h	h hB hb H
+H	ca-ES	H	H h hB
+H	en-001	h	h hb H hB
+H	en-HK	h	h hb H hB
+H	en-IL	H	H h hb hB
+H	en-MY	h	h hb H hB
+H	es-BR	H	H h hB hb
+H	es-ES	H	H h hB hb
+H	es-GQ	H	H h hB hb
+H	fr-CA	H	H h hB
+H	gl-ES	H	H h hB
+H	gu-IN	h	hB hb h H
+H	hi-IN	h	hB h H
+H	it-CH	H	H h hB
+H	it-IT	H	H h hB
+H	kn-IN	h	hB h H
+H	ku-SY	H	H hB
+H	ml-IN	h	hB h H
+H	mr-IN	h	hB hb h H
+H	pa-IN	h	hB hb h H
+H	ta-IN	h	hB h hb H
+H	te-IN	h	hB h H
+H	zu-ZA	H	H hB hb h
+T	Africa/Abidjan	GMT	-	-
+T	Africa/Accra	GMT	-	-
+T	Africa/Addis_Ababa	Africa_Eastern	-	-
+T	Africa/Algiers	Europe_Western	-	1977-10-20 23:00
+T	Africa/Algiers	Europe_Central	1977-10-20 23:00	1979-10-25 23:00
+T	Africa/Algiers	Europe_Western	1979-10-25 23:00	1981-05-01 00:00
+T	Africa/Algiers	Europe_Central	1981-05-01 00:00	-
+T	Africa/Asmera	Africa_Eastern	-	-
+T	Africa/Bamako	GMT	-	-
+T	Africa/Bangui	Africa_Western	-	-
+T	Africa/Banjul	GMT	-	-
+T	Africa/Bissau	Africa_FarWestern	-	1975-01-01 01:00
+T	Africa/Bissau	GMT	1975-01-01 01:00	-
+T	Africa/Blantyre	Africa_Central	-	-
+T	Africa/Brazzaville	Africa_Western	-	-
+T	Africa/Bujumbura	Africa_Central	-	-
+T	Africa/Cairo	Europe_Eastern	-	-
+T	Africa/Casablanca	Europe_Western	-	1984-03-16 00:00
+T	Africa/Casablanca	Europe_Central	1984-03-16 00:00	1985-12-31 23:00
+T	Africa/Casablanca	Europe_Western	1985-12-31 23:00	2018-10-28 02:00
+T	Africa/Ceuta	Europe_Western	-	1984-03-16 00:00
+T	Africa/Ceuta	Europe_Central	1984-03-16 00:00	-
+T	Africa/Conakry	GMT	-	-
+T	Africa/Dakar	GMT	-	-
+T	Africa/Dar_es_Salaam	Africa_Eastern	-	-
+T	Africa/Djibouti	Africa_Eastern	-	-
+T	Africa/Douala	Africa_Western	-	-
+T	Africa/El_Aaiun	Africa_FarWestern	-	1976-04-14 01:00
+T	Africa/El_Aaiun	Europe_Western	1976-04-14 01:00	2018-10-28 02:00
+T	Africa/Freetown	GMT	-	-
+T	Africa/Gaborone	Africa_Central	-	-
+T	Africa/Harare	Africa_Central	-	-
+T	Africa/Johannesburg	Africa_Southern	-	-
+T	Africa/Juba	Africa_Central	-	2000-01-15 10:00
+T	Africa/Juba	Africa_Eastern	2000-01-15 10:00	2021-01-31 21:00
+T	Africa/Juba	Africa_Central	2021-01-31 21:00	-
+T	Africa/Kampala	Africa_Eastern	-	-
+T	Africa/Khartoum	Africa_Central	-	2000-01-15 10:00
+T	Africa/Khartoum	Africa_Eastern	2000-01-15 10:00	2017-10-31 21:00
+T	Africa/Khartoum	Africa_Central	2017-10-31 21:00	-
+T	Africa/Kigali	Africa_Central	-	-
+T	Africa/Kinshasa	Africa_Western	-	-
+T	Africa/Lagos	Africa_Western	-	-
+T	Africa/Libreville	Africa_Western	-	-
+T	Africa/Lome	GMT	-	-
+T	Africa/Luanda	Africa_Western	-	-
+T	Africa/Lubumbashi	Africa_Central	-	-
+T	Africa/Lusaka	Africa_Central	-	-
+T	Africa/Malabo	Africa_Western	-	-
+T	Africa/Maputo	Africa_Central	-	-
+T	Africa/Maseru	Africa_Southern	-	-
+T	Africa/Mbabane	Africa_Southern	-	-
+T	Africa/Mogadishu	Africa_Eastern	-	-
+T	Africa/Monrovia	Liberia	-	1972-01-07 00:45
+T	Africa/Monrovia	GMT	1972-01-07 00:45	-
+T	Africa/Nairobi	Africa_Eastern	-	-
+T	Africa/Ndjamena	Africa_Western	-	-
+T	Africa/Niamey	Africa_Western	-	-
+T	Africa/Nouakchott	GMT	-	-
+T	Africa/Ouagadougou	GMT	-	-
+T	Africa/Porto-Novo	Africa_Western	-	-
+T	Africa/Sao_Tome	GMT	-	2018-01-01 01:00
+T	Africa/Sao_Tome	Africa_Western	2018-01-01 01:00	2019-01-01 01:00
+T	Africa/Sao_Tome	GMT	2019-01-01 01:00	-
+T	Africa/Tripoli	Europe_Eastern	-	1981-12-31 22:00
+T	Africa/Tripoli	Europe_Central	1981-12-31 22:00	1990-05-03 23:00
+T	Africa/Tripoli	Europe_Eastern	1990-05-03 23:00	1996-09-29 22:00
+T	Africa/Tripoli	Europe_Central	1996-09-29 22:00	1997-10-03 22:00
+T	Africa/Tripoli	Europe_Eastern	1997-10-03 22:00	2012-11-10 00:00
+T	Africa/Tripoli	Europe_Central	2012-11-10 00:00	2013-10-25 00:00
+T	Africa/Tripoli	Europe_Eastern	2013-10-25 00:00	-
+T	Africa/Tunis	Europe_Central	-	-
+T	Africa/Windhoek	Africa_Southern	-	1990-03-20 22:00
+T	Africa/Windhoek	Africa_Central	1990-03-20 22:00	1994-03-20 22:00
+T	Africa/Windhoek	Africa_Western	1994-03-20 22:00	2017-10-23 22:00
+T	Africa/Windhoek	Africa_Central	2017-10-23 22:00	-
+T	America/Adak	Bering	-	1983-10-30 12:00
+T	America/Adak	Hawaii_Aleutian	1983-11-30 10:00	-
+T	America/Anchorage	Alaska_Hawaii	-	1983-10-30 11:00
+T	America/Anchorage	Alaska	1983-11-30 09:00	-
+T	America/Anguilla	Atlantic	-	-
+T	America/Antigua	Atlantic	-	-
+T	America/Araguaina	Brasilia	-	-
+T	America/Argentina/La_Rioja	Argentina	-	1991-03-01 02:00
+T	America/Argentina/La_Rioja	Argentina_Western	1991-03-01 02:00	1991-05-07 04:00
+T	America/Argentina/La_Rioja	Argentina	1991-05-07 04:00	2004-06-01 03:00
+T	America/Argentina/La_Rioja	Argentina_Western	2004-06-01 03:00	2004-06-20 04:00
+T	America/Argentina/La_Rioja	Argentina	2004-06-20 04:00	-
+T	America/Argentina/Rio_Gallegos	Argentina	-	2004-06-01 03:00
+T	America/Argentina/Rio_Gallegos	Argentina_Western	2004-06-01 03:00	2004-06-20 04:00
+T	America/Argentina/Rio_Gallegos	Argentina	2004-06-20 04:00	-
+T	America/Argentina/Salta	Argentina	-	1991-03-03 02:00
+T	America/Argentina/Salta	Argentina	1991-10-20 04:00	-
+T	America/Argentina/San_Juan	Argentina	-	1991-03-01 02:00
+T	America/Argentina/San_Juan	Argentina_Western	1991-03-01 02:00	1991-05-07 04:00
+T	America/Argentina/San_Juan	Argentina	1991-05-07 04:00	2004-05-31 03:00
+T	America/Argentina/San_Juan	Argentina_Western	2004-05-31 03:00	2004-07-25 04:00
+T	America/Argentina/San_Juan	Argentina	2004-07-25 04:00	-
+T	America/Argentina/San_Luis	Argentina	-	1990-03-14 02:00
+T	America/Argentina/San_Luis	Argentina_Western	1990-03-14 02:00	1991-06-01 04:00
+T	America/Argentina/San_Luis	Argentina	1991-06-01 04:00	1999-10-03 03:00
+T	America/Argentina/San_Luis	Argentina_Western	1999-10-03 03:00	2000-03-03 03:00
+T	America/Argentina/San_Luis	Argentina	2000-03-03 03:00	2004-05-31 03:00
+T	America/Argentina/San_Luis	Argentina_Western	2004-05-31 03:00	2004-07-25 04:00
+T	America/Argentina/San_Luis	Argentina	2004-07-25 04:00	2008-01-21 02:00
+T	America/Argentina/San_Luis	Argentina_Western	2008-01-21 02:00	2009-10-11 04:00
+T	America/Argentina/San_Luis	Argentina	2009-10-11 04:00	-
+T	America/Argentina/Tucuman	Argentina	-	1991-03-03 02:00
+T	America/Argentina/Tucuman	Argentina	1991-10-20 04:00	2004-06-01 03:00
+T	America/Argentina/Tucuman	Argentina_Western	2004-06-01 03:00	2004-06-13 04:00
+T	America/Argentina/Tucuman	Argentina	2004-06-13 04:00	-
+T	America/Argentina/Ushuaia	Argentina	-	2004-05-30 03:00
+T	America/Argentina/Ushuaia	Argentina	2004-06-20 04:00	-
+T	America/Aruba	Atlantic	-	-
+T	America/Asuncion	Paraguay	-	-
+T	America/Bahia	Brasilia	-	-
+T	America/Bahia_Banderas	America_Mountain	-	2010-04-04 09:00
+T	America/Bahia_Banderas	America_Central	2010-04-04 09:00	-
+T	America/Barbados	Atlantic	-	-
+T	America/Belem	Brasilia	-	-
+T	America/Belize	America_Central	-	-
+T	America/Blanc-Sablon	Atlantic	-	-
+T	America/Boa_Vista	Amazon	-	-
+T	America/Bogota	Colombia	-	-
+T	America/Boise	America_Mountain	-	-
+T	America/Buenos_Aires	Argentina	-	-
+T	America/Cambridge_Bay	America_Mountain	-	1999-10-31 08:00
+T	America/Cambridge_Bay	America_Central	1999-10-31 08:00	2000-10-29 07:00
+T	America/Cambridge_Bay	America_Eastern	2000-10-29 07:00	2000-11-05 05:00
+T	America/Cambridge_Bay	America_Central	2000-11-05 05:00	2001-04-01 09:00
+T	America/Cambridge_Bay	America_Mountain	2001-04-01 09:00	-
+T	America/Campo_Grande	Amazon	-	-
+T	America/Cancun	America_Central	-	1981-12-26 08:00
+T	America/Cancun	America_Eastern	1981-12-26 08:00	1983-01-04 05:00
+T	America/Cancun	America_Central	1983-01-04 05:00	1997-10-26 07:00
+T	America/Cancun	America_Eastern	1997-10-26 07:00	1998-08-02 06:00
+T	America/Cancun	America_Central	1998-08-02 06:00	2015-02-01 08:00
+T	America/Cancun	America_Eastern	2015-02-01 08:00	-
+T	America/Caracas	Venezuela	-	-
+T	America/Catamarca	Argentina	-	1991-03-03 02:00
+T	America/Catamarca	Argentina	1991-10-20 04:00	2004-06-01 03:00
+T	America/Catamarca	Argentina_Western	2004-06-01 03:00	2004-06-20 04:00
+T	America/Catamarca	Argentina	2004-06-20 04:00	-
+T	America/Cayenne	French_Guiana	-	-
+T	America/Cayman	America_Eastern	-	-
+T	America/Chicago	America_Central	-	-
+T	America/Chihuahua	America_Central	-	1998-04-05 09:00
+T	America/Chihuahua	Mexico_Pacific	1998-04-05 09:00	2022-10-30 08:00
+T	America/Chihuahua	America_Central	2022-10-30 08:00	-
+T	America/Ciudad_Juarez	America_Central	-	1998-04-05 09:00
+T	America/Ciudad_Juarez	Mexico_Pacific	1998-04-05 09:00	2022-10-30 08:00
+T	America/Ciudad_Juarez	America_Central	2022-10-30 08:00	2022-11-30 06:00
+T	America/Ciudad_Juarez	America_Mountain	2022-11-30 06:00	-
+T	America/Coral_Harbour	America_Eastern	-	-
+T	America/Cordoba	Argentina	-	1991-03-03 02:00
+T	America/Cordoba	Argentina	1991-10-20 04:00	-
+T	America/Costa_Rica	America_Central	-	-
+T	America/Coyhaique	Chile	-	2025-03-20 03:00
+T	America/Creston	America_Mountain	-	-
+T	America/Cuiaba	Amazon	-	-
+T	America/Curacao	Atlantic	-	-
+T	America/Danmarkshavn	Greenland_Western	-	1996-01-01 03:00
+T	America/Danmarkshavn	GMT	1996-01-01 03:00	-
+T	America/Dawson	America_Pacific	1973-10-28 09:00	2020-11-01 07:00
+T	America/Dawson	Yukon	2020-11-01 07:00	-
+T	America/Dawson_Creek	America_Pacific	-	1972-08-30 09:00
+T	America/Dawson_Creek	America_Mountain	1972-08-30 09:00	-
+T	America/Denver	America_Mountain	-	-
+T	America/Detroit	America_Eastern	-	-
+T	America/Dominica	Atlantic	-	-
+T	America/Edmonton	America_Mountain	-	-
+T	America/Eirunepe	Acre	-	2008-06-24 05:00
+T	America/Eirunepe	Amazon	2008-06-24 05:00	2013-11-10 04:00
+T	America/Eirunepe	Acre	2013-11-10 04:00	-
+T	America/El_Salvador	America_Central	-	-
+T	America/Fort_Nelson	America_Pacific	-	2015-03-08 10:00
+T	America/Fort_Nelson	America_Mountain	2015-03-08 10:00	-
+T	America/Fortaleza	Brasilia	-	-
+T	America/Glace_Bay	Atlantic	-	-
+T	America/Godthab	Greenland_Western	-	2024-03-26 01:00
+T	America/Godthab	Greenland	2024-03-26 01:00	-
+T	America/Goose_Bay	Atlantic	-	1988-04-03 04:01
+T	America/Goose_Bay	Goose_Bay	1988-04-03 04:01	1988-10-30 02:01
+T	America/Goose_Bay	Atlantic	1988-10-30 02:01	-
+T	America/Grand_Turk	America_Eastern	-	2015-03-08 07:00
+T	America/Grand_Turk	Atlantic	2015-03-08 07:00	2018-03-11 07:00
+T	America/Grand_Turk	America_Eastern	2018-03-11 07:00	-
+T	America/Grenada	Atlantic	-	-
+T	America/Guadeloupe	Atlantic	-	-
+T	America/Guatemala	America_Central	-	-
+T	America/Guayaquil	Ecuador	-	-
+T	America/Guyana	Guyana	-	-
+T	America/Halifax	Atlantic	-	-
+T	America/Havana	Cuba	-	-
+T	America/Hermosillo	Mexico_Pacific	-	-
+T	America/Indiana/Knox	America_Central	-	1991-10-27 07:00
+T	America/Indiana/Knox	America_Eastern	1991-10-27 07:00	2006-04-02 07:00
+T	America/Indiana/Knox	America_Central	2006-04-02 07:00	-
+T	America/Indiana/Marengo	America_Eastern	-	1974-01-06 07:00
+T	America/Indiana/Marengo	America_Central	1974-01-06 07:00	1974-10-27 07:00
+T	America/Indiana/Marengo	America_Eastern	1974-10-27 07:00	-
+T	America/Indiana/Petersburg	America_Central	-	1977-10-30 07:00
+T	America/Indiana/Petersburg	America_Eastern	1977-10-30 07:00	2006-04-02 07:00
+T	America/Indiana/Petersburg	America_Central	2006-04-02 07:00	2007-11-04 07:00
+T	America/Indiana/Petersburg	America_Eastern	2007-11-04 07:00	-
+T	America/Indiana/Tell_City	America_Eastern	-	2006-04-02 07:00
+T	America/Indiana/Tell_City	America_Central	2006-04-02 07:00	-
+T	America/Indiana/Vevay	America_Eastern	-	-
+T	America/Indiana/Vincennes	America_Eastern	-	2006-04-02 07:00
+T	America/Indiana/Vincennes	America_Central	2006-04-02 07:00	2007-11-04 07:00
+T	America/Indiana/Vincennes	America_Eastern	2007-11-04 07:00	-
+T	America/Indiana/Winamac	America_Eastern	-	2006-04-02 07:00
+T	America/Indiana/Winamac	America_Central	2006-04-02 07:00	2007-03-11 08:00
+T	America/Indiana/Winamac	America_Eastern	2007-03-11 08:00	-
+T	America/Indianapolis	America_Eastern	-	-
+T	America/Inuvik	America_Pacific	-	1979-04-29 10:00
+T	America/Inuvik	America_Mountain	1979-04-29 10:00	-
+T	America/Iqaluit	America_Eastern	-	1999-10-31 06:00
+T	America/Iqaluit	America_Central	1999-10-31 06:00	2000-10-29 07:00
+T	America/Iqaluit	America_Eastern	2000-10-29 07:00	-
+T	America/Jamaica	America_Eastern	-	-
+T	America/Jujuy	Argentina	-	1990-03-04 02:00
+T	America/Jujuy	Argentina	1991-10-06 04:00	-
+T	America/Juneau	America_Pacific	-	1980-04-27 10:00
+T	America/Juneau	America_Pacific	1980-10-26 10:00	1983-10-30 09:00
+T	America/Juneau	Alaska	1983-11-30 09:00	-
+T	America/Kentucky/Monticello	America_Central	-	2000-10-29 07:00
+T	America/Kentucky/Monticello	America_Eastern	2000-10-29 07:00	-
+T	America/Kralendijk	Atlantic	-	-
+T	America/La_Paz	Bolivia	-	-
+T	America/Lima	Peru	-	-
+T	America/Los_Angeles	America_Pacific	-	-
+T	America/Louisville	America_Eastern	-	1974-01-06 07:00
+T	America/Louisville	America_Central	1974-01-06 07:00	1974-10-27 07:00
+T	America/Louisville	America_Eastern	1974-10-27 07:00	-
+T	America/Lower_Princes	Atlantic	-	-
+T	America/Maceio	Brasilia	-	-
+T	America/Managua	America_Central	-	1973-05-01 06:00
+T	America/Managua	America_Eastern	1973-05-01 06:00	1975-02-16 05:00
+T	America/Managua	America_Central	1975-02-16 05:00	1992-01-01 10:00
+T	America/Managua	America_Eastern	1992-01-01 10:00	1992-09-24 05:00
+T	America/Managua	America_Central	1992-09-24 05:00	1993-01-01 06:00
+T	America/Managua	America_Eastern	1993-01-01 06:00	1997-01-01 05:00
+T	America/Managua	America_Central	1997-01-01 05:00	-
+T	America/Manaus	Amazon	-	-
+T	America/Marigot	Atlantic	-	-
+T	America/Martinique	Atlantic	-	-
+T	America/Matamoros	America_Central	-	-
+T	America/Mazatlan	Mexico_Pacific	-	-
+T	America/Mendoza	Argentina	-	1990-03-04 02:00
+T	America/Mendoza	Argentina	1992-10-18 04:00	2004-05-23 03:00
+T	America/Mendoza	Argentina	2004-09-26 04:00	-
+T	America/Menominee	America_Eastern	-	1973-04-29 07:00
+T	America/Menominee	America_Central	1973-04-29 07:00	-
+T	America/Merida	America_Central	-	1981-12-26 08:00
+T	America/Merida	America_Eastern	1981-12-26 08:00	1982-11-02 07:00
+T	America/Merida	America_Central	1982-11-02 07:00	-
+T	America/Metlakatla	America_Pacific	-	2015-11-01 10:00
+T	America/Metlakatla	Alaska	2015-11-01 10:00	2018-11-04 10:00
+T	America/Metlakatla	America_Pacific	2018-11-04 10:00	2019-01-20 10:00
+T	America/Metlakatla	Alaska	2019-01-20 10:00	-
+T	America/Mexico_City	America_Central	-	-
+T	America/Miquelon	Atlantic	-	1980-05-01 04:00
+T	America/Miquelon	Pierre_Miquelon	1980-05-01 04:00	-
+T	America/Moncton	Atlantic	-	-
+T	America/Monterrey	America_Central	-	-
+T	America/Montevideo	Uruguay	-	-
+T	America/Montserrat	Atlantic	-	-
+T	America/Nassau	America_Eastern	-	-
+T	America/New_York	America_Eastern	-	-
+T	America/Nome	Bering	-	1983-10-30 12:00
+T	America/Nome	Alaska	1983-11-30 09:00	-
+T	America/Noronha	Noronha	-	-
+T	America/North_Dakota/Beulah	America_Mountain	-	2010-11-07 08:00
+T	America/North_Dakota/Beulah	America_Central	2010-11-07 08:00	-
+T	America/North_Dakota/Center	America_Mountain	-	1992-10-25 08:00
+T	America/North_Dakota/Center	America_Central	1992-10-25 08:00	-
+T	America/North_Dakota/New_Salem	America_Mountain	-	2003-10-26 08:00
+T	America/North_Dakota/New_Salem	America_Central	2003-10-26 08:00	-
+T	America/Ojinaga	America_Central	-	1998-04-05 09:00
+T	America/Ojinaga	America_Mountain	1998-04-05 09:00	2022-10-30 08:00
+T	America/Ojinaga	America_Central	2022-10-30 08:00	-
+T	America/Panama	America_Eastern	-	-
+T	America/Paramaribo	Dutch_Guiana	-	1975-11-20 03:30
+T	America/Paramaribo	Suriname	1975-11-20 03:30	-
+T	America/Phoenix	America_Mountain	-	-
+T	America/Port_of_Spain	Atlantic	-	-
+T	America/Port-au-Prince	America_Eastern	-	-
+T	America/Porto_Velho	Amazon	-	-
+T	America/Puerto_Rico	Atlantic	-	-
+T	America/Punta_Arenas	Chile	-	2016-12-03 23:00
+T	America/Rankin_Inlet	America_Central	-	2000-10-29 07:00
+T	America/Rankin_Inlet	America_Eastern	2000-10-29 07:00	2001-04-01 08:00
+T	America/Rankin_Inlet	America_Central	2001-04-01 08:00	-
+T	America/Recife	Brasilia	-	-
+T	America/Regina	America_Central	-	-
+T	America/Resolute	America_Central	-	2000-10-29 07:00
+T	America/Resolute	America_Eastern	2000-10-29 07:00	2001-04-01 08:00
+T	America/Resolute	America_Central	2001-04-01 08:00	2006-10-29 07:00
+T	America/Resolute	America_Eastern	2006-10-29 07:00	2007-03-11 08:00
+T	America/Resolute	America_Central	2007-03-11 08:00	-
+T	America/Rio_Branco	Acre	-	2008-06-24 05:00
+T	America/Rio_Branco	Amazon	2008-06-24 05:00	2013-11-10 04:00
+T	America/Rio_Branco	Acre	2013-11-10 04:00	-
+T	America/Santarem	Amazon	-	2008-06-24 04:00
+T	America/Santarem	Brasilia	2008-06-24 04:00	-
+T	America/Santiago	Chile	-	-
+T	America/Santo_Domingo	Dominican	-	1974-10-27 05:00
+T	America/Santo_Domingo	Atlantic	1974-10-27 05:00	2000-10-29 06:00
+T	America/Santo_Domingo	America_Eastern	2000-10-29 06:00	2000-12-03 06:00
+T	America/Santo_Domingo	Atlantic	2000-12-03 06:00	-
+T	America/Sao_Paulo	Brasilia	-	-
+T	America/Scoresbysund	Greenland_Central	-	1981-03-29 02:00
+T	America/Scoresbysund	Greenland_Eastern	1981-03-29 02:00	2024-03-31 01:00
+T	America/Scoresbysund	Greenland	2024-03-31 01:00	-
+T	America/Sitka	America_Pacific	-	1983-10-30 09:00
+T	America/Sitka	Alaska	1983-11-30 09:00	-
+T	America/St_Barthelemy	Atlantic	-	-
+T	America/St_Johns	Newfoundland	-	-
+T	America/St_Kitts	Atlantic	-	-
+T	America/St_Lucia	Atlantic	-	-
+T	America/St_Thomas	Atlantic	-	-
+T	America/St_Vincent	Atlantic	-	-
+T	America/Swift_Current	America_Mountain	-	1972-04-30 09:00
+T	America/Swift_Current	America_Central	1972-04-30 09:00	-
+T	America/Tegucigalpa	America_Central	-	-
+T	America/Thule	Atlantic	-	-
+T	America/Tijuana	America_Pacific	-	-
+T	America/Toronto	America_Eastern	-	-
+T	America/Tortola	Atlantic	-	-
+T	America/Vancouver	America_Pacific	-	-
+T	America/Whitehorse	America_Pacific	-	2020-11-01 07:00
+T	America/Whitehorse	Yukon	2020-11-01 07:00	-
+T	America/Winnipeg	America_Central	-	-
+T	America/Yakutat	Alaska	1983-11-30 09:00	-
+T	Antarctica/Casey	Australia_Western	-	2009-10-17 18:00
+T	Antarctica/Casey	Casey	2009-10-17 18:00	2010-03-04 15:00
+T	Antarctica/Casey	Australia_Western	2010-03-04 15:00	2011-10-27 18:00
+T	Antarctica/Casey	Casey	2011-10-27 18:00	2012-02-21 17:00
+T	Antarctica/Casey	Australia_Western	2012-02-21 17:00	2016-10-21 16:00
+T	Antarctica/Casey	Casey	2016-10-21 16:00	2018-03-10 17:00
+T	Antarctica/Casey	Australia_Western	2018-03-10 17:00	2018-10-06 20:00
+T	Antarctica/Casey	Casey	2018-10-06 20:00	2019-03-16 16:00
+T	Antarctica/Casey	Australia_Western	2019-03-16 16:00	2019-10-03 19:00
+T	Antarctica/Casey	Casey	2019-10-03 19:00	2020-03-07 16:00
+T	Antarctica/Casey	Australia_Western	2020-03-07 16:00	2020-10-03 16:01
+T	Antarctica/Casey	Casey	2020-10-03 16:01	2021-03-13 13:00
+T	Antarctica/Casey	Australia_Western	2021-03-13 13:00	2021-10-02 16:01
+T	Antarctica/Casey	Casey	2021-10-02 16:01	2022-03-12 13:00
+T	Antarctica/Casey	Australia_Western	2022-03-12 13:00	2022-10-01 16:01
+T	Antarctica/Casey	Casey	2022-10-01 16:01	2023-03-08 16:00
+T	Antarctica/Casey	Australia_Western	2023-03-08 16:00	-
+T	Antarctica/Davis	Davis	-	-
+T	Antarctica/DumontDUrville	DumontDUrville	-	-
+T	Antarctica/Macquarie	Australia_Eastern	-	-
+T	Antarctica/Mawson	Mawson	-	-
+T	Antarctica/McMurdo	New_Zealand	-	-
+T	Antarctica/Palmer	Argentina	-	1982-05-01 03:00
+T	Antarctica/Palmer	Chile	1982-05-01 03:00	2016-12-04 03:00
+T	Antarctica/Rothera	Rothera	-	-
+T	Antarctica/Syowa	Syowa	-	-
+T	Antarctica/Troll	GMT	-	-
+T	Antarctica/Vostok	Vostok	-	-
+T	Arctic/Longyearbyen	Europe_Central	-	-
+T	Asia/Aden	Arabian	-	-
+T	Asia/Almaty	Almaty	-	2004-10-30 20:00
+T	Asia/Almaty	Kazakhstan_Eastern	2004-10-30 20:00	2024-02-29 18:00
+T	Asia/Almaty	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Amman	Europe_Eastern	-	2022-10-27 22:00
+T	Asia/Anadyr	Anadyr	-	2010-03-27 14:00
+T	Asia/Anadyr	Magadan	2010-03-27 14:00	2011-03-26 15:00
+T	Asia/Anadyr	Kamchatka	2011-03-26 15:00	-
+T	Asia/Aqtau	Shevchenko	-	1991-12-15 19:00
+T	Asia/Aqtau	Aqtau	1991-12-15 19:00	2004-10-30 22:00
+T	Asia/Aqtau	Kazakhstan_Western	2004-10-30 22:00	2024-02-29 18:00
+T	Asia/Aqtau	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Aqtobe	Aktyubinsk	-	1991-12-15 19:00
+T	Asia/Aqtobe	Aqtobe	1991-12-15 19:00	2004-10-30 21:00
+T	Asia/Aqtobe	Kazakhstan_Western	2004-10-30 21:00	2024-02-29 18:00
+T	Asia/Aqtobe	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Ashgabat	Ashkhabad	-	1992-01-18 22:00
+T	Asia/Ashgabat	Turkmenistan	1992-01-18 22:00	-
+T	Asia/Atyrau	Kazakhstan_Western	2004-10-30 22:00	2024-02-29 18:00
+T	Asia/Atyrau	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Baghdad	Arabian	-	-
+T	Asia/Bahrain	Gulf	-	1972-05-31 20:00
+T	Asia/Bahrain	Arabian	1972-05-31 20:00	-
+T	Asia/Baku	Baku	-	1991-03-30 22:00
+T	Asia/Baku	Azerbaijan	1991-03-30 22:00	-
+T	Asia/Bangkok	Indochina	-	-
+T	Asia/Barnaul	Krasnoyarsk	2016-03-26 20:00	-
+T	Asia/Beirut	Europe_Eastern	-	-
+T	Asia/Bishkek	Frunze	-	1991-03-30 20:00
+T	Asia/Bishkek	Kyrgystan	1991-03-30 20:00	-
+T	Asia/Brunei	Brunei	-	-
+T	Asia/Calcutta	India	-	-
+T	Asia/Chita	Yakutsk	-	2014-10-25 16:00
+T	Asia/Chita	Irkutsk	2014-10-25 17:00	2016-03-26 18:00
+T	Asia/Chita	Yakutsk	2016-03-26 18:00	-
+T	Asia/Colombo	India	-	1996-05-24 18:30
+T	Asia/Colombo	Lanka	1996-05-24 18:30	2006-04-14 18:30
+T	Asia/Colombo	India	2006-04-14 18:30	-
+T	Asia/Damascus	Europe_Eastern	-	2022-10-27 21:00
+T	Asia/Dhaka	Dacca	-	1971-03-25 18:00
+T	Asia/Dhaka	Bangladesh	1971-03-25 18:00	-
+T	Asia/Dili	East_Timor	-	1976-05-02 15:00
+T	Asia/Dili	Indonesia_Central	1976-05-02 15:00	2000-09-16 16:00
+T	Asia/Dili	East_Timor	2000-09-16 16:00	-
+T	Asia/Dubai	Gulf	-	-
+T	Asia/Dushanbe	Dushanbe	-	1991-09-08 21:00
+T	Asia/Dushanbe	Tajikistan	1991-09-08 21:00	-
+T	Asia/Famagusta	Europe_Eastern	-	2016-09-07 21:00
+T	Asia/Famagusta	Europe_Eastern	2017-10-29 01:00	-
+T	Asia/Gaza	Israel	-	1995-12-31 22:00
+T	Asia/Gaza	Europe_Eastern	1995-12-31 22:00	-
+T	Asia/Hebron	Israel	-	1995-12-31 22:00
+T	Asia/Hebron	Europe_Eastern	1995-12-31 22:00	-
+T	Asia/Hong_Kong	Hong_Kong	-	-
+T	Asia/Hovd	Hovd	-	-
+T	Asia/Irkutsk	Irkutsk	-	-
+T	Asia/Jakarta	Indonesia_Western	-	-
+T	Asia/Jayapura	Indonesia_Eastern	-	-
+T	Asia/Jerusalem	Israel	-	-
+T	Asia/Kabul	Afghanistan	-	-
+T	Asia/Kamchatka	Kamchatka	-	-
+T	Asia/Karachi	Karachi	-	1971-03-25 19:00
+T	Asia/Karachi	Pakistan	1971-03-25 19:00	-
+T	Asia/Katmandu	Nepal	-	-
+T	Asia/Khandyga	Yakutsk	-	2003-12-31 15:00
+T	Asia/Khandyga	Vladivostok	2003-12-31 15:00	2011-09-12 13:00
+T	Asia/Khandyga	Yakutsk	2011-09-12 13:00	-
+T	Asia/Krasnoyarsk	Krasnoyarsk	-	-
+T	Asia/Kuala_Lumpur	Malaya	-	1981-12-31 16:00
+T	Asia/Kuala_Lumpur	Malaysia	1981-12-31 16:00	-
+T	Asia/Kuching	Borneo	-	1981-12-31 16:00
+T	Asia/Kuching	Malaysia	1981-12-31 16:00	-
+T	Asia/Kuwait	Arabian	-	-
+T	Asia/Macau	Macau	-	1999-12-19 16:00
+T	Asia/Macau	China	1999-12-19 16:00	-
+T	Asia/Magadan	Magadan	-	-
+T	Asia/Makassar	Indonesia_Central	-	-
+T	Asia/Manila	Philippines	-	-
+T	Asia/Muscat	Gulf	-	-
+T	Asia/Nicosia	Europe_Eastern	-	-
+T	Asia/Novokuznetsk	Krasnoyarsk	-	2010-03-27 19:00
+T	Asia/Novokuznetsk	Novosibirsk	2010-03-27 19:00	2014-10-25 19:00
+T	Asia/Novokuznetsk	Krasnoyarsk	2014-10-25 19:00	-
+T	Asia/Novosibirsk	Novosibirsk	-	2016-07-23 20:00
+T	Asia/Novosibirsk	Krasnoyarsk	2016-07-23 20:00	-
+T	Asia/Omsk	Omsk	-	-
+T	Asia/Oral	Uralsk	-	1991-12-15 20:00
+T	Asia/Oral	Oral	1991-12-15 20:00	2004-10-30 22:00
+T	Asia/Oral	Kazakhstan_Western	2004-10-30 22:00	2024-02-29 18:00
+T	Asia/Oral	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Phnom_Penh	Indochina	-	-
+T	Asia/Pontianak	Indonesia_Central	-	1987-12-31 16:00
+T	Asia/Pontianak	Indonesia_Western	1987-12-31 16:00	-
+T	Asia/Pyongyang	Korea	-	2015-08-14 15:00
+T	Asia/Pyongyang	Pyongyang	2015-08-14 15:00	2018-05-04 15:00
+T	Asia/Pyongyang	Korea	2018-05-04 15:00	-
+T	Asia/Qatar	Gulf	-	1972-05-31 20:00
+T	Asia/Qatar	Arabian	1972-05-31 20:00	-
+T	Asia/Qostanay	Kazakhstan_Eastern	2004-10-30 21:00	2024-02-29 18:00
+T	Asia/Qostanay	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Qyzylorda	Kizilorda	-	1991-12-15 19:00
+T	Asia/Qyzylorda	Qyzylorda	1991-12-15 19:00	2004-10-30 21:00
+T	Asia/Qyzylorda	Kazakhstan_Eastern	2004-10-30 21:00	2018-12-20 18:00
+T	Asia/Qyzylorda	Kazakhstan_Western	2018-12-20 18:00	2024-02-29 18:00
+T	Asia/Qyzylorda	Kazakhstan	2024-02-29 18:00	-
+T	Asia/Rangoon	Myanmar	-	-
+T	Asia/Riyadh	Arabian	-	-
+T	Asia/Saigon	Indochina	1975-06-12 16:00	-
+T	Asia/Sakhalin	Sakhalin	-	2014-10-25 15:00
+T	Asia/Sakhalin	Magadan	2014-10-25 15:00	2016-03-26 16:00
+T	Asia/Sakhalin	Magadan	2016-04-26 16:00	-
+T	Asia/Samarkand	Samarkand	-	1981-09-30 18:00
+T	Asia/Samarkand	Tashkent	1981-09-30 18:00	1982-03-31 18:00
+T	Asia/Samarkand	Samarkand	1982-03-31 18:00	1991-08-31 18:00
+T	Asia/Samarkand	Uzbekistan	1991-08-31 18:00	-
+T	Asia/Seoul	Korea	-	-
+T	Asia/Shanghai	China	-	-
+T	Asia/Singapore	Singapore	-	-
+T	Asia/Srednekolymsk	Magadan	-	2014-10-25 14:00
+T	Asia/Srednekolymsk	Magadan	2016-04-23 16:00	-
+T	Asia/Taipei	Taipei	-	-
+T	Asia/Tashkent	Tashkent	-	1991-03-30 20:00
+T	Asia/Tashkent	Uzbekistan	1991-03-30 20:00	-
+T	Asia/Tbilisi	Tbilisi	-	1991-03-30 22:00
+T	Asia/Tbilisi	Georgia	1991-03-30 22:00	-
+T	Asia/Tehran	Iran	-	-
+T	Asia/Thimphu	India	-	1987-09-30 18:30
+T	Asia/Thimphu	Bhutan	1987-09-30 18:30	-
+T	Asia/Tokyo	Japan	-	-
+T	Asia/Tomsk	Krasnoyarsk	2016-05-28 20:00	-
+T	Asia/Ulaanbaatar	Mongolia	-	-
+T	Asia/Urumqi	Urumqi	-	-
+T	Asia/Ust-Nera	Yakutsk	-	1981-03-31 15:00
+T	Asia/Ust-Nera	Magadan	1981-03-31 15:00	2011-09-12 12:00
+T	Asia/Ust-Nera	Vladivostok	2011-09-12 12:00	-
+T	Asia/Vientiane	Indochina	-	-
+T	Asia/Vladivostok	Vladivostok	-	-
+T	Asia/Yakutsk	Yakutsk	-	-
+T	Asia/Yekaterinburg	Sverdlovsk	-	1992-01-18 22:00
+T	Asia/Yekaterinburg	Yekaterinburg	1992-01-18 22:00	-
+T	Asia/Yerevan	Yerevan	-	1991-03-30 22:00
+T	Asia/Yerevan	Armenia	1991-03-30 22:00	-
+T	Atlantic/Azores	Azores	-	1992-12-27 02:00
+T	Atlantic/Azores	Europe_Western	1992-12-27 02:00	1993-06-17 01:00
+T	Atlantic/Azores	Azores	1993-06-17 01:00	-
+T	Atlantic/Bermuda	Atlantic	-	-
+T	Atlantic/Canary	Europe_Western	-	-
+T	Atlantic/Cape_Verde	Cape_Verde	-	-
+T	Atlantic/Faeroe	Europe_Western	-	-
+T	Atlantic/Madeira	Europe_Western	-	-
+T	Atlantic/Reykjavik	GMT	-	-
+T	Atlantic/South_Georgia	South_Georgia	-	-
+T	Atlantic/St_Helena	GMT	-	-
+T	Atlantic/Stanley	Falkland	-	-
+T	Australia/Adelaide	Australia_Central	-	-
+T	Australia/Brisbane	Australia_Eastern	-	-
+T	Australia/Broken_Hill	Australia_Central	-	-
+T	Australia/Darwin	Australia_Central	-	-
+T	Australia/Eucla	Australia_CentralWestern	-	-
+T	Australia/Hobart	Australia_Eastern	-	-
+T	Australia/Lindeman	Australia_Eastern	-	-
+T	Australia/Lord_Howe	Australia_Eastern	-	1981-02-28 14:00
+T	Australia/Lord_Howe	Lord_Howe	1981-02-28 14:00	-
+T	Australia/Melbourne	Australia_Eastern	-	-
+T	Australia/Perth	Australia_Western	-	-
+T	Australia/Sydney	Australia_Eastern	-	-
+T	Etc/GMT	GMT	-	-
+T	Europe/Amsterdam	Europe_Central	-	-
+T	Europe/Andorra	Europe_Central	-	-
+T	Europe/Astrakhan	Moscow	1992-03-28 22:00	2016-03-26 23:00
+T	Europe/Astrakhan	Samara	2016-03-26 23:00	-
+T	Europe/Athens	Europe_Eastern	-	-
+T	Europe/Belgrade	Europe_Central	-	-
+T	Europe/Berlin	Europe_Central	-	-
+T	Europe/Bratislava	Europe_Central	-	-
+T	Europe/Brussels	Europe_Central	-	-
+T	Europe/Bucharest	Europe_Eastern	-	-
+T	Europe/Budapest	Europe_Central	-	-
+T	Europe/Busingen	Europe_Central	-	-
+T	Europe/Chisinau	Moscow	-	1990-05-05 22:00
+T	Europe/Chisinau	Europe_Eastern	1990-05-05 22:00	-
+T	Europe/Copenhagen	Europe_Central	-	-
+T	Europe/Dublin	Irish	-	1971-10-31 02:00
+T	Europe/Dublin	GMT	1971-10-31 02:00	-
+T	Europe/Gibraltar	Europe_Central	-	-
+T	Europe/Guernsey	British	-	1971-10-31 02:00
+T	Europe/Guernsey	GMT	1971-10-31 02:00	-
+T	Europe/Helsinki	Europe_Eastern	-	-
+T	Europe/Isle_of_Man	British	-	1971-10-31 02:00
+T	Europe/Isle_of_Man	GMT	1971-10-31 02:00	-
+T	Europe/Istanbul	Europe_Eastern	-	1978-06-28 21:00
+T	Europe/Istanbul	Turkey	1978-06-28 21:00	1984-10-31 23:00
+T	Europe/Istanbul	Europe_Eastern	1984-10-31 23:00	2016-09-06 21:00
+T	Europe/Istanbul	Turkey	2016-09-06 21:00	-
+T	Europe/Jersey	British	-	1971-10-31 02:00
+T	Europe/Jersey	GMT	1971-10-31 02:00	-
+T	Europe/Kaliningrad	Moscow	-	1989-03-25 23:00
+T	Europe/Kaliningrad	Europe_Eastern	1989-03-25 23:00	2011-03-27 00:00
+T	Europe/Kaliningrad	Europe_Further_Eastern	2011-03-27 00:00	2014-10-25 23:00
+T	Europe/Kaliningrad	Europe_Eastern	2014-10-25 23:00	-
+T	Europe/Kiev	Moscow	-	1990-06-30 22:00
+T	Europe/Kiev	Europe_Eastern	1990-06-30 22:00	-
+T	Europe/Kirov	Moscow	2014-10-25 22:00	-
+T	Europe/Lisbon	Europe_Central	-	1976-09-26 00:00
+T	Europe/Lisbon	Europe_Western	1976-09-26 00:00	1992-09-27 01:00
+T	Europe/Lisbon	Europe_Central	1992-09-27 01:00	1996-03-31 01:00
+T	Europe/Lisbon	Europe_Western	1996-03-31 01:00	-
+T	Europe/Ljubljana	Europe_Central	-	-
+T	Europe/London	British	-	1971-10-31 02:00
+T	Europe/London	GMT	1971-10-31 02:00	-
+T	Europe/Luxembourg	Europe_Central	-	-
+T	Europe/Madrid	Europe_Central	-	-
+T	Europe/Malta	Europe_Central	-	-
+T	Europe/Mariehamn	Europe_Eastern	-	-
+T	Europe/Minsk	Moscow	-	1991-03-30 23:00
+T	Europe/Minsk	Europe_Eastern	1991-03-30 23:00	2011-03-27 00:00
+T	Europe/Minsk	Europe_Further_Eastern	2011-03-27 00:00	2014-10-26 22:00
+T	Europe/Minsk	Moscow	2014-10-26 22:00	-
+T	Europe/Monaco	Europe_Central	-	-
+T	Europe/Moscow	Moscow	-	1991-03-30 23:00
+T	Europe/Moscow	Europe_Eastern	1991-03-30 23:00	1992-01-19 00:00
+T	Europe/Moscow	Moscow	1992-01-19 00:00	-
+T	Europe/Oslo	Europe_Central	-	-
+T	Europe/Paris	Europe_Central	-	-
+T	Europe/Podgorica	Europe_Central	-	-
+T	Europe/Prague	Europe_Central	-	-
+T	Europe/Riga	Moscow	-	1989-03-25 23:00
+T	Europe/Riga	Europe_Eastern	1989-03-25 23:00	-
+T	Europe/Rome	Europe_Central	-	-
+T	Europe/Samara	Kuybyshev	-	1989-03-25 22:00
+T	Europe/Samara	Moscow	1989-03-25 22:00	1991-03-30 23:00
+T	Europe/Samara	Europe_Eastern	1991-03-30 23:00	1991-09-29 00:00
+T	Europe/Samara	Samara	1991-09-29 00:00	-
+T	Europe/San_Marino	Europe_Central	-	-
+T	Europe/Sarajevo	Europe_Central	-	-
+T	Europe/Saratov	Moscow	1992-03-28 22:00	2016-12-03 23:00
+T	Europe/Saratov	Samara	2016-12-03 23:00	-
+T	Europe/Simferopol	Moscow	-	1990-06-30 23:00
+T	Europe/Simferopol	Europe_Eastern	1990-06-30 23:00	1994-04-30 21:00
+T	Europe/Simferopol	Moscow	1994-04-30 21:00	1997-03-30 01:00
+T	Europe/Simferopol	Europe_Eastern	1997-03-30 01:00	2014-03-30 00:00
+T	Europe/Simferopol	Moscow	2014-03-30 00:00	-
+T	Europe/Skopje	Europe_Central	-	-
+T	Europe/Sofia	Europe_Eastern	-	-
+T	Europe/Stockholm	Europe_Central	-	-
+T	Europe/Tallinn	Moscow	-	1989-03-25 23:00
+T	Europe/Tallinn	Europe_Eastern	1989-03-25 23:00	-
+T	Europe/Tirane	Europe_Central	-	-
+T	Europe/Ulyanovsk	Moscow	1992-01-19 00:00	2016-03-26 23:00
+T	Europe/Ulyanovsk	Samara	2016-03-26 23:00	-
+T	Europe/Vaduz	Europe_Central	-	-
+T	Europe/Vatican	Europe_Central	-	-
+T	Europe/Vienna	Europe_Central	-	-
+T	Europe/Vilnius	Moscow	-	1989-03-25 23:00
+T	Europe/Vilnius	Europe_Eastern	1989-03-25 23:00	1998-03-29 01:00
+T	Europe/Vilnius	Europe_Central	1998-03-29 01:00	1999-10-31 01:00
+T	Europe/Vilnius	Europe_Eastern	1999-10-31 01:00	-
+T	Europe/Volgograd	Volgograd	-	2020-12-26 22:00
+T	Europe/Volgograd	Moscow	2020-12-26 22:00	-
+T	Europe/Warsaw	Europe_Central	-	-
+T	Europe/Zagreb	Europe_Central	-	-
+T	Europe/Zurich	Europe_Central	-	-
+T	Indian/Antananarivo	Africa_Eastern	-	-
+T	Indian/Chagos	Indian_Ocean	-	-
+T	Indian/Christmas	Christmas	-	-
+T	Indian/Cocos	Cocos	-	-
+T	Indian/Comoro	Africa_Eastern	-	-
+T	Indian/Kerguelen	French_Southern	-	-
+T	Indian/Mahe	Seychelles	-	-
+T	Indian/Maldives	Maldives	-	-
+T	Indian/Mauritius	Mauritius	-	-
+T	Indian/Mayotte	Africa_Eastern	-	-
+T	Indian/Reunion	Reunion	-	-
+T	Pacific/Apia	Apia	-	-
+T	Pacific/Auckland	New_Zealand	-	-
+T	Pacific/Bougainville	Papua_New_Guinea	-	2014-12-27 16:00
+T	Pacific/Chatham	Chatham	-	-
+T	Pacific/Easter	Easter	-	-
+T	Pacific/Efate	Vanuatu	-	-
+T	Pacific/Enderbury	Phoenix_Islands	-	-
+T	Pacific/Fakaofo	Tokelau	-	-
+T	Pacific/Fiji	Fiji	-	-
+T	Pacific/Funafuti	Tuvalu	-	-
+T	Pacific/Galapagos	Ecuador	-	1986-01-01 05:00
+T	Pacific/Galapagos	Galapagos	1986-01-01 05:00	-
+T	Pacific/Gambier	Gambier	-	-
+T	Pacific/Guadalcanal	Solomon	-	-
+T	Pacific/Guam	Guam	-	2000-12-22 14:00
+T	Pacific/Guam	Chamorro	2000-12-22 14:00	-
+T	Pacific/Honolulu	Hawaii	-	-
+T	Pacific/Kiritimati	Line_Islands	-	-
+T	Pacific/Kosrae	Kosrae	-	-
+T	Pacific/Kwajalein	Kwajalein	-	1993-08-21 12:00
+T	Pacific/Kwajalein	Marshall_Islands	1993-08-21 12:00	-
+T	Pacific/Majuro	Marshall_Islands	-	-
+T	Pacific/Marquesas	Marquesas	-	-
+T	Pacific/Midway	Bering	-	1983-10-30 12:00
+T	Pacific/Midway	Samoa	1983-10-30 12:00	-
+T	Pacific/Nauru	Nauru	-	-
+T	Pacific/Niue	Niue	-	-
+T	Pacific/Norfolk	Norfolk	-	-
+T	Pacific/Noumea	New_Caledonia	-	-
+T	Pacific/Pago_Pago	Bering	-	1983-10-30 12:00
+T	Pacific/Pago_Pago	Samoa	1983-10-30 12:00	-
+T	Pacific/Palau	Palau	-	-
+T	Pacific/Pitcairn	Pitcairn	-	-
+T	Pacific/Ponape	Ponape	-	-
+T	Pacific/Port_Moresby	Papua_New_Guinea	-	-
+T	Pacific/Rarotonga	Cook	-	-
+T	Pacific/Saipan	North_Mariana	-	2000-12-22 14:00
+T	Pacific/Saipan	Chamorro	2000-12-22 14:00	-
+T	Pacific/Tahiti	Tahiti	-	-
+T	Pacific/Tarawa	Gilbert_Islands	-	-
+T	Pacific/Tongatapu	Tonga	-	-
+T	Pacific/Truk	Truk	-	-
+T	Pacific/Wake	Wake	-	-
+T	Pacific/Wallis	Wallis	-	-
+N	aa-DJ	latn
+D	aa-DJ	latn	.
+N	aa-ER	latn
+D	aa-ER	latn	.
+N	aa	latn
+D	aa	latn	.
+N	ab	latn
+D	ab	latn	.
+N	af-NA	latn
+D	af-NA	latn	,
+N	af	latn
+D	af	latn	,
+N	agq	latn
+D	agq	latn	,
+N	ak	latn
+D	ak	latn	.
+N	am	latn
+D	am	latn	.
+N	an	latn
+D	an	latn	.
+N	ann	latn
+D	ann	latn	.
+N	apc	latn
+D	apc	latn	.
+N	ar-AE	latn
+D	ar-AE	arab	٫
+D	ar-AE	latn	.
+N	ar-BH	arab
+D	ar-BH	arab	٫
+D	ar-BH	latn	.
+N	ar-DJ	arab
+D	ar-DJ	arab	٫
+D	ar-DJ	latn	.
+N	ar-DZ	latn
+D	ar-DZ	arab	٫
+D	ar-DZ	latn	,
+N	ar-EG	arab
+D	ar-EG	arab	٫
+D	ar-EG	latn	.
+N	ar-EH	latn
+D	ar-EH	arab	٫
+D	ar-EH	latn	.
+N	ar-ER	arab
+D	ar-ER	arab	٫
+D	ar-ER	latn	.
+N	ar-IL	arab
+D	ar-IL	arab	٫
+D	ar-IL	latn	.
+N	ar-IQ	arab
+D	ar-IQ	arab	٫
+D	ar-IQ	latn	.
+N	ar-JO	arab
+D	ar-JO	arab	٫
+D	ar-JO	latn	.
+N	ar-KM	arab
+D	ar-KM	arab	٫
+D	ar-KM	latn	.
+N	ar-KW	arab
+D	ar-KW	arab	٫
+D	ar-KW	latn	.
+N	ar-LB	arab
+D	ar-LB	arab	٫
+D	ar-LB	latn	,
+N	ar-LY	latn
+D	ar-LY	arab	٫
+D	ar-LY	latn	,
+N	ar-MA	latn
+D	ar-MA	arab	٫
+D	ar-MA	latn	,
+N	ar-MR	arab
+D	ar-MR	arab	٫
+D	ar-MR	latn	,
+N	ar-OM	arab
+D	ar-OM	arab	٫
+D	ar-OM	latn	.
+N	ar-PS	arab
+D	ar-PS	arab	٫
+D	ar-PS	latn	.
+N	ar-QA	arab
+D	ar-QA	arab	٫
+D	ar-QA	latn	.
+N	ar-SA	arab
+D	ar-SA	arab	٫
+D	ar-SA	latn	.
+N	ar-SD	arab
+D	ar-SD	arab	٫
+D	ar-SD	latn	.
+N	ar-SO	arab
+D	ar-SO	arab	٫
+D	ar-SO	latn	.
+N	ar-SS	arab
+D	ar-SS	arab	٫
+D	ar-SS	latn	.
+N	ar-SY	arab
+D	ar-SY	arab	٫
+D	ar-SY	latn	.
+N	ar-TD	arab
+D	ar-TD	arab	٫
+D	ar-TD	latn	.
+N	ar-TN	latn
+D	ar-TN	arab	٫
+D	ar-TN	latn	,
+N	ar-YE	arab
+D	ar-YE	arab	٫
+D	ar-YE	latn	.
+N	ar	latn
+D	ar	arab	٫
+D	ar	latn	.
+N	arn	latn
+D	arn	latn	.
+N	as	beng
+D	as	beng	.
+D	as	latn	.
+N	asa	latn
+D	asa	latn	.
+N	ast	latn
+D	ast	latn	,
+N	az-Arab-IQ	arabext
+D	az-Arab-IQ	arabext	٫
+D	az-Arab-IQ	latn	.
+N	az-Arab-TR	arabext
+D	az-Arab-TR	arabext	٫
+D	az-Arab-TR	latn	.
+N	az-Arab	arabext
+D	az-Arab	arabext	٫
+D	az-Arab	latn	.
+N	az-Cyrl	latn
+D	az-Cyrl	latn	,
+N	az-Latn	latn
+D	az-Latn	latn	,
+N	az	latn
+D	az	latn	,
+N	ba	latn
+D	ba	latn	.
+N	bal-Arab	latn
+D	bal-Arab	latn	.
+N	bal-Latn	latn
+D	bal-Latn	latn	.
+N	bal	latn
+D	bal	latn	.
+N	bas	latn
+D	bas	latn	,
+N	be-tarask	latn
+D	be-tarask	latn	,
+N	be	latn
+D	be	latn	,
+N	bem	latn
+D	bem	latn	.
+N	bew	latn
+D	bew	latn	.
+N	bez	latn
+D	bez	latn	.
+N	bg	latn
+D	bg	latn	,
+N	bgc	deva
+D	bgc	deva	.
+D	bgc	latn	.
+N	bgn-AE	arabext
+D	bgn-AE	arabext	٫
+D	bgn-AE	latn	٫
+N	bgn-AF	arabext
+D	bgn-AF	arabext	٫
+D	bgn-AF	latn	٫
+N	bgn-IR	arabext
+D	bgn-IR	arabext	٫
+D	bgn-IR	latn	٫
+N	bgn-OM	arabext
+D	bgn-OM	arabext	٫
+D	bgn-OM	latn	٫
+N	bgn	arabext
+D	bgn	arabext	٫
+D	bgn	latn	٫
+N	bho	deva
+D	bho	deva	.
+D	bho	latn	.
+N	blo	latn
+D	blo	latn	,
+N	blt	latn
+D	blt	latn	.
+N	bm-Nkoo	latn
+D	bm-Nkoo	latn	.
+D	bm-Nkoo	nkoo	.
+N	bm	latn
+D	bm	latn	.
+N	bn-IN	beng
+D	bn-IN	beng	.
+D	bn-IN	latn	.
+N	bn	beng
+D	bn	beng	.
+D	bn	latn	.
+N	bo-IN	latn
+D	bo-IN	latn	.
+D	bo-IN	tibt	.
+N	bo	latn
+D	bo	latn	.
+D	bo	tibt	.
+N	bqi	latn
+D	bqi	latn	.
+N	br	latn
+D	br	latn	,
+N	brx	latn
+D	brx	deva	.
+D	brx	latn	.
+N	bs-Cyrl	latn
+D	bs-Cyrl	latn	,
+N	bs-Latn	latn
+D	bs-Latn	latn	,
+N	bs	latn
+D	bs	latn	,
+N	bss	latn
+D	bss	latn	.
+N	bua	latn
+D	bua	latn	,
+N	byn	latn
+D	byn	latn	.
+N	ca-AD	latn
+D	ca-AD	latn	,
+N	ca-ES-valencia	latn
+D	ca-ES-valencia	latn	,
+N	ca-FR	latn
+D	ca-FR	latn	,
+N	ca-IT	latn
+D	ca-IT	latn	,
+N	ca	latn
+D	ca	latn	,
+N	cad	latn
+D	cad	latn	.
+N	cch	latn
+D	cch	latn	.
+N	ccp-IN	cakm
+D	ccp-IN	cakm	.
+D	ccp-IN	latn	.
+N	ccp	cakm
+D	ccp	cakm	.
+D	ccp	latn	.
+N	ce	latn
+D	ce	latn	.
+N	ceb	latn
+D	ceb	latn	.
+N	cgg	latn
+D	cgg	latn	.
+N	cho	latn
+D	cho	latn	.
+N	chr	latn
+D	chr	latn	.
+N	cic	latn
+D	cic	latn	.
+N	ckb-IR	arab
+D	ckb-IR	arab	٫
+D	ckb-IR	latn	.
+N	ckb	arab
+D	ckb	arab	٫
+D	ckb	latn	.
+N	co	latn
+D	co	latn	.
+N	cop	latn
+D	cop	latn	.
+N	cs	latn
+D	cs	latn	,
+N	csw	latn
+D	csw	latn	.
+N	cu	latn
+D	cu	latn	.
+N	cv	latn
+D	cv	latn	,
+N	cy	latn
+D	cy	latn	.
+N	da-GL	latn
+D	da-GL	latn	,
+N	da	latn
+D	da	latn	,
+N	dav	latn
+D	dav	latn	.
+N	de-AT	latn
+D	de-AT	latn	,
+N	de-BE	latn
+D	de-BE	latn	,
+N	de-CH	latn
+D	de-CH	latn	.
+N	de-IT	latn
+D	de-IT	latn	,
+N	de-LI	latn
+D	de-LI	latn	.
+N	de-LU	latn
+D	de-LU	latn	,
+N	de	latn
+D	de	latn	,
+N	dje	latn
+D	dje	latn	.
+N	doi	latn
+D	doi	deva	.
+D	doi	latn	.
+N	dsb	latn
+D	dsb	latn	,
+N	dua	latn
+D	dua	latn	,
+N	dv	latn
+D	dv	arab	٫
+D	dv	latn	.
+N	dyo	latn
+D	dyo	latn	,
+N	dz	tibt
+D	dz	latn	.
+D	dz	tibt	.
+N	ebu	latn
+D	ebu	latn	.
+N	ee-TG	latn
+D	ee-TG	latn	.
+N	ee	latn
+D	ee	latn	.
+N	el-CY	latn
+D	el-CY	latn	,
+N	el-polyton	latn
+D	el-polyton	latn	,
+N	el	latn
+D	el	latn	,
+N	en-001	latn
+D	en-001	latn	.
+N	en-150	latn
+D	en-150	latn	.
+N	en-AE	latn
+D	en-AE	latn	.
+N	en-AG	latn
+D	en-AG	latn	.
+N	en-AI	latn
+D	en-AI	latn	.
+N	en-AS	latn
+D	en-AS	latn	.
+N	en-AT	latn
+D	en-AT	latn	,
+N	en-AU	latn
+D	en-AU	latn	.
+N	en-BB	latn
+D	en-BB	latn	.
+N	en-BE	latn
+D	en-BE	latn	,
+N	en-BI	latn
+D	en-BI	latn	.
+N	en-BM	latn
+D	en-BM	latn	.
+N	en-BS	latn
+D	en-BS	latn	.
+N	en-BW	latn
+D	en-BW	latn	.
+N	en-BZ	latn
+D	en-BZ	latn	.
+N	en-CA	latn
+D	en-CA	latn	.
+N	en-CC	latn
+D	en-CC	latn	.
+N	en-CH	latn
+D	en-CH	latn	.
+N	en-CK	latn
+D	en-CK	latn	.
+N	en-CM	latn
+D	en-CM	latn	.
+N	en-CX	latn
+D	en-CX	latn	.
+N	en-CY	latn
+D	en-CY	latn	.
+N	en-CZ	latn
+D	en-CZ	latn	,
+N	en-DE	latn
+D	en-DE	latn	,
+N	en-DG	latn
+D	en-DG	latn	.
+N	en-DK	latn
+D	en-DK	latn	,
+N	en-DM	latn
+D	en-DM	latn	.
+N	en-Dsrt	latn
+D	en-Dsrt	latn	.
+N	en-EE	latn
+D	en-EE	latn	,
+N	en-ER	latn
+D	en-ER	latn	.
+N	en-ES	latn
+D	en-ES	latn	,
+N	en-FI	latn
+D	en-FI	latn	,
+N	en-FJ	latn
+D	en-FJ	latn	.
+N	en-FK	latn
+D	en-FK	latn	.
+N	en-FM	latn
+D	en-FM	latn	.
+N	en-FR	latn
+D	en-FR	latn	,
+N	en-GB	latn
+D	en-GB	latn	.
+N	en-GD	latn
+D	en-GD	latn	.
+N	en-GE	latn
+D	en-GE	latn	,
+N	en-GG	latn
+D	en-GG	latn	.
+N	en-GH	latn
+D	en-GH	latn	.
+N	en-GI	latn
+D	en-GI	latn	.
+N	en-GM	latn
+D	en-GM	latn	.
+N	en-GS	latn
+D	en-GS	latn	.
+N	en-GU	latn
+D	en-GU	latn	.
+N	en-GY	latn
+D	en-GY	latn	.
+N	en-HK	latn
+D	en-HK	latn	.
+N	en-HU	latn
+D	en-HU	latn	,
+N	en-ID	latn
+D	en-ID	latn	,
+N	en-IE	latn
+D	en-IE	latn	.
+N	en-IL	latn
+D	en-IL	latn	.
+N	en-IM	latn
+D	en-IM	latn	.
+N	en-IN	latn
+D	en-IN	latn	.
+N	en-IO	latn
+D	en-IO	latn	.
+N	en-IT	latn
+D	en-IT	latn	,
+N	en-JE	latn
+D	en-JE	latn	.
+N	en-JM	latn
+D	en-JM	latn	.
+N	en-JP	latn
+D	en-JP	latn	.
+N	en-KE	latn
+D	en-KE	latn	.
+N	en-KI	latn
+D	en-KI	latn	.
+N	en-KN	latn
+D	en-KN	latn	.
+N	en-KY	latn
+D	en-KY	latn	.
+N	en-LC	latn
+D	en-LC	latn	.
+N	en-LR	latn
+D	en-LR	latn	.
+N	en-LS	latn
+D	en-LS	latn	.
+N	en-LT	latn
+D	en-LT	latn	,
+N	en-LV	latn
+D	en-LV	latn	,
+N	en-MG	latn
+D	en-MG	latn	.
+N	en-MH	latn
+D	en-MH	latn	.
+N	en-MO	latn
+D	en-MO	latn	.
+N	en-MP	latn
+D	en-MP	latn	.
+N	en-MS	latn
+D	en-MS	latn	.
+N	en-MT	latn
+D	en-MT	latn	.
+N	en-MU	latn
+D	en-MU	latn	.
+N	en-MV	latn
+D	en-MV	latn	.
+N	en-MW	latn
+D	en-MW	latn	.
+N	en-MY	latn
+D	en-MY	latn	.
+N	en-NA	latn
+D	en-NA	latn	.
+N	en-NF	latn
+D	en-NF	latn	.
+N	en-NG	latn
+D	en-NG	latn	.
+N	en-NL	latn
+D	en-NL	latn	,
+N	en-NO	latn
+D	en-NO	latn	,
+N	en-NR	latn
+D	en-NR	latn	.
+N	en-NU	latn
+D	en-NU	latn	.
+N	en-NZ	latn
+D	en-NZ	latn	.
+N	en-PG	latn
+D	en-PG	latn	.
+N	en-PH	latn
+D	en-PH	latn	.
+N	en-PK	latn
+D	en-PK	latn	.
+N	en-PL	latn
+D	en-PL	latn	,
+N	en-PN	latn
+D	en-PN	latn	.
+N	en-PR	latn
+D	en-PR	latn	.
+N	en-PT	latn
+D	en-PT	latn	,
+N	en-PW	latn
+D	en-PW	latn	.
+N	en-RO	latn
+D	en-RO	latn	,
+N	en-RW	latn
+D	en-RW	latn	.
+N	en-SB	latn
+D	en-SB	latn	.
+N	en-SC	latn
+D	en-SC	latn	.
+N	en-SD	latn
+D	en-SD	latn	.
+N	en-SE	latn
+D	en-SE	latn	,
+N	en-SG	latn
+D	en-SG	latn	.
+N	en-SH	latn
+D	en-SH	latn	.
+N	en-Shaw	latn
+D	en-Shaw	latn	.
+N	en-SI	latn
+D	en-SI	latn	,
+N	en-SK	latn
+D	en-SK	latn	,
+N	en-SL	latn
+D	en-SL	latn	.
+N	en-SS	latn
+D	en-SS	latn	.
+N	en-SX	latn
+D	en-SX	latn	.
+N	en-SZ	latn
+D	en-SZ	latn	.
+N	en-TC	latn
+D	en-TC	latn	.
+N	en-TK	latn
+D	en-TK	latn	.
+N	en-TO	latn
+D	en-TO	latn	.
+N	en-TT	latn
+D	en-TT	latn	.
+N	en-TV	latn
+D	en-TV	latn	.
+N	en-TZ	latn
+D	en-TZ	latn	.
+N	en-UA	latn
+D	en-UA	latn	,
+N	en-UG	latn
+D	en-UG	latn	.
+N	en-UM	latn
+D	en-UM	latn	.
+N	en-VC	latn
+D	en-VC	latn	.
+N	en-VG	latn
+D	en-VG	latn	.
+N	en-VI	latn
+D	en-VI	latn	.
+N	en-VU	latn
+D	en-VU	latn	.
+N	en-WS	latn
+D	en-WS	latn	.
+N	en-ZA	latn
+D	en-ZA	latn	,
+N	en-ZM	latn
+D	en-ZM	latn	.
+N	en-ZW	latn
+D	en-ZW	latn	.
+N	en	latn
+D	en	latn	.
+N	eo	latn
+D	eo	latn	,
+N	es-419	latn
+D	es-419	latn	.
+N	es-AR	latn
+D	es-AR	latn	,
+N	es-BO	latn
+D	es-BO	latn	,
+N	es-BR	latn
+D	es-BR	latn	.
+N	es-BZ	latn
+D	es-BZ	latn	.
+N	es-CL	latn
+D	es-CL	latn	,
+N	es-CO	latn
+D	es-CO	latn	,
+N	es-CR	latn
+D	es-CR	latn	,
+N	es-CU	latn
+D	es-CU	latn	.
+N	es-DO	latn
+D	es-DO	latn	.
+N	es-EA	latn
+D	es-EA	latn	,
+N	es-EC	latn
+D	es-EC	latn	,
+N	es-GQ	latn
+D	es-GQ	latn	,
+N	es-GT	latn
+D	es-GT	latn	.
+N	es-HN	latn
+D	es-HN	latn	.
+N	es-IC	latn
+D	es-IC	latn	,
+N	es-MX	latn
+D	es-MX	latn	.
+N	es-NI	latn
+D	es-NI	latn	.
+N	es-PA	latn
+D	es-PA	latn	.
+N	es-PE	latn
+D	es-PE	latn	.
+N	es-PH	latn
+D	es-PH	latn	,
+N	es-PR	latn
+D	es-PR	latn	.
+N	es-PY	latn
+D	es-PY	latn	,
+N	es-SV	latn
+D	es-SV	latn	.
+N	es-US	latn
+D	es-US	latn	.
+N	es-UY	latn
+D	es-UY	latn	,
+N	es-VE	latn
+D	es-VE	latn	,
+N	es	latn
+D	es	latn	,
+N	et	latn
+D	et	latn	,
+N	eu	latn
+D	eu	latn	,
+N	ewo	latn
+D	ewo	latn	,
+N	fa-AF	arabext
+D	fa-AF	arabext	٫
+D	fa-AF	latn	.
+N	fa	arabext
+D	fa	arabext	٫
+D	fa	latn	.
+N	ff-Adlm-BF	adlm
+D	ff-Adlm-BF	adlm	.
+D	ff-Adlm-BF	latn	.
+N	ff-Adlm-CM	adlm
+D	ff-Adlm-CM	adlm	.
+D	ff-Adlm-CM	latn	.
+N	ff-Adlm-GH	adlm
+D	ff-Adlm-GH	adlm	.
+D	ff-Adlm-GH	latn	.
+N	ff-Adlm-GM	adlm
+D	ff-Adlm-GM	adlm	.
+D	ff-Adlm-GM	latn	.
+N	ff-Adlm-GW	adlm
+D	ff-Adlm-GW	adlm	.
+D	ff-Adlm-GW	latn	.
+N	ff-Adlm-LR	adlm
+D	ff-Adlm-LR	adlm	.
+D	ff-Adlm-LR	latn	.
+N	ff-Adlm-MR	adlm
+D	ff-Adlm-MR	adlm	.
+D	ff-Adlm-MR	latn	.
+N	ff-Adlm-NE	adlm
+D	ff-Adlm-NE	adlm	.
+D	ff-Adlm-NE	latn	.
+N	ff-Adlm-NG	adlm
+D	ff-Adlm-NG	adlm	.
+D	ff-Adlm-NG	latn	.
+N	ff-Adlm-SL	adlm
+D	ff-Adlm-SL	adlm	.
+D	ff-Adlm-SL	latn	.
+N	ff-Adlm-SN	adlm
+D	ff-Adlm-SN	adlm	.
+D	ff-Adlm-SN	latn	.
+N	ff-Adlm	adlm
+D	ff-Adlm	adlm	.
+D	ff-Adlm	latn	.
+N	ff-Latn-BF	latn
+D	ff-Latn-BF	latn	,
+N	ff-Latn-CM	latn
+D	ff-Latn-CM	latn	,
+N	ff-Latn-GH	latn
+D	ff-Latn-GH	latn	,
+N	ff-Latn-GM	latn
+D	ff-Latn-GM	latn	,
+N	ff-Latn-GN	latn
+D	ff-Latn-GN	latn	,
+N	ff-Latn-GW	latn
+D	ff-Latn-GW	latn	,
+N	ff-Latn-LR	latn
+D	ff-Latn-LR	latn	,
+N	ff-Latn-MR	latn
+D	ff-Latn-MR	latn	,
+N	ff-Latn-NE	latn
+D	ff-Latn-NE	latn	,
+N	ff-Latn-NG	latn
+D	ff-Latn-NG	latn	,
+N	ff-Latn-SL	latn
+D	ff-Latn-SL	latn	,
+N	ff-Latn	latn
+D	ff-Latn	latn	,
+N	ff	latn
+D	ff	latn	,
+N	fi	latn
+D	fi	latn	,
+N	fil	latn
+D	fil	latn	.
+N	fo-DK	latn
+D	fo-DK	latn	,
+N	fo	latn
+D	fo	latn	,
+N	fr-BE	latn
+D	fr-BE	latn	,
+N	fr-BF	latn
+D	fr-BF	latn	,
+N	fr-BI	latn
+D	fr-BI	latn	,
+N	fr-BJ	latn
+D	fr-BJ	latn	,
+N	fr-BL	latn
+D	fr-BL	latn	,
+N	fr-CA	latn
+D	fr-CA	latn	,
+N	fr-CD	latn
+D	fr-CD	latn	,
+N	fr-CF	latn
+D	fr-CF	latn	,
+N	fr-CG	latn
+D	fr-CG	latn	,
+N	fr-CH	latn
+D	fr-CH	latn	,
+N	fr-CI	latn
+D	fr-CI	latn	,
+N	fr-CM	latn
+D	fr-CM	latn	,
+N	fr-DJ	latn
+D	fr-DJ	latn	,
+N	fr-DZ	latn
+D	fr-DZ	latn	,
+N	fr-GA	latn
+D	fr-GA	latn	,
+N	fr-GF	latn
+D	fr-GF	latn	,
+N	fr-GN	latn
+D	fr-GN	latn	,
+N	fr-GP	latn
+D	fr-GP	latn	,
+N	fr-GQ	latn
+D	fr-GQ	latn	,
+N	fr-HT	latn
+D	fr-HT	latn	,
+N	fr-KM	latn
+D	fr-KM	latn	,
+N	fr-LU	latn
+D	fr-LU	latn	,
+N	fr-MA	latn
+D	fr-MA	latn	,
+N	fr-MC	latn
+D	fr-MC	latn	,
+N	fr-MF	latn
+D	fr-MF	latn	,
+N	fr-MG	latn
+D	fr-MG	latn	,
+N	fr-ML	latn
+D	fr-ML	latn	,
+N	fr-MQ	latn
+D	fr-MQ	latn	,
+N	fr-MR	latn
+D	fr-MR	latn	,
+N	fr-MU	latn
+D	fr-MU	latn	,
+N	fr-NC	latn
+D	fr-NC	latn	,
+N	fr-NE	latn
+D	fr-NE	latn	,
+N	fr-PF	latn
+D	fr-PF	latn	,
+N	fr-PM	latn
+D	fr-PM	latn	,
+N	fr-RE	latn
+D	fr-RE	latn	,
+N	fr-RW	latn
+D	fr-RW	latn	,
+N	fr-SC	latn
+D	fr-SC	latn	,
+N	fr-SN	latn
+D	fr-SN	latn	,
+N	fr-SY	latn
+D	fr-SY	latn	,
+N	fr-TD	latn
+D	fr-TD	latn	,
+N	fr-TG	latn
+D	fr-TG	latn	,
+N	fr-TN	latn
+D	fr-TN	latn	,
+N	fr-VU	latn
+D	fr-VU	latn	,
+N	fr-WF	latn
+D	fr-WF	latn	,
+N	fr-YT	latn
+D	fr-YT	latn	,
+N	fr	latn
+D	fr	latn	,
+N	frr	latn
+D	frr	latn	.
+N	fur	latn
+D	fur	latn	,
+N	fy	latn
+D	fy	latn	,
+N	ga-GB	latn
+D	ga-GB	latn	.
+N	ga	latn
+D	ga	latn	.
+N	gaa	latn
+D	gaa	latn	.
+N	gd	latn
+D	gd	latn	.
+N	gez-ER	latn
+D	gez-ER	latn	.
+N	gez	latn
+D	gez	latn	.
+N	gl	latn
+D	gl	latn	,
+N	gn	latn
+D	gn	latn	.
+N	gsw-FR	latn
+D	gsw-FR	latn	.
+N	gsw-LI	latn
+D	gsw-LI	latn	.
+N	gsw	latn
+D	gsw	latn	.
+N	gu	latn
+D	gu	gujr	.
+D	gu	latn	.
+N	guz	latn
+D	guz	latn	.
+N	gv	latn
+D	gv	latn	.
+N	ha-Arab-SD	latn
+D	ha-Arab-SD	arab	٫
+D	ha-Arab-SD	latn	.
+N	ha-Arab	latn
+D	ha-Arab	arab	٫
+D	ha-Arab	latn	.
+N	ha-GH	latn
+D	ha-GH	latn	.
+N	ha-NE	latn
+D	ha-NE	latn	.
+N	ha	latn
+D	ha	latn	.
+N	haw	latn
+D	haw	latn	.
+N	he	latn
+D	he	latn	.
+N	hi-Latn	latn
+D	hi-Latn	latn	.
+N	hi	latn
+D	hi	deva	.
+D	hi	latn	.
+N	hnj-Hmnp	hmnp
+D	hnj-Hmnp	hmnp	.
+D	hnj-Hmnp	latn	.
+N	hnj	hmnp
+D	hnj	hmnp	.
+D	hnj	latn	.
+N	hr-BA	latn
+D	hr-BA	latn	,
+N	hr	latn
+D	hr	latn	,
+N	hsb	latn
+D	hsb	latn	,
+N	ht	latn
+D	ht	latn	,
+N	hu	latn
+D	hu	latn	,
+N	hy	latn
+D	hy	latn	,
+N	ia	latn
+D	ia	latn	,
+N	id	latn
+D	id	latn	,
+N	ie	latn
+D	ie	latn	,
+N	ig	latn
+D	ig	latn	.
+N	ii	latn
+D	ii	latn	.
+N	io	latn
+D	io	latn	.
+N	is	latn
+D	is	latn	,
+N	it-CH	latn
+D	it-CH	latn	.
+N	it-SM	latn
+D	it-SM	latn	,
+N	it-VA	latn
+D	it-VA	latn	,
+N	it	latn
+D	it	latn	,
+N	iu-Latn	latn
+D	iu-Latn	latn	.
+N	iu	latn
+D	iu	latn	.
+N	ja	latn
+D	ja	latn	.
+N	jbo	latn
+D	jbo	latn	.
+N	jgo	latn
+D	jgo	latn	,
+N	jmc	latn
+D	jmc	latn	.
+N	jv	latn
+D	jv	java	,
+D	jv	latn	,
+N	ka	latn
+D	ka	latn	,
+N	kaa-Cyrl	latn
+D	kaa-Cyrl	latn	.
+N	kaa-Latn	latn
+D	kaa-Latn	latn	.
+N	kaa	latn
+D	kaa	latn	.
+N	kab	latn
+D	kab	latn	,
+N	kaj	latn
+D	kaj	latn	.
+N	kam	latn
+D	kam	latn	.
+N	kcg	latn
+D	kcg	latn	.
+N	kde	latn
+D	kde	latn	.
+N	kea	latn
+D	kea	latn	,
+N	kek	latn
+D	kek	latn	.
+N	ken	latn
+D	ken	latn	.
+N	kgp	latn
+D	kgp	latn	,
+N	khq	latn
+D	khq	latn	.
+N	ki	latn
+D	ki	latn	.
+N	kk-Arab	latn
+D	kk-Arab	latn	.
+N	kk-Cyrl	latn
+D	kk-Cyrl	latn	,
+N	kk-KZ	latn
+D	kk-KZ	latn	,
+N	kk	latn
+D	kk	latn	,
+N	kkj	latn
+D	kkj	latn	,
+N	kl	latn
+D	kl	latn	,
+N	kln	latn
+D	kln	latn	.
+N	km	latn
+D	km	khmr	,
+D	km	latn	.
+N	kn	latn
+D	kn	knda	.
+D	kn	latn	.
+N	ko-CN	latn
+D	ko-CN	latn	.
+N	ko-KP	latn
+D	ko-KP	latn	.
+N	ko	latn
+D	ko	latn	.
+N	kok-Deva	latn
+D	kok-Deva	deva	.
+D	kok-Deva	latn	.
+N	kok-Latn	latn
+D	kok-Latn	latn	.
+N	kok	latn
+D	kok	deva	.
+D	kok	latn	.
+N	kpe-GN	latn
+D	kpe-GN	latn	.
+N	kpe	latn
+D	kpe	latn	.
+N	ks-Arab	arabext
+D	ks-Arab	arabext	٫
+D	ks-Arab	latn	.
+N	ks-Deva	latn
+D	ks-Deva	latn	.
+N	ks	arabext
+D	ks	arabext	٫
+D	ks	latn	.
+N	ksb	latn
+D	ksb	latn	.
+N	ksf	latn
+D	ksf	latn	,
+N	ksh	latn
+D	ksh	latn	,
+N	ku-Arab-IR	latn
+D	ku-Arab-IR	latn	.
+N	ku-Arab	latn
+D	ku-Arab	latn	.
+N	ku-Latn-IQ	latn
+D	ku-Latn-IQ	latn	,
+N	ku-Latn-SY	latn
+D	ku-Latn-SY	latn	,
+N	ku-Latn	latn
+D	ku-Latn	latn	,
+N	ku-TR	latn
+D	ku-TR	latn	,
+N	ku	latn
+D	ku	latn	,
+N	kw	latn
+D	kw	latn	.
+N	kxv-Deva	latn
+D	kxv-Deva	deva	.
+D	kxv-Deva	latn	.
+N	kxv-Latn	latn
+D	kxv-Latn	latn	.
+N	kxv-Orya	latn
+D	kxv-Orya	latn	.
+D	kxv-Orya	orya	.
+N	kxv-Telu	latn
+D	kxv-Telu	latn	.
+D	kxv-Telu	telu	.
+N	kxv	latn
+D	kxv	latn	.
+N	ky	latn
+D	ky	latn	,
+N	la	latn
+D	la	latn	.
+N	lag	latn
+D	lag	latn	.
+N	lb	latn
+D	lb	latn	,
+N	lg	latn
+D	lg	latn	.
+N	lij	latn
+D	lij	latn	,
+N	lkt	latn
+D	lkt	latn	.
+N	lld	latn
+D	lld	latn	,
+N	lmo	latn
+D	lmo	latn	,
+N	ln-AO	latn
+D	ln-AO	latn	,
+N	ln-CF	latn
+D	ln-CF	latn	,
+N	ln-CG	latn
+D	ln-CG	latn	,
+N	ln	latn
+D	ln	latn	,
+N	lo	latn
+D	lo	laoo	,
+D	lo	latn	,
+N	lrc-IQ	arabext
+D	lrc-IQ	arabext	٫
+D	lrc-IQ	latn	.
+N	lrc	arabext
+D	lrc	arabext	٫
+D	lrc	latn	.
+N	lt	latn
+D	lt	latn	,
+N	ltg	latn
+D	ltg	latn	.
+N	lu	latn
+D	lu	latn	,
+N	luo	latn
+D	luo	latn	.
+N	luy	latn
+D	luy	latn	.
+N	lv	latn
+D	lv	latn	,
+N	lzz	latn
+D	lzz	latn	.
+N	mai	latn
+D	mai	deva	.
+D	mai	latn	.
+N	mas-TZ	latn
+D	mas-TZ	latn	.
+N	mas	latn
+D	mas	latn	.
+N	mdf	latn
+D	mdf	latn	.
+N	mer	latn
+D	mer	latn	.
+N	mfe	latn
+D	mfe	latn	.
+N	mg	latn
+D	mg	latn	.
+N	mgh	latn
+D	mgh	latn	,
+N	mgo	latn
+D	mgo	latn	.
+N	mhn	latn
+D	mhn	latn	.
+N	mi	latn
+D	mi	latn	.
+N	mic	latn
+D	mic	latn	.
+N	mk	latn
+D	mk	latn	,
+N	ml	latn
+D	ml	latn	.
+D	ml	mlym	.
+N	mn-Mong-MN	latn
+D	mn-Mong-MN	latn	.
+D	mn-Mong-MN	mong	.
+N	mn-Mong	latn
+D	mn-Mong	latn	.
+D	mn-Mong	mong	.
+N	mn	latn
+D	mn	latn	.
+N	mni-Beng	beng
+D	mni-Beng	beng	.
+D	mni-Beng	latn	.
+N	mni-Mtei	mtei
+D	mni-Mtei	latn	.
+D	mni-Mtei	mtei	.
+N	mni	beng
+D	mni	beng	.
+D	mni	latn	.
+N	moh	latn
+D	moh	latn	.
+N	mr	deva
+D	mr	deva	.
+D	mr	latn	.
+N	ms-Arab-BN	latn
+D	ms-Arab-BN	latn	,
+N	ms-Arab	latn
+D	ms-Arab	latn	.
+N	ms-BN	latn
+D	ms-BN	latn	,
+N	ms-ID	latn
+D	ms-ID	latn	,
+N	ms-SG	latn
+D	ms-SG	latn	.
+N	ms	latn
+D	ms	latn	.
+N	mt	latn
+D	mt	latn	.
+N	mua	latn
+D	mua	latn	,
+N	mus	latn
+D	mus	latn	.
+N	mww-Hmnp	hmnp
+D	mww-Hmnp	hmnp	.
+D	mww-Hmnp	latn	.
+N	mww	hmnp
+D	mww	hmnp	.
+D	mww	latn	.
+N	my	mymr
+D	my	latn	.
+D	my	mymr	.
+N	myv	latn
+D	myv	latn	.
+N	mzn	arabext
+D	mzn	arabext	٫
+D	mzn	latn	.
+N	naq	latn
+D	naq	latn	.
+N	nb-SJ	latn
+D	nb-SJ	latn	,
+N	nb	latn
+D	nb	latn	,
+N	nd	latn
+D	nd	latn	.
+N	nds-NL	latn
+D	nds-NL	latn	,
+N	nds	latn
+D	nds	latn	,
+N	ne-IN	deva
+D	ne-IN	deva	.
+D	ne-IN	latn	.
+N	ne	deva
+D	ne	deva	.
+D	ne	latn	.
+N	nl-AW	latn
+D	nl-AW	latn	,
+N	nl-BE	latn
+D	nl-BE	latn	,
+N	nl-BQ	latn
+D	nl-BQ	latn	,
+N	nl-CW	latn
+D	nl-CW	latn	,
+N	nl-SR	latn
+D	nl-SR	latn	,
+N	nl-SX	latn
+D	nl-SX	latn	,
+N	nl	latn
+D	nl	latn	,
+N	nmg	latn
+D	nmg	latn	,
+N	nn	latn
+D	nn	latn	,
+N	nnh	latn
+D	nnh	latn	,
+N	no	latn
+D	no	latn	,
+N	nqo	nkoo
+D	nqo	latn	.
+D	nqo	nkoo	.
+N	nr	latn
+D	nr	latn	,
+N	nso	latn
+D	nso	latn	.
+N	nus	latn
+D	nus	latn	.
+N	nv	latn
+D	nv	latn	.
+N	ny	latn
+D	ny	latn	.
+N	nyn	latn
+D	nyn	latn	.
+N	oc-ES	latn
+D	oc-ES	latn	,
+N	oc	latn
+D	oc	latn	,
+N	oka-US	latn
+D	oka-US	latn	.
+N	oka	latn
+D	oka	latn	.
+N	om-KE	latn
+D	om-KE	latn	.
+N	om	latn
+D	om	latn	.
+N	or	latn
+D	or	latn	.
+D	or	orya	.
+N	os-RU	latn
+D	os-RU	latn	,
+N	os	latn
+D	os	latn	,
+N	osa	latn
+D	osa	latn	.
+N	pa-Arab	arabext
+D	pa-Arab	arabext	٫
+D	pa-Arab	latn	.
+N	pa-Guru	latn
+D	pa-Guru	guru	.
+D	pa-Guru	latn	.
+N	pa	latn
+D	pa	guru	.
+D	pa	latn	.
+N	pap-AW	latn
+D	pap-AW	latn	.
+N	pap	latn
+D	pap	latn	.
+N	pcm	latn
+D	pcm	latn	.
+N	pi-Latn	latn
+D	pi-Latn	latn	.
+N	pi	latn
+D	pi	latn	.
+N	pis	latn
+D	pis	latn	.
+N	pl	latn
+D	pl	latn	,
+N	pms	latn
+D	pms	latn	,
+N	prg	latn
+D	prg	latn	,
+N	ps-PK	arabext
+D	ps-PK	arabext	٫
+D	ps-PK	latn	,
+N	ps	arabext
+D	ps	arabext	٫
+D	ps	latn	,
+N	pt-AO	latn
+D	pt-AO	latn	,
+N	pt-CH	latn
+D	pt-CH	latn	,
+N	pt-CV	latn
+D	pt-CV	latn	,
+N	pt-GQ	latn
+D	pt-GQ	latn	,
+N	pt-GW	latn
+D	pt-GW	latn	,
+N	pt-LU	latn
+D	pt-LU	latn	,
+N	pt-MO	latn
+D	pt-MO	latn	,
+N	pt-MZ	latn
+D	pt-MZ	latn	,
+N	pt-PT	latn
+D	pt-PT	latn	,
+N	pt-ST	latn
+D	pt-ST	latn	,
+N	pt-TL	latn
+D	pt-TL	latn	,
+N	pt	latn
+D	pt	latn	,
+N	qu-BO	latn
+D	qu-BO	latn	,
+N	qu-EC	latn
+D	qu-EC	latn	.
+N	qu	latn
+D	qu	latn	.
+N	quc	latn
+D	quc	latn	.
+N	raj	deva
+D	raj	deva	.
+D	raj	latn	.
+N	rhg-Rohg-BD	latn
+D	rhg-Rohg-BD	latn	.
+N	rhg-Rohg	latn
+D	rhg-Rohg	latn	.
+N	rhg	latn
+D	rhg	latn	.
+N	rif	latn
+D	rif	latn	.
+N	rm	latn
+D	rm	latn	,
+N	rn	latn
+D	rn	latn	,
+N	ro-MD	latn
+D	ro-MD	latn	,
+N	ro	latn
+D	ro	latn	,
+N	rof	latn
+D	rof	latn	.
+N	ru-BY	latn
+D	ru-BY	latn	,
+N	ru-KG	latn
+D	ru-KG	latn	,
+N	ru-KZ	latn
+D	ru-KZ	latn	,
+N	ru-MD	latn
+D	ru-MD	latn	,
+N	ru-UA	latn
+D	ru-UA	latn	,
+N	ru	latn
+D	ru	latn	,
+N	rw	latn
+D	rw	latn	,
+N	rwk	latn
+D	rwk	latn	.
+N	sa	deva
+D	sa	deva	.
+D	sa	latn	.
+N	sah	latn
+D	sah	latn	,
+N	saq	latn
+D	saq	latn	.
+N	sat-Deva	deva
+D	sat-Deva	deva	.
+D	sat-Deva	latn	.
+N	sat-Olck	olck
+D	sat-Olck	latn	.
+D	sat-Olck	olck	.
+N	sat	olck
+D	sat	latn	.
+D	sat	olck	.
+N	sbp	latn
+D	sbp	latn	.
+N	sc	latn
+D	sc	latn	,
+N	scn	latn
+D	scn	latn	,
+N	sd-Arab	arab
+D	sd-Arab	arab	.
+D	sd-Arab	latn	.
+N	sd-Deva	latn
+D	sd-Deva	latn	.
+N	sd	arab
+D	sd	arab	.
+D	sd	latn	.
+N	sdh-IQ	arab
+D	sdh-IQ	arab	٫
+D	sdh-IQ	latn	.
+N	sdh	arab
+D	sdh	arab	٫
+D	sdh	latn	.
+N	se-FI	latn
+D	se-FI	latn	,
+N	se-SE	latn
+D	se-SE	latn	,
+N	se	latn
+D	se	latn	,
+N	seh	latn
+D	seh	latn	,
+N	ses	latn
+D	ses	latn	.
+N	sg	latn
+D	sg	latn	,
+N	sgs	latn
+D	sgs	latn	.
+N	shi-Latn	latn
+D	shi-Latn	latn	,
+N	shi-Tfng	latn
+D	shi-Tfng	latn	,
+N	shi	latn
+D	shi	latn	,
+N	shn-TH	latn
+D	shn-TH	latn	.
+N	shn	latn
+D	shn	latn	.
+N	si	latn
+D	si	latn	.
+N	sid	latn
+D	sid	latn	.
+N	sk	latn
+D	sk	latn	,
+N	skr	latn
+D	skr	latn	.
+N	sl	latn
+D	sl	latn	,
+N	sma-NO	latn
+D	sma-NO	latn	.
+N	sma	latn
+D	sma	latn	.
+N	smj-NO	latn
+D	smj-NO	latn	.
+N	smj	latn
+D	smj	latn	.
+N	smn	latn
+D	smn	latn	,
+N	sms	latn
+D	sms	latn	.
+N	sn	latn
+D	sn	latn	.
+N	so-DJ	latn
+D	so-DJ	latn	.
+N	so-ET	latn
+D	so-ET	latn	.
+N	so-KE	latn
+D	so-KE	latn	.
+N	so	latn
+D	so	latn	.
+N	sq-MK	latn
+D	sq-MK	latn	,
+N	sq-XK	latn
+D	sq-XK	latn	,
+N	sq	latn
+D	sq	latn	,
+N	sr-Cyrl-BA	latn
+D	sr-Cyrl-BA	latn	,
+N	sr-Cyrl-ME	latn
+D	sr-Cyrl-ME	latn	,
+N	sr-Cyrl-XK	latn
+D	sr-Cyrl-XK	latn	,
+N	sr-Cyrl	latn
+D	sr-Cyrl	latn	,
+N	sr-Latn-BA	latn
+D	sr-Latn-BA	latn	,
+N	sr-Latn-ME	latn
+D	sr-Latn-ME	latn	,
+N	sr-Latn-XK	latn
+D	sr-Latn-XK	latn	,
+N	sr-Latn	latn
+D	sr-Latn	latn	,
+N	sr	latn
+D	sr	latn	,
+N	ss-SZ	latn
+D	ss-SZ	latn	,
+N	ss	latn
+D	ss	latn	,
+N	ssy	latn
+D	ssy	latn	.
+N	st-LS	latn
+D	st-LS	latn	.
+N	st	latn
+D	st	latn	.
+N	su-Latn	latn
+D	su-Latn	latn	,
+N	su	latn
+D	su	latn	,
+N	suz-Deva	latn
+D	suz-Deva	latn	.
+N	suz-Sunu	latn
+D	suz-Sunu	latn	.
+N	suz	latn
+D	suz	latn	.
+N	sv-AX	latn
+D	sv-AX	latn	,
+N	sv-FI	latn
+D	sv-FI	latn	,
+N	sv	latn
+D	sv	latn	,
+N	sw-CD	latn
+D	sw-CD	latn	,
+N	sw-KE	latn
+D	sw-KE	latn	.
+N	sw-UG	latn
+D	sw-UG	latn	.
+N	sw	latn
+D	sw	latn	.
+N	syr-SY	latn
+D	syr-SY	latn	.
+N	syr	latn
+D	syr	latn	.
+N	szl	latn
+D	szl	latn	,
+N	ta-LK	latn
+D	ta-LK	latn	.
+D	ta-LK	tamldec	.
+N	ta-MY	latn
+D	ta-MY	latn	.
+D	ta-MY	tamldec	.
+N	ta-SG	latn
+D	ta-SG	latn	.
+D	ta-SG	tamldec	.
+N	ta	latn
+D	ta	latn	.
+D	ta	tamldec	.
+N	te	latn
+D	te	latn	.
+D	te	telu	.
+N	teo-KE	latn
+D	teo-KE	latn	.
+N	teo	latn
+D	teo	latn	.
+N	tg	latn
+D	tg	latn	,
+N	th	latn
+D	th	latn	.
+D	th	thai	.
+N	ti-ER	latn
+D	ti-ER	latn	.
+N	ti	latn
+D	ti	latn	.
+N	tig	latn
+D	tig	latn	.
+N	tk	latn
+D	tk	latn	,
+N	tn-BW	latn
+D	tn-BW	latn	.
+N	tn	latn
+D	tn	latn	.
+N	to	latn
+D	to	latn	.
+N	tok	latn
+D	tok	latn	,
+N	tpi	latn
+D	tpi	latn	.
+N	tr-CY	latn
+D	tr-CY	latn	,
+N	tr	latn
+D	tr	latn	,
+N	trv	latn
+D	trv	latn	.
+N	trw	latn
+D	trw	latn	.
+N	ts	latn
+D	ts	latn	,
+N	tt	latn
+D	tt	latn	,
+N	twq	latn
+D	twq	latn	.
+N	tyv	latn
+D	tyv	latn	.
+N	tzm	latn
+D	tzm	latn	,
+N	ug	latn
+D	ug	arabext	٫
+D	ug	latn	.
+N	uk	latn
+D	uk	latn	,
+N	und	latn
+D	und	latn	.
+N	ur-IN	arabext
+D	ur-IN	arabext	٫
+D	ur-IN	latn	.
+N	ur	latn
+D	ur	arabext	٫
+D	ur	latn	.
+N	uz-Arab	arabext
+D	uz-Arab	arabext	٫
+D	uz-Arab	latn	,
+N	uz-Cyrl	latn
+D	uz-Cyrl	latn	,
+N	uz-Latn	latn
+D	uz-Latn	latn	,
+N	uz	latn
+D	uz	latn	,
+N	vai-Latn	latn
+D	vai-Latn	latn	.
+D	vai-Latn	vaii	.
+N	vai-Vaii	latn
+D	vai-Vaii	latn	.
+D	vai-Vaii	vaii	.
+N	vai	latn
+D	vai	latn	.
+D	vai	vaii	.
+N	ve	latn
+D	ve	latn	,
+N	vec	latn
+D	vec	latn	,
+N	vi	latn
+D	vi	latn	,
+N	vmw	latn
+D	vmw	latn	,
+N	vo	latn
+D	vo	latn	.
+N	vun	latn
+D	vun	latn	.
+N	wa	latn
+D	wa	latn	.
+N	wae	latn
+D	wae	latn	,
+N	wal	latn
+D	wal	latn	.
+N	wbp	latn
+D	wbp	latn	.
+N	wo	latn
+D	wo	latn	,
+N	xh	latn
+D	xh	latn	.
+N	xnr	latn
+D	xnr	deva	.
+D	xnr	latn	.
+N	xog	latn
+D	xog	latn	.
+N	yav	latn
+D	yav	latn	,
+N	yi	latn
+D	yi	latn	.
+N	yo-BJ	latn
+D	yo-BJ	latn	.
+N	yo	latn
+D	yo	latn	.
+N	yrl-CO	latn
+D	yrl-CO	latn	,
+N	yrl-VE	latn
+D	yrl-VE	latn	,
+N	yrl	latn
+D	yrl	latn	,
+N	yue-Hans	latn
+D	yue-Hans	hanidec	.
+D	yue-Hans	latn	.
+N	yue-Hant-CN	latn
+D	yue-Hant-CN	hanidec	.
+D	yue-Hant-CN	latn	.
+N	yue-Hant-MO	latn
+D	yue-Hant-MO	hanidec	.
+D	yue-Hant-MO	latn	.
+N	yue-Hant	latn
+D	yue-Hant	hanidec	.
+D	yue-Hant	latn	.
+N	yue	latn
+D	yue	hanidec	.
+D	yue	latn	.
+N	za	latn
+D	za	latn	.
+N	zgh	latn
+D	zgh	latn	,
+N	zh-Hans-HK	latn
+D	zh-Hans-HK	hanidec	.
+D	zh-Hans-HK	latn	.
+N	zh-Hans-MO	latn
+D	zh-Hans-MO	hanidec	.
+D	zh-Hans-MO	latn	.
+N	zh-Hans-MY	latn
+D	zh-Hans-MY	hanidec	.
+D	zh-Hans-MY	latn	.
+N	zh-Hans-SG	latn
+D	zh-Hans-SG	hanidec	.
+D	zh-Hans-SG	latn	.
+N	zh-Hans	latn
+D	zh-Hans	hanidec	.
+D	zh-Hans	latn	.
+N	zh-Hant-HK	latn
+D	zh-Hant-HK	hanidec	.
+D	zh-Hant-HK	latn	.
+N	zh-Hant-MO	latn
+D	zh-Hant-MO	hanidec	.
+D	zh-Hant-MO	latn	.
+N	zh-Hant-MY	latn
+D	zh-Hant-MY	hanidec	.
+D	zh-Hant-MY	latn	.
+N	zh-Hant	latn
+D	zh-Hant	hanidec	.
+D	zh-Hant	latn	.
+N	zh-Latn	latn
+D	zh-Latn	latn	.
+N	zh	latn
+D	zh	hanidec	.
+D	zh	latn	.
+N	zu	latn
+D	zu	latn	.

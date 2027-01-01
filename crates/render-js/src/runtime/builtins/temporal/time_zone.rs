@@ -22,6 +22,41 @@ pub(super) enum ZoneId {
     Named(u16),
 }
 
+/// Intl.DateTimeFormat uses the same actual IANA provider as Temporal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct DateTimeZone(ZoneId);
+
+impl DateTimeZone {
+    pub(in crate::runtime) fn parse(text: &str) -> Option<Self> {
+        ZoneId::parse_identifier(text).map(Self)
+    }
+
+    pub(in crate::runtime) fn name(self) -> Option<String> {
+        self.0.name()
+    }
+
+    /// Timezone's historical offset, DST state and primary IANA identifier.
+    /// The requested identifier is preserved separately for resolvedOptions.
+    pub(in crate::runtime) fn offset_info(
+        self,
+        milliseconds: i64,
+    ) -> Option<(i32, bool, Option<String>)> {
+        if let ZoneId::Fixed(offset) = self.0 {
+            return Some((offset, false, None));
+        }
+        let zone = self.0.named()?;
+        let (ts, _) = provider_timestamp(i128::from(milliseconds) * 1_000_000)?;
+        let info = zone.to_offset_info(ts);
+        Some((
+            info.offset().seconds(),
+            info.dst().is_dst(),
+            zone.primary_iana_name()
+                .or_else(|| zone.iana_name())
+                .map(str::to_owned),
+        ))
+    }
+}
+
 // The only values interned are names the bundled IANA provider recognizes.
 // This finite database bounds the table independently of script allocations;
 // aliases retain their own canonical casing, rather than arbitrary user text.

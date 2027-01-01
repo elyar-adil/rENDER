@@ -56,6 +56,16 @@ use render_dom::Dom;
 use super::object::{PartialDescriptor, PropertyName};
 mod collator;
 use collator::{CollatorInstance, RequestedOptions as CollatorRequestedOptions};
+mod date_format;
+mod date_locale_data;
+mod date_pattern;
+use super::temporal::{
+    TemporalValue,
+    calendar::CalendarId,
+    iso::{IsoDate, IsoDateTime, IsoTime, MIDNIGHT, datetime_epoch_nanos},
+};
+use date_format::{DateTimeFormatOptions, Input as DateTimeInput, TemporalFormatKind};
+use date_pattern::{Field as DateField, Kind as DateFieldKind};
 mod display_names;
 use display_names::{DisplayKind, DisplayOptions, DisplayStyle};
 mod duration_format;
@@ -79,6 +89,37 @@ mod locale_info_data;
 mod relative_time;
 use locale::LocaleTag;
 use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit};
+
+/// `ToDateTimeFormattable` preserves intrinsic Temporal slots, and converts
+/// every other input with the observable `ToNumber` operation.
+#[derive(Clone, Copy)]
+enum DateTimeFormattable {
+    Number(f64),
+    Temporal(TemporalValue),
+}
+
+impl DateTimeFormattable {
+    fn calendar(self) -> Option<CalendarId> {
+        match self {
+            Self::Temporal(TemporalValue::PlainDate(date)) => Some(date.calendar),
+            Self::Temporal(TemporalValue::PlainDateTime(datetime)) => Some(datetime.calendar),
+            Self::Temporal(TemporalValue::PlainYearMonth(_) | TemporalValue::PlainMonthDay(_)) => {
+                Some(CalendarId::Iso)
+            }
+            _ => None,
+        }
+    }
+
+    fn same_type(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Number(_), Self::Number(_)) => true,
+            (Self::Temporal(a), Self::Temporal(b)) => {
+                std::mem::discriminant(&a) == std::mem::discriminant(&b)
+            }
+            _ => false,
+        }
+    }
+}
 
 /// The `Intl` classes that carry a constructor, plus the two internal
 /// prototype objects a `Segments` iterable needs.
@@ -155,6 +196,7 @@ pub(crate) enum IntlOp {
     LocaleMinimize,
     SupportedLocalesOf,
     NumberSupportedLocalesOf,
+    DateSupportedLocalesOf,
     RelativeSupportedLocalesOf,
     RelativeResolvedOptions,
     RelativeFormat,
@@ -171,6 +213,8 @@ pub(crate) enum IntlOp {
     DateTimeFormatResolvedOptions,
     DateTimeFormatBoundFormat,
     DateTimeFormatFormatToParts,
+    DateTimeFormatRange,
+    DateTimeFormatRangeToParts,
     CollatorResolvedOptions,
     CollatorSupportedLocalesOf,
     CollatorCompare,
@@ -267,75 +311,6 @@ pub(crate) enum SignDisplay {
     Always,
     ExceptZero,
     Negative,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DateTimeFormatOptions {
-    pub(crate) locale: String,
-    pub(crate) numbering: String,
-    pub(crate) year: Option<NumericStyle>,
-    pub(crate) month: Option<MonthStyle>,
-    pub(crate) day: Option<NumericStyle>,
-    pub(crate) weekday: Option<WeekdayStyle>,
-    pub(crate) hour: Option<NumericStyle>,
-    pub(crate) minute: Option<NumericStyle>,
-    pub(crate) second: Option<NumericStyle>,
-    pub(crate) hour12: bool,
-    pub(crate) hour_cycle: HourCycle,
-    pub(crate) time_zone_name: Option<TimeZoneNameStyle>,
-    pub(crate) date_style: Option<String>,
-    pub(crate) time_style: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NumericStyle {
-    Numeric,
-    TwoDigit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MonthStyle {
-    Numeric,
-    TwoDigit,
-    Long,
-    Short,
-    Narrow,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WeekdayStyle {
-    Long,
-    Short,
-    Narrow,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TimeZoneNameStyle {
-    Short,
-    Long,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HourCycle {
-    H11,
-    H12,
-    H23,
-    H24,
-}
-
-impl HourCycle {
-    const fn is_12_hour(self) -> bool {
-        matches!(self, Self::H11 | Self::H12)
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::H11 => "h11",
-            Self::H12 => "h12",
-            Self::H23 => "h23",
-            Self::H24 => "h24",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -626,6 +601,17 @@ impl JsRuntime {
                 let array = self.create_array_from_values(&values)?;
                 Ok(JsValue::Object(array))
             }
+            IntlOp::DateSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| date_locale_data::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
             IntlOp::NumberSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
@@ -763,29 +749,7 @@ impl JsRuntime {
                             .into(),
                     ))
                 } else {
-                    // All part records are ordinary own data properties. Pin
-                    // them across possible GC during array creation.
-                    self.ensure_heap_capacity(parts.len().saturating_add(1))?;
-                    self.with_transient_roots(&[], |runtime| {
-                        let mut values = Vec::with_capacity(parts.len());
-                        for (kind, value, source) in parts {
-                            let object = runtime.realm.create_ordinary_object();
-                            runtime.transient_roots.push(object);
-                            for (key, text) in [
-                                ("type", kind),
-                                ("value", value),
-                                ("source", source.to_owned()),
-                            ] {
-                                runtime.realm.set_property(
-                                    object,
-                                    key.to_owned(),
-                                    JsValue::String(text.into()),
-                                );
-                            }
-                            values.push(JsValue::Object(object));
-                        }
-                        Ok(JsValue::Object(runtime.create_array_from_values(&values)?))
-                    })
+                    self.intl_range_parts_array(parts)
                 }
             }
             IntlOp::DateTimeFormatFormat => {
@@ -793,8 +757,9 @@ impl JsRuntime {
             }
             IntlOp::DateTimeFormatBoundFormat => {
                 let options = self.intl_date_time_format_receiver(receiver)?;
-                let time = self.intl_to_number(dom, arguments.first())?;
-                let parts = self.date_time_format_parts(&options, time)?;
+                let value = self.date_time_formattable(dom, arguments.first(), true)?;
+                let (options, input) = self.date_time_format_record(&options, value)?;
+                let parts = self.date_time_format_parts(&options, input)?;
                 Ok(JsValue::String(
                     parts
                         .into_iter()
@@ -805,9 +770,44 @@ impl JsRuntime {
             }
             IntlOp::DateTimeFormatFormatToParts => {
                 let options = self.intl_date_time_format_receiver(receiver)?;
-                let time = self.intl_to_number(dom, arguments.first())?;
-                let parts = self.date_time_format_parts(&options, time)?;
+                let value = self.date_time_formattable(dom, arguments.first(), true)?;
+                let (options, input) = self.date_time_format_record(&options, value)?;
+                let parts = self.date_time_format_parts(&options, input)?;
                 self.intl_parts_array(parts)
+            }
+            IntlOp::DateTimeFormatRange | IntlOp::DateTimeFormatRangeToParts => {
+                let options = self.intl_date_time_format_receiver(receiver)?;
+                if matches!(arguments.first(), None | Some(JsValue::Undefined))
+                    || matches!(arguments.get(1), None | Some(JsValue::Undefined))
+                {
+                    return Err(JsError::type_error("Date range endpoints are required"));
+                }
+                // Convert both in order before comparing argument types.
+                let start = self.date_time_formattable(dom, arguments.first(), false)?;
+                let end = self.date_time_formattable(dom, arguments.get(1), false)?;
+                if !start.same_type(end) {
+                    return Err(JsError::type_error(
+                        "Date range endpoints have different types",
+                    ));
+                }
+                if start.calendar() != end.calendar() {
+                    return Err(self.range_error("Date range endpoints use different calendars"));
+                }
+                let (options, first) = self.date_time_format_record(&options, start)?;
+                let (_, second) = self.date_time_format_record(&options, end)?;
+                let parts = date_format::range(&options, first, second)
+                    .ok_or_else(|| self.range_error("Invalid time value"))?;
+                if operation == IntlOp::DateTimeFormatRange {
+                    Ok(JsValue::String(
+                        parts
+                            .into_iter()
+                            .map(|(_, value, _)| value)
+                            .collect::<String>()
+                            .into(),
+                    ))
+                } else {
+                    self.intl_range_parts_array(parts)
+                }
             }
             IntlOp::CollatorCompare => self.intl_collator_bound_compare(receiver),
             IntlOp::CollatorBoundCompare => {
@@ -1928,66 +1928,6 @@ impl JsRuntime {
         Ok(Some(number.floor() as u8))
     }
 
-    fn intl_numeric_style_option(
-        &mut self,
-        dom: &mut Dom,
-        options: &Option<JsValue>,
-        name: &str,
-    ) -> Result<Option<NumericStyle>, JsError> {
-        match self.intl_string_option(dom, options, name)?.as_deref() {
-            None => Ok(None),
-            Some("numeric") => Ok(Some(NumericStyle::Numeric)),
-            Some("2-digit") => Ok(Some(NumericStyle::TwoDigit)),
-            Some(_) => Err(self.range_error(&format!("Invalid {name} style"))),
-        }
-    }
-
-    fn intl_month_style_option(
-        &mut self,
-        dom: &mut Dom,
-        options: &Option<JsValue>,
-    ) -> Result<Option<MonthStyle>, JsError> {
-        match self.intl_string_option(dom, options, "month")?.as_deref() {
-            None => Ok(None),
-            Some("numeric") => Ok(Some(MonthStyle::Numeric)),
-            Some("2-digit") => Ok(Some(MonthStyle::TwoDigit)),
-            Some("long") => Ok(Some(MonthStyle::Long)),
-            Some("short") => Ok(Some(MonthStyle::Short)),
-            Some("narrow") => Ok(Some(MonthStyle::Narrow)),
-            Some(_) => Err(self.range_error("Invalid month style")),
-        }
-    }
-
-    fn intl_weekday_style_option(
-        &mut self,
-        dom: &mut Dom,
-        options: &Option<JsValue>,
-    ) -> Result<Option<WeekdayStyle>, JsError> {
-        match self.intl_string_option(dom, options, "weekday")?.as_deref() {
-            None => Ok(None),
-            Some("long") => Ok(Some(WeekdayStyle::Long)),
-            Some("short") => Ok(Some(WeekdayStyle::Short)),
-            Some("narrow") => Ok(Some(WeekdayStyle::Narrow)),
-            Some(_) => Err(self.range_error("Invalid weekday style")),
-        }
-    }
-
-    fn intl_time_zone_name_option(
-        &mut self,
-        dom: &mut Dom,
-        options: &Option<JsValue>,
-    ) -> Result<Option<TimeZoneNameStyle>, JsError> {
-        match self
-            .intl_string_option(dom, options, "timeZoneName")?
-            .as_deref()
-        {
-            None => Ok(None),
-            Some("short") => Ok(Some(TimeZoneNameStyle::Short)),
-            Some("long") => Ok(Some(TimeZoneNameStyle::Long)),
-            Some(_) => Err(self.range_error("Invalid timeZoneName style")),
-        }
-    }
-
     pub(super) fn intl_compare_strings(
         &mut self,
         dom: &mut Dom,
@@ -2428,210 +2368,299 @@ impl JsRuntime {
         options: Option<&JsValue>,
     ) -> Result<DateTimeFormatOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
-        let request = requested
+        let options = self.intl_relative_options_object(options)?;
+        let roots: Vec<_> = options
             .iter()
-            .find(|locale| locale.as_str() == "en" || locale.starts_with("en-"));
-        // English date/time field placement is still the only available
-        // DateTimeFormat locale, but the digits really support every data-
-        // backed positional numbering system.
-        let mut locale = "en-US".to_owned();
-        let options = Self::intl_options_object(options)?;
-        let date_style = self.intl_string_option(dom, &options, "dateStyle")?;
-        let time_style = self.intl_string_option(dom, &options, "timeStyle")?;
-        if let Some(calendar) = self.intl_string_option(dom, &options, "calendar")?
-            && !locale::valid_type(&calendar)
+            .filter_map(|value| match value {
+                JsValue::Object(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        self.with_transient_roots(&roots, |runtime| {
+            runtime.intl_date_time_format_options_object(dom, &requested, &options)
+        })
+    }
+
+    fn intl_date_time_format_options_object(
+        &mut self,
+        dom: &mut Dom,
+        requested: &[String],
+        options: &Option<JsValue>,
+    ) -> Result<DateTimeFormatOptions, JsError> {
+        use crate::runtime::builtins::temporal::time_zone::DateTimeZone;
+        self.intl_relative_validate_matcher(dom, options)?;
+        let calendar_option = self.intl_string_option(dom, options, "calendar")?;
+        if calendar_option
+            .as_deref()
+            .is_some_and(|v| !locale::valid_type(v))
         {
             return Err(self.range_error("Invalid calendar"));
         }
-        // A valid but unavailable calendar is ignored by locale resolution.
-        // Gregorian is the implemented calendar, never an advertised alias
-        // for an unavailable calendar's date arithmetic.
-
-        let system = self.intl_string_option(dom, &options, "numberingSystem")?;
-        if system.as_deref().is_some_and(|n| !locale::valid_type(n)) {
+        let numbering_option = self.intl_string_option(dom, options, "numberingSystem")?;
+        if numbering_option
+            .as_deref()
+            .is_some_and(|v| !locale::valid_type(v))
+        {
             return Err(self.range_error("Invalid numberingSystem"));
         }
-        let extension = request
-            .and_then(|s| relative_time::requested_numbering(s))
-            .filter(|n| unit_format::numbering_digits(n).is_some());
-        let numbering = system
+        let hour12 = self.intl_boolean_option(dom, options, "hour12")?;
+        let cycle_option = self.intl_string_option(dom, options, "hourCycle")?;
+        if cycle_option
             .as_deref()
-            .filter(|n| unit_format::numbering_digits(n).is_some())
-            .or(extension)
-            .unwrap_or("latn")
-            .to_owned();
-        if extension.is_some_and(|n| n == numbering) {
-            if request.is_some_and(|r| r.starts_with("en-u-")) {
-                "en".clone_into(&mut locale);
-            }
-            locale.push_str("-u-nu-");
-            locale.push_str(&numbering);
-        }
-        let time_zone = self.intl_string_option(dom, &options, "timeZone")?;
-        if let Some(zone) = &time_zone {
-            let accepted = matches!(
-                zone.as_str(),
-                "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "utc" | "gmt"
-            );
-            if !accepted {
-                return Err(
-                    self.range_error("Only UTC and the engine's local (UTC) time are implemented")
-                );
-            }
-        }
-        let year = self.intl_numeric_style_option(dom, &options, "year")?;
-        let month = self.intl_month_style_option(dom, &options)?;
-        let day = self.intl_numeric_style_option(dom, &options, "day")?;
-        let weekday = self.intl_weekday_style_option(dom, &options)?;
-        let hour = self.intl_numeric_style_option(dom, &options, "hour")?;
-        let minute = self.intl_numeric_style_option(dom, &options, "minute")?;
-        let second = self.intl_numeric_style_option(dom, &options, "second")?;
-        let time_zone_name = self.intl_time_zone_name_option(dom, &options)?;
-        if self.intl_get_option(dom, &options, "era")?.is_some() {
-            return Err(self.range_error("Intl.DateTimeFormat era is not implemented"));
-        }
-        if self.intl_get_option(dom, &options, "dayPeriod")?.is_some() {
-            return Err(self.range_error("Intl.DateTimeFormat dayPeriod is not implemented"));
-        }
-        if self
-            .intl_get_option(dom, &options, "fractionalSecondDigits")?
-            .is_some()
-        {
-            return Err(
-                self.range_error("Intl.DateTimeFormat fractionalSecondDigits is not implemented")
-            );
-        }
-        let hour12_option = self.intl_boolean_option(dom, &options, "hour12")?;
-        let hour_cycle_option = self.intl_string_option(dom, &options, "hourCycle")?;
-        if let Some(cycle) = &hour_cycle_option
-            && !matches!(cycle.as_str(), "h11" | "h12" | "h23" | "h24")
+            .is_some_and(|v| date_format::hour_symbol(v).is_none())
         {
             return Err(self.range_error("Invalid hourCycle"));
         }
-        if hour_cycle_option.is_some() && hour12_option.is_some() {
-            return Err(JsError::type_error(
-                "hour12 and hourCycle cannot both be present",
-            ));
-        }
-        let hour_cycle = match hour_cycle_option.as_deref() {
-            Some("h11") => HourCycle::H11,
-            Some("h12") => HourCycle::H12,
-            Some("h23") => HourCycle::H23,
-            Some("h24") => HourCycle::H24,
-            _ if hour12_option == Some(false) => HourCycle::H23,
-            _ => HourCycle::H12,
+        let request = requested.iter().find_map(|request| {
+            date_locale_data::match_locale(request).map(|base| (request, base))
+        });
+        let mut locale = request
+            .as_ref()
+            .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
+        let extension = request
+            .as_ref()
+            .and_then(|(locale, _)| LocaleTag::parse(locale));
+        let cal_extension = extension
+            .as_ref()
+            .and_then(|tag| tag.keyword("ca"))
+            .filter(|v| matches!(v.as_str(), "gregory" | "iso8601"));
+        // Do not claim a non-Gregorian calendar before actual calendar-specific
+        // names and date arithmetic are integrated. Unknown calendar options
+        // are resolved to the supported default, as required by ResolveLocale.
+        let calendar = if calendar_option
+            .as_deref()
+            .filter(|v| matches!(*v, "gregory" | "iso8601"))
+            .or(cal_extension.as_deref())
+            == Some("iso8601")
+        {
+            "iso8601"
+        } else {
+            "gregory"
         };
-        let hour12 = hour_cycle.is_12_hour();
-        if date_style.is_some()
-            && (year.is_some() || month.is_some() || day.is_some() || weekday.is_some())
+        let nu_extension = extension
+            .as_ref()
+            .and_then(|tag| tag.keyword("nu"))
+            .filter(|v| unit_format::numbering_digits(v).is_some());
+        let numbering = numbering_option
+            .as_deref()
+            .filter(|v| unit_format::numbering_digits(v).is_some())
+            .or(nu_extension.as_deref())
+            .unwrap_or_else(|| date_locale_data::default_numbering(&locale))
+            .to_owned();
+        let hc_extension = extension
+            .as_ref()
+            .and_then(|tag| tag.keyword("hc"))
+            .filter(|v| date_format::hour_symbol(v).is_some());
+        let preferred = date_locale_data::preferred_hour_symbol(&locale);
+        let hour_symbol = match hour12 {
+            Some(true) => {
+                if preferred == 'K' || locale.split('-').next() == Some("ja") {
+                    'K'
+                } else {
+                    'h'
+                }
+            }
+            Some(false) => {
+                if preferred == 'k' {
+                    'k'
+                } else {
+                    'H'
+                }
+            }
+            None => cycle_option
+                .as_deref()
+                .or(hc_extension.as_deref())
+                .and_then(date_format::hour_symbol)
+                .unwrap_or(preferred),
+        };
+        let mut keys = Vec::new();
+        if cal_extension.as_deref() == Some(calendar) {
+            keys.push(("ca", calendar));
+        }
+        if hour12.is_none() && hc_extension.as_deref() == Some(date_format::hour_cycle(hour_symbol))
         {
+            keys.push(("hc", date_format::hour_cycle(hour_symbol)));
+        }
+        if nu_extension.as_deref() == Some(numbering.as_str()) {
+            keys.push(("nu", numbering.as_str()));
+        }
+        if !keys.is_empty() {
+            locale.push_str("-u");
+            for (key, value) in keys {
+                locale.push('-');
+                locale.push_str(key);
+                locale.push('-');
+                locale.push_str(value);
+            }
+        }
+        let time_zone = self
+            .intl_string_option(dom, options, "timeZone")?
+            .unwrap_or_else(|| "UTC".to_owned());
+        let zone =
+            DateTimeZone::parse(&time_zone).ok_or_else(|| self.range_error("Invalid timeZone"))?;
+        let mut fields = Vec::new();
+        for (name, symbol, values) in [
+            ("weekday", 'E', &["short", "long", "narrow"][..]),
+            ("era", 'G', &["short", "long", "narrow"][..]),
+            ("year", 'y', &["numeric", "2-digit"][..]),
+            (
+                "month",
+                'M',
+                &["numeric", "2-digit", "short", "long", "narrow"][..],
+            ),
+            ("day", 'd', &["numeric", "2-digit"][..]),
+            ("dayPeriod", 'B', &["short", "long", "narrow"][..]),
+            ("hour", hour_symbol, &["numeric", "2-digit"][..]),
+            ("minute", 'm', &["numeric", "2-digit"][..]),
+            ("second", 's', &["numeric", "2-digit"][..]),
+        ] {
+            if let Some(value) = self.intl_string_option(dom, options, name)? {
+                if !values.contains(&value.as_str()) {
+                    return Err(self.range_error(&format!("Invalid {name}")));
+                }
+                let width = match value.as_str() {
+                    "numeric" => 1,
+                    "2-digit" => 2,
+                    "short" => 3,
+                    "long" => 4,
+                    "narrow" => 5,
+                    _ => unreachable!(),
+                };
+                fields.push(DateField { symbol, width });
+            }
+        }
+        if let Some(width) =
+            self.intl_integer_option(dom, options, "fractionalSecondDigits", 1, 3)?
+        {
+            fields.push(DateField { symbol: 'S', width });
+        }
+        if let Some(value) = self.intl_string_option(dom, options, "timeZoneName")? {
+            let (symbol, width) = match value.as_str() {
+                "short" => ('z', 1),
+                "long" => ('z', 4),
+                "shortOffset" => ('O', 1),
+                "longOffset" => ('O', 4),
+                "shortGeneric" => ('v', 1),
+                "longGeneric" => ('v', 4),
+                _ => return Err(self.range_error("Invalid timeZoneName")),
+            };
+            fields.push(DateField { symbol, width });
+        }
+        if self
+            .intl_string_option(dom, options, "formatMatcher")?
+            .is_some_and(|v| !matches!(v.as_str(), "basic" | "best fit"))
+        {
+            return Err(self.range_error("Invalid formatMatcher"));
+        }
+        let date_style = self.intl_string_option(dom, options, "dateStyle")?;
+        if date_style
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "full" | "long" | "medium" | "short"))
+        {
+            return Err(self.range_error("Invalid dateStyle"));
+        }
+        let time_style = self.intl_string_option(dom, options, "timeStyle")?;
+        if time_style
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "full" | "long" | "medium" | "short"))
+        {
+            return Err(self.range_error("Invalid timeStyle"));
+        }
+        if !fields.is_empty() && (date_style.is_some() || time_style.is_some()) {
             return Err(JsError::type_error(
-                "dateStyle cannot be combined with date fields",
+                "Cannot combine dateStyle or timeStyle with explicit components",
             ));
         }
-        if time_style.is_some()
-            && (hour.is_some() || minute.is_some() || second.is_some() || time_zone_name.is_some())
+        let data = date_locale_data::locale_data(&locale)
+            .ok_or_else(|| self.range_error("Date locale data unavailable"))?;
+        let decimal = date_locale_data::decimal_symbol(&locale, &numbering);
+        if fields
+            .iter()
+            .any(|field| field.kind() == Some(DateFieldKind::Hour))
+            && !date_pattern::hour_family(hour_symbol)
         {
-            return Err(JsError::type_error(
-                "timeStyle cannot be combined with time fields",
-            ));
+            fields.retain(|field| field.kind() != Some(DateFieldKind::DayPeriod));
         }
-        let mut result = DateTimeFormatOptions {
+        let requested_fields = std::sync::Arc::from(fields.clone());
+        let pattern = if date_style.is_some() || time_style.is_some() {
+            let date_tokens = date_style
+                .as_deref()
+                .and_then(|style| data.style("date", style))
+                .map_or_else(Vec::new, date_pattern::parse);
+            let time = time_style
+                .as_deref()
+                .and_then(|style| data.style("time", style))
+                .map_or_else(Vec::new, date_pattern::parse);
+            let old_fields = date_pattern::fields(&time);
+            let mut desired = old_fields.clone();
+            if let Some(field) = desired
+                .iter_mut()
+                .find(|f| f.kind() == Some(DateFieldKind::Hour))
+            {
+                let change_family = date_pattern::hour_family(field.symbol)
+                    != date_pattern::hour_family(hour_symbol);
+                field.symbol = hour_symbol;
+                let time = if change_family {
+                    date_pattern::components(&data, &desired, decimal)
+                } else {
+                    date_pattern::adapt(time, &old_fields, &desired)
+                };
+                if date_tokens.is_empty() {
+                    time
+                } else if time.is_empty() {
+                    date_tokens
+                } else {
+                    date_pattern::join(
+                        &data,
+                        date_tokens,
+                        time,
+                        date_style.as_deref().unwrap_or("short"),
+                    )
+                }
+            } else if date_tokens.is_empty() {
+                time
+            } else {
+                date_tokens
+            }
+        } else {
+            // ECMA-402 defaults to year/month/day when no date or time
+            // component (other than Era/TimeZoneName) was explicitly selected.
+            if !fields.iter().any(|field| {
+                matches!(
+                    field.kind(),
+                    Some(
+                        DateFieldKind::Weekday
+                            | DateFieldKind::Year
+                            | DateFieldKind::Month
+                            | DateFieldKind::Day
+                            | DateFieldKind::DayPeriod
+                            | DateFieldKind::Hour
+                            | DateFieldKind::Minute
+                            | DateFieldKind::Second
+                            | DateFieldKind::Fraction
+                    )
+                )
+            }) {
+                fields.extend(
+                    ['y', 'M', 'd']
+                        .into_iter()
+                        .map(|symbol| DateField { symbol, width: 1 }),
+                );
+            }
+            date_pattern::components(&data, &fields, decimal)
+        };
+        Ok(DateTimeFormatOptions {
             locale,
+            calendar,
             numbering,
-            year,
-            month,
-            day,
-            weekday,
-            hour,
-            minute,
-            second,
-            hour12,
-            hour_cycle,
-            time_zone_name,
-            date_style: date_style.clone(),
-            time_style: time_style.clone(),
-        };
-        if let Some(style) = date_style {
-            let (year, month, day, weekday) = match style.as_str() {
-                "full" => (
-                    Some(NumericStyle::Numeric),
-                    Some(MonthStyle::Long),
-                    Some(NumericStyle::Numeric),
-                    Some(WeekdayStyle::Long),
-                ),
-                "long" => (
-                    Some(NumericStyle::Numeric),
-                    Some(MonthStyle::Long),
-                    Some(NumericStyle::Numeric),
-                    None,
-                ),
-                "medium" => (
-                    Some(NumericStyle::Numeric),
-                    Some(MonthStyle::Short),
-                    Some(NumericStyle::Numeric),
-                    None,
-                ),
-                "short" => (
-                    Some(NumericStyle::TwoDigit),
-                    Some(MonthStyle::Numeric),
-                    Some(NumericStyle::Numeric),
-                    None,
-                ),
-                _ => return Err(self.range_error("Invalid dateStyle")),
-            };
-            result.year = year;
-            result.month = month;
-            result.day = day;
-            result.weekday = weekday;
-        }
-        if let Some(style) = time_style {
-            let (hour, minute, second, zone) = match style.as_str() {
-                "full" => (
-                    Some(NumericStyle::Numeric),
-                    Some(NumericStyle::TwoDigit),
-                    Some(NumericStyle::TwoDigit),
-                    Some(TimeZoneNameStyle::Long),
-                ),
-                "long" => (
-                    Some(NumericStyle::Numeric),
-                    Some(NumericStyle::TwoDigit),
-                    Some(NumericStyle::TwoDigit),
-                    Some(TimeZoneNameStyle::Short),
-                ),
-                "medium" => (
-                    Some(NumericStyle::Numeric),
-                    Some(NumericStyle::TwoDigit),
-                    Some(NumericStyle::TwoDigit),
-                    None,
-                ),
-                "short" => (
-                    Some(NumericStyle::Numeric),
-                    Some(NumericStyle::TwoDigit),
-                    None,
-                    None,
-                ),
-                _ => return Err(self.range_error("Invalid timeStyle")),
-            };
-            result.hour = hour;
-            result.minute = minute;
-            result.second = second;
-            result.time_zone_name = zone;
-        }
-        if result.year.is_none()
-            && result.month.is_none()
-            && result.day.is_none()
-            && result.weekday.is_none()
-            && result.hour.is_none()
-            && result.minute.is_none()
-            && result.second.is_none()
-            && result.time_zone_name.is_none()
-        {
-            result.year = Some(NumericStyle::Numeric);
-            result.month = Some(MonthStyle::Numeric);
-            result.day = Some(NumericStyle::Numeric);
-        }
-        Ok(result)
+            zone,
+            pattern: pattern.into(),
+            data,
+            date_style,
+            time_style,
+            requested_fields,
+            hour_symbol,
+        })
     }
 
     fn intl_plural_rules_options(
@@ -2918,44 +2947,61 @@ impl JsRuntime {
             }
             IntlValue::DateTimeFormat { options, .. } => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
-                set!("calendar", JsValue::String("gregory".into()));
+                set!("calendar", JsValue::String(options.calendar.into()));
                 set!(
                     "numberingSystem",
                     JsValue::String(options.numbering.clone().into())
                 );
-                set!("timeZone", JsValue::String("UTC".into()));
-                if let Some(year) = options.year {
-                    set!("year", JsValue::String(numeric_style_name(year).into()));
-                }
-                if let Some(month) = options.month {
-                    set!("month", JsValue::String(month_style_name(month).into()));
-                }
-                if let Some(day) = options.day {
-                    set!("day", JsValue::String(numeric_style_name(day).into()));
-                }
-                if let Some(weekday) = options.weekday {
+                set!(
+                    "timeZone",
+                    JsValue::String(
+                        options
+                            .zone
+                            .name()
+                            .expect("resolved IANA or offset timezone")
+                            .into()
+                    )
+                );
+                let fields = date_pattern::fields(&options.pattern);
+                if let Some(hour) = fields
+                    .iter()
+                    .find(|f| f.kind() == Some(DateFieldKind::Hour))
+                {
                     set!(
-                        "weekday",
-                        JsValue::String(weekday_style_name(weekday).into())
+                        "hourCycle",
+                        JsValue::String(date_format::hour_cycle(hour.symbol).into())
+                    );
+                    set!(
+                        "hour12",
+                        JsValue::Boolean(date_pattern::hour_family(hour.symbol))
                     );
                 }
-                if let Some(hour) = options.hour {
-                    set!("hour", JsValue::String(numeric_style_name(hour).into()));
-                }
-                if let Some(minute) = options.minute {
-                    set!("minute", JsValue::String(numeric_style_name(minute).into()));
-                }
-                if let Some(second) = options.second {
-                    set!("second", JsValue::String(numeric_style_name(second).into()));
-                }
-                if let Some(zone) = options.time_zone_name {
-                    set!(
-                        "timeZoneName",
-                        JsValue::String(match zone {
-                            TimeZoneNameStyle::Short => "short".into(),
-                            TimeZoneNameStyle::Long => "long".into(),
-                        }),
-                    );
+                if options.date_style.is_none() && options.time_style.is_none() {
+                    for kind in [
+                        DateFieldKind::Weekday,
+                        DateFieldKind::Era,
+                        DateFieldKind::Year,
+                        DateFieldKind::Month,
+                        DateFieldKind::Day,
+                        DateFieldKind::DayPeriod,
+                        DateFieldKind::Hour,
+                        DateFieldKind::Minute,
+                        DateFieldKind::Second,
+                        DateFieldKind::Fraction,
+                        DateFieldKind::Zone,
+                    ] {
+                        if let Some(field) = fields.iter().find(|field| field.kind() == Some(kind))
+                        {
+                            if kind == DateFieldKind::Fraction {
+                                set!(
+                                    "fractionalSecondDigits",
+                                    JsValue::Number(f64::from(field.width))
+                                );
+                            } else if let Some((name, value)) = date_format::field_style(*field) {
+                                set!(name, JsValue::String(value.into()));
+                            }
+                        }
+                    }
                 }
                 if let Some(style) = &options.date_style {
                     set!("dateStyle", JsValue::String(style.clone().into()));
@@ -2963,11 +3009,6 @@ impl JsRuntime {
                 if let Some(style) = &options.time_style {
                     set!("timeStyle", JsValue::String(style.clone().into()));
                 }
-                set!("hour12", JsValue::Boolean(options.hour12));
-                set!(
-                    "hourCycle",
-                    JsValue::String(options.hour_cycle.name().into()),
-                );
             }
             IntlValue::PluralRules(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
@@ -3117,6 +3158,33 @@ impl JsRuntime {
         Ok(JsValue::Object(function))
     }
 
+    fn intl_range_parts_array(
+        &mut self,
+        parts: Vec<number_range::RangePart>,
+    ) -> Result<JsValue, JsError> {
+        self.ensure_heap_capacity(parts.len().saturating_add(1))?;
+        self.with_transient_roots(&[], |runtime| {
+            let mut values = Vec::with_capacity(parts.len());
+            for (kind, value, source) in parts {
+                let object = runtime.realm.create_ordinary_object();
+                runtime.transient_roots.push(object);
+                for (key, text) in [
+                    ("type", kind),
+                    ("value", value),
+                    ("source", source.to_owned()),
+                ] {
+                    runtime.realm.set_property(
+                        object,
+                        key.to_owned(),
+                        JsValue::String(text.into()),
+                    );
+                }
+                values.push(JsValue::Object(object));
+            }
+            Ok(JsValue::Object(runtime.create_array_from_values(&values)?))
+        })
+    }
+
     fn intl_parts_array(&mut self, parts: Vec<(String, String)>) -> Result<JsValue, JsError> {
         let mut values = Vec::with_capacity(parts.len());
         for (kind, value) in parts {
@@ -3242,172 +3310,107 @@ impl JsRuntime {
         Ok(JsValue::Object(object))
     }
 
+    fn date_time_formattable(
+        &mut self,
+        dom: &mut Dom,
+        value: Option<&JsValue>,
+        default_now: bool,
+    ) -> Result<DateTimeFormattable, JsError> {
+        if default_now && matches!(value, None | Some(JsValue::Undefined)) {
+            return Ok(DateTimeFormattable::Number(Self::now_ms()));
+        }
+        if let Some(JsValue::Object(object)) = value
+            && let Some(value) = self.temporal_host(*object)
+            && !matches!(value, TemporalValue::Duration(_))
+        {
+            return Ok(DateTimeFormattable::Temporal(value));
+        }
+        Ok(DateTimeFormattable::Number(
+            self.intl_to_number(dom, value)?,
+        ))
+    }
+
+    /// `HandleDateTimeValue` derives a type-specific format and exact epoch
+    /// nanoseconds. Plain wall values intentionally ignore the timezone and
+    /// are never clipped to the legacy Date range.
+    fn date_time_format_record(
+        &mut self,
+        options: &DateTimeFormatOptions,
+        value: DateTimeFormattable,
+    ) -> Result<(DateTimeFormatOptions, DateTimeInput), JsError> {
+        let DateTimeFormattable::Temporal(temporal) = value else {
+            let DateTimeFormattable::Number(number) = value else {
+                unreachable!()
+            };
+            let input = DateTimeInput::legacy(number)
+                .ok_or_else(|| self.range_error("Invalid time value"))?;
+            return Ok((options.clone(), input));
+        };
+        let noon = IsoTime {
+            hour: 12,
+            ..MIDNIGHT
+        };
+        let (kind, epoch_nanos) = match temporal {
+            TemporalValue::Instant(nanos) => (TemporalFormatKind::Instant, nanos),
+            TemporalValue::PlainDate(date) => (
+                TemporalFormatKind::Date,
+                datetime_epoch_nanos(IsoDateTime {
+                    date: date.iso,
+                    time: noon,
+                }),
+            ),
+            TemporalValue::PlainDateTime(datetime) => (
+                TemporalFormatKind::DateTime,
+                datetime_epoch_nanos(datetime.iso()),
+            ),
+            TemporalValue::PlainTime(time) => (
+                TemporalFormatKind::Time,
+                datetime_epoch_nanos(IsoDateTime {
+                    date: IsoDate {
+                        year: 1970,
+                        month: 1,
+                        day: 1,
+                    },
+                    time,
+                }),
+            ),
+            TemporalValue::PlainYearMonth(date) => (
+                TemporalFormatKind::YearMonth,
+                datetime_epoch_nanos(IsoDateTime { date, time: noon }),
+            ),
+            TemporalValue::PlainMonthDay(date) => (
+                TemporalFormatKind::MonthDay,
+                datetime_epoch_nanos(IsoDateTime { date, time: noon }),
+            ),
+            _ => return Err(JsError::type_error("Unsupported Temporal format type")),
+        };
+        if let Some(calendar) = value.calendar() {
+            let iso_compatible = calendar == CalendarId::Iso
+                && matches!(
+                    kind,
+                    TemporalFormatKind::Date | TemporalFormatKind::DateTime
+                );
+            if calendar.name() != options.calendar && !iso_compatible {
+                return Err(self.range_error("Temporal and formatter calendars disagree"));
+            }
+        }
+        let options = date_format::temporal_options(options, kind)
+            .ok_or_else(|| JsError::type_error("No format fields overlap this Temporal type"))?;
+        Ok((
+            options,
+            DateTimeInput {
+                epoch_nanos,
+                is_plain: kind != TemporalFormatKind::Instant,
+            },
+        ))
+    }
+
     fn date_time_format_parts(
         &mut self,
         options: &DateTimeFormatOptions,
-        time: f64,
+        input: DateTimeInput,
     ) -> Result<Vec<(String, String)>, JsError> {
-        if !time.is_finite() {
-            return Err(self.range_error("Invalid time value"));
-        }
-        let (year, month, day, hour, minute, second, _, weekday) = JsRuntime::date_components(time);
-        let mut parts = Vec::new();
-        let mut has_date = false;
-        if let Some(style) = options.weekday {
-            let name = match style {
-                WeekdayStyle::Long => WEEKDAYS_LONG[weekday as usize],
-                WeekdayStyle::Short => WEEKDAYS_SHORT[weekday as usize],
-                WeekdayStyle::Narrow => WEEKDAYS_NARROW[weekday as usize],
-            };
-            parts.push(("weekday".to_owned(), name.to_owned()));
-            has_date = true;
-        }
-        if let Some(month_style) = options.month {
-            has_date = true;
-            let numeric_month = month + 1;
-            match month_style {
-                MonthStyle::Numeric | MonthStyle::TwoDigit => {
-                    let numeric_day_slash = options.weekday.is_none()
-                        && options.day.is_some()
-                        && options.year.is_some();
-                    if numeric_day_slash {
-                        parts.push((
-                            "month".to_owned(),
-                            format_month_number(numeric_month, month_style),
-                        ));
-                        parts.push(("literal".to_owned(), "/".to_owned()));
-                        if let Some(day_style) = options.day {
-                            parts.push(("day".to_owned(), format_day_number(day, day_style)));
-                        }
-                        parts.push(("literal".to_owned(), "/".to_owned()));
-                        if let Some(year_style) = options.year {
-                            parts.push(("year".to_owned(), format_year_number(year, year_style)));
-                        }
-                    } else {
-                        if options.weekday.is_some() {
-                            parts.push(("literal".to_owned(), ", ".to_owned()));
-                        }
-                        parts.push((
-                            "month".to_owned(),
-                            format_month_number(numeric_month, month_style),
-                        ));
-                        if let Some(day_style) = options.day {
-                            parts.push(("literal".to_owned(), "/".to_owned()));
-                            parts.push(("day".to_owned(), format_day_number(day, day_style)));
-                        }
-                        if let Some(year_style) = options.year {
-                            parts.push(("literal".to_owned(), "/".to_owned()));
-                            parts.push(("year".to_owned(), format_year_number(year, year_style)));
-                        }
-                    }
-                }
-                MonthStyle::Long | MonthStyle::Short | MonthStyle::Narrow => {
-                    if options.weekday.is_some() {
-                        parts.push(("literal".to_owned(), ", ".to_owned()));
-                    }
-                    let name = match month_style {
-                        MonthStyle::Long => MONTHS_LONG[month as usize],
-                        MonthStyle::Short => MONTHS_SHORT[month as usize],
-                        MonthStyle::Narrow => MONTHS_NARROW[month as usize],
-                        _ => unreachable!(),
-                    };
-                    parts.push(("month".to_owned(), name.to_owned()));
-                    if let Some(day_style) = options.day {
-                        parts.push(("literal".to_owned(), " ".to_owned()));
-                        parts.push(("day".to_owned(), format_day_number(day, day_style)));
-                    }
-                    if let Some(year_style) = options.year {
-                        parts.push(("literal".to_owned(), ", ".to_owned()));
-                        parts.push(("year".to_owned(), format_year_number(year, year_style)));
-                    }
-                }
-            }
-        } else {
-            if options.weekday.is_some() && (options.day.is_some() || options.year.is_some()) {
-                parts.push(("literal".to_owned(), ", ".to_owned()));
-            }
-            if let Some(day_style) = options.day {
-                has_date = true;
-                parts.push(("day".to_owned(), format_day_number(day, day_style)));
-            }
-            if let Some(year_style) = options.year {
-                has_date = true;
-                if options.day.is_some() {
-                    parts.push(("literal".to_owned(), ", ".to_owned()));
-                }
-                parts.push(("year".to_owned(), format_year_number(year, year_style)));
-            }
-        }
-        if has_date
-            && (options.hour.is_some() || options.minute.is_some() || options.second.is_some())
-        {
-            parts.push(("literal".to_owned(), " at ".to_owned()));
-        }
-        if let Some(hour_style) = options.hour {
-            let (display_hour, day_period) = match options.hour_cycle {
-                HourCycle::H11 => (hour % 12, Some(if hour < 12 { "AM" } else { "PM" })),
-                HourCycle::H12 => {
-                    let hour_portion = hour % 12;
-                    let hour_portion = if hour_portion == 0 { 12 } else { hour_portion };
-                    (hour_portion, Some(if hour < 12 { "AM" } else { "PM" }))
-                }
-                HourCycle::H23 => (hour, None),
-                HourCycle::H24 => (if hour == 0 { 24 } else { hour }, None),
-            };
-            parts.push(("hour".to_owned(), format_hour(display_hour, hour_style)));
-            if let Some(minute_style) = options.minute {
-                parts.push(("literal".to_owned(), ":".to_owned()));
-                parts.push(("minute".to_owned(), format_minute(minute, minute_style)));
-            }
-            if let Some(second_style) = options.second {
-                parts.push(("literal".to_owned(), ":".to_owned()));
-                parts.push(("second".to_owned(), format_minute(second, second_style)));
-            }
-            if let Some(period) = day_period {
-                parts.push(("literal".to_owned(), " ".to_owned()));
-                parts.push(("dayPeriod".to_owned(), period.to_owned()));
-            }
-        } else if options.minute.is_some() || options.second.is_some() {
-            if let Some(minute_style) = options.minute {
-                parts.push(("minute".to_owned(), format_minute(minute, minute_style)));
-            }
-            if let Some(second_style) = options.second {
-                if options.minute.is_some() {
-                    parts.push(("literal".to_owned(), ":".to_owned()));
-                }
-                parts.push(("second".to_owned(), format_minute(second, second_style)));
-            }
-        }
-        if let Some(zone) = options.time_zone_name {
-            if options.hour.is_some() || options.minute.is_some() || options.second.is_some() {
-                parts.push(("literal".to_owned(), " ".to_owned()));
-            }
-            parts.push((
-                "timeZoneName".to_owned(),
-                match zone {
-                    TimeZoneNameStyle::Short => "UTC".to_owned(),
-                    TimeZoneNameStyle::Long => "Coordinated Universal Time".to_owned(),
-                },
-            ));
-        }
-        if options.numbering != "latn" {
-            let digits: Vec<char> = unit_format::numbering_digits(&options.numbering)
-                .expect("resolved positional digits")
-                .chars()
-                .collect();
-            for (kind, value) in &mut parts {
-                if matches!(
-                    kind.as_str(),
-                    "year" | "month" | "day" | "hour" | "minute" | "second"
-                ) {
-                    *value = value
-                        .chars()
-                        .map(|ch| ch.to_digit(10).map_or(ch, |n| digits[n as usize]))
-                        .collect();
-                }
-            }
-        }
-        Ok(parts)
+        date_format::parts(options, input).ok_or_else(|| self.range_error("Invalid time value"))
     }
 }
 
@@ -3459,6 +3462,8 @@ impl Realm {
                         IntlOp::ListSupportedLocalesOf
                     } else if kind == IntlKind::Collator {
                         IntlOp::CollatorSupportedLocalesOf
+                    } else if kind == IntlKind::DateTimeFormat {
+                        IntlOp::DateSupportedLocalesOf
                     } else if kind == IntlKind::NumberFormat {
                         IntlOp::NumberSupportedLocalesOf
                     } else if kind == IntlKind::PluralRules {
@@ -3578,6 +3583,13 @@ impl Realm {
                     IntlOp::DateTimeFormatFormatToParts,
                     "formatToParts",
                     1,
+                );
+                self.install_intl_method(prototype, IntlOp::DateTimeFormatRange, "formatRange", 2);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::DateTimeFormatRangeToParts,
+                    "formatRangeToParts",
+                    2,
                 );
                 self.install_intl_method(
                     prototype,
@@ -3788,94 +3800,6 @@ fn frozen_data(value: JsValue) -> PropertyDescriptor {
         enumerable: false,
         configurable: false,
     }
-}
-
-const MONTHS_LONG: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const MONTHS_SHORT: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const MONTHS_NARROW: [&str; 12] = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
-const WEEKDAYS_LONG: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const WEEKDAYS_NARROW: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
-
-fn numeric_style_name(style: NumericStyle) -> &'static str {
-    match style {
-        NumericStyle::Numeric => "numeric",
-        NumericStyle::TwoDigit => "2-digit",
-    }
-}
-
-fn month_style_name(style: MonthStyle) -> &'static str {
-    match style {
-        MonthStyle::Numeric => "numeric",
-        MonthStyle::TwoDigit => "2-digit",
-        MonthStyle::Long => "long",
-        MonthStyle::Short => "short",
-        MonthStyle::Narrow => "narrow",
-    }
-}
-
-fn weekday_style_name(style: WeekdayStyle) -> &'static str {
-    match style {
-        WeekdayStyle::Long => "long",
-        WeekdayStyle::Short => "short",
-        WeekdayStyle::Narrow => "narrow",
-    }
-}
-
-fn format_month_number(month: i32, style: MonthStyle) -> String {
-    match style {
-        MonthStyle::Numeric => month.to_string(),
-        MonthStyle::TwoDigit => format!("{month:02}"),
-        _ => month.to_string(),
-    }
-}
-
-fn format_day_number(day: i32, style: NumericStyle) -> String {
-    match style {
-        NumericStyle::Numeric => day.to_string(),
-        NumericStyle::TwoDigit => format!("{day:02}"),
-    }
-}
-
-fn format_year_number(year: i32, style: NumericStyle) -> String {
-    match style {
-        NumericStyle::Numeric => year.to_string(),
-        NumericStyle::TwoDigit => format!("{:02}", year.rem_euclid(100)),
-    }
-}
-
-fn format_hour(hour: i32, style: NumericStyle) -> String {
-    match style {
-        NumericStyle::Numeric => hour.to_string(),
-        NumericStyle::TwoDigit => format!("{hour:02}"),
-    }
-}
-
-fn format_minute(minute: i32, _style: NumericStyle) -> String {
-    format!("{minute:02}")
 }
 
 fn currency_digits(code: &str) -> u8 {
@@ -4452,6 +4376,63 @@ mod tests {
         ok(&format!(
             "try {{ {source}; 'no error' }} catch (e) {{ e.name }}"
         ))
+    }
+
+    #[test]
+    fn date_time_format_actual_temporal_slots_and_wall_time() {
+        assert_eq!(
+            ok(r"
+            const d=Temporal.PlainDateTime.from('2026-03-08T02:00:00');
+            const same = new Intl.DateTimeFormat('en-US',{
+                dateStyle:'short',timeStyle:'short',timeZone:'America/Los_Angeles'
+            });
+            const utc = new Intl.DateTimeFormat('en-US',{
+                dateStyle:'short',timeStyle:'short',timeZone:'UTC'
+            });
+            const p = same.formatToParts(d);
+            [same.format(d)===utc.format(d),p.find(x=>x.type==='hour').value,
+            p.find(x=>x.type==='day').value].join('|')
+            "),
+            "true|2|8"
+        );
+        assert_eq!(
+            ok(r"
+            const min=new Temporal.PlainDate(-271821,4,19);
+            const fmt=new Intl.DateTimeFormat('en-US',{calendar:'iso8601',
+              year:'numeric',month:'numeric',day:'numeric',timeZone:'Pacific/Apia'});
+            const p=fmt.formatToParts(min);
+            p.some(x=>x.type==='year' && x.value.includes('271822'))+'|'+p.find(x=>x.type==='day').value
+            "),
+            "true|19"
+        );
+        assert_eq!(
+            error_name(
+                r"
+            const a=Temporal.PlainDateTime.from('1976-11-18T14:23:30');
+            const b=Temporal.PlainDateTime.from('2020-02-20T15:44:56').withCalendar('japanese');
+            new Intl.DateTimeFormat().formatRange(a,b)
+            "
+            ),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name(
+                r"
+            const a=Temporal.PlainDate.from('1976-11-18');
+            const b=Temporal.PlainDate.from('2020-02-20').withCalendar('japanese');
+            new Intl.DateTimeFormat().formatRangeToParts(a,b)
+            "
+            ),
+            "RangeError"
+        );
+        assert_eq!(
+            ok(r"
+            let n=0;const bad={valueOf(){n++;return NaN}};
+            try{new Intl.DateTimeFormat().formatRange(
+              Temporal.PlainDate.from('2020-01-01'),bad)}catch(e){n+'|'+e.name}
+            "),
+            "1|TypeError"
+        );
     }
 
     #[test]
@@ -5388,8 +5369,23 @@ mod tests {
 
     #[test]
     fn date_time_format_rejects_unknown_time_zones_and_invalid_dates() {
+        // A real IANA zone was unsupported before. Now verify its actual
+        // offsets, including daylight saving, in addition to rejecting truly
+        // unknown identifiers. Chrome and the bundled IANA data agree.
         assert_eq!(
-            error_name("new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York'})"),
+            ok(r"
+            const f=new Intl.DateTimeFormat('en-US',{
+                timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',
+                hourCycle:'h23',timeZoneName:'longOffset'
+            });
+            [f.resolvedOptions().timeZone,...[Date.UTC(2024,0,1,12),Date.UTC(2024,6,1,12)]
+              .map(d=>f.formatToParts(d).filter(x=>x.type==='hour'||x.type==='timeZoneName')
+                  .map(x=>x.value).join(':'))].join('|')
+            "),
+            "America/New_York|07:GMT-05:00|08:GMT-04:00"
+        );
+        assert_eq!(
+            error_name("new Intl.DateTimeFormat('en-US',{timeZone:'Mars/Olympus'})"),
             "RangeError"
         );
         assert_eq!(

@@ -64,7 +64,16 @@ impl JsRuntime {
                                 "non-ISO calendar is not supported by PlainYearMonth yet",
                             ));
                         }
-                        TemporalValue::PlainDateTime(datetime) => datetime.date,
+                        TemporalValue::PlainDateTime(datetime)
+                            if datetime.calendar == super::calendar::CalendarId::Iso =>
+                        {
+                            datetime.date
+                        }
+                        TemporalValue::PlainDateTime(_) => {
+                            return Err(self.range_error(
+                                "non-ISO calendar is not supported by PlainYearMonth yet",
+                            ));
+                        }
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
                         }
