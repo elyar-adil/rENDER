@@ -495,6 +495,17 @@ pub(super) fn mark_host(
 
 impl JsRuntime {
     pub(super) fn ensure_heap_capacity(&mut self, additional: usize) -> Result<(), JsError> {
+        self.ensure_heap_capacity_with_values(additional, &[])
+    }
+
+    /// An allocation may collect even when its would-be payload exists only
+    /// in a Rust local. Root that payload on the collection path, leaving the
+    /// normal non-collecting path free of per-value scans or root pushes.
+    pub(super) fn ensure_heap_capacity_with_values(
+        &mut self,
+        additional: usize,
+        values: &[JsValue],
+    ) -> Result<(), JsError> {
         let occupied = self.realm.object_count();
         let requested = occupied.saturating_add(additional);
         if requested <= self.gc_threshold_objects {
@@ -502,8 +513,19 @@ impl JsRuntime {
         }
         // Reclaim garbage before failing: script batches load many bundles
         // into one shared realm, and every earlier evaluation's dead objects
-        // would otherwise exhaust the heap permanently.
+        // would otherwise exhaust the heap permanently. The local payload
+        // becomes reachable from its newly allocated container immediately.
+        let mark = self.transient_roots.len();
+        self.transient_roots
+            .extend(values.iter().filter_map(|value| {
+                if let JsValue::Object(object) = value {
+                    Some(*object)
+                } else {
+                    None
+                }
+            }));
         self.collect_garbage_and_update_threshold();
+        self.transient_roots.truncate(mark);
         if self.realm.object_count().saturating_add(additional) > self.limits.max_heap_objects {
             return Err(JsError::resource("JavaScript object heap limit exceeded"));
         }
@@ -1292,6 +1314,70 @@ mod tests {
                 "{expression}"
             );
         }
+    }
+
+    #[test]
+    fn rust_local_array_payload_is_rooted_during_capacity_collection() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let child = runtime.realm.create_ordinary_object();
+        assert!(
+            runtime
+                .realm
+                .set_property_str(child, "n", JsValue::Number(42.0))
+        );
+        let owner = runtime.realm.create_ordinary_object();
+        assert!(
+            runtime
+                .realm
+                .set_property_str(owner, "child", JsValue::Object(child))
+        );
+        let garbage = runtime.realm.create_ordinary_object();
+        runtime.gc_threshold_objects = runtime.realm.object_count();
+        let baseline_roots = runtime.transient_roots.len();
+        let array = runtime
+            .create_array_from_values(&[JsValue::Object(owner), JsValue::Null])
+            .unwrap();
+        assert_eq!(
+            runtime.realm.get_property(array, "0"),
+            Some(JsValue::Object(owner))
+        );
+        assert_eq!(
+            runtime.realm.get_property(owner, "child"),
+            Some(JsValue::Object(child))
+        );
+        assert_eq!(
+            runtime.realm.get_property(child, "n"),
+            Some(JsValue::Number(42.0))
+        );
+        assert!(runtime.realm.object(garbage).is_none());
+        assert_eq!(runtime.transient_roots.len(), baseline_roots);
+    }
+
+    #[test]
+    fn intl_array_parts_retain_each_object_across_in_turn_collections() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime.gc_threshold_objects = runtime.realm.object_count();
+        let baseline_roots = runtime.transient_roots.len();
+        let result = runtime.execute(&mut dom, r"
+            const f = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'});
+            const d = new Intl.DateTimeFormat('en-US', {timeZone:'UTC', year:'numeric', month:'numeric', day:'numeric'});
+            const s = new Intl.Segmenter('en-US', {granularity:'word'}).segment('one two');
+            var ok = true;
+            for (let i=0; i<4000; i++) {
+                const p=f.formatToParts(12.34), date=d.formatToParts(0), words=s.toArray();
+                if(p.length!==4 || p[0].type!=='currency' || p[0].value!=='$' ||
+                    p[1].value!=='12' || p[2].value!=='.' || p[3].value!=='34' ||
+                    date.find(x=>x.type==='year').value!=='1970' ||
+                    words.length!==3 || words[0].segment!=='one' || words[2].index!==4) {
+                    ok=false; break;
+                }
+            }
+            ok
+        ").expect("formatted payload objects must survive real, enabled GC");
+        assert_eq!(result.value, JsValue::Boolean(true));
+        assert_eq!(runtime.transient_roots.len(), baseline_roots);
     }
 
     #[test]

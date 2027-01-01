@@ -138,6 +138,28 @@ fn round_and_total_respect_the_unit_and_the_rounding_mode() {
 }
 
 #[test]
+fn duration_total_counts_actual_calendar_intervals() {
+    assert_eq!(
+        ok(
+            "new Temporal.PlainDate(2019,1,1).until(new Temporal.PlainDate(2020,7,2)).total({unit:'years',relativeTo:'2019-01-01'})"
+        ),
+        "1.5"
+    );
+    assert_eq!(
+        ok("new Temporal.Duration(0,0,0,45).total({unit:'months',relativeTo:'2019-01-01'})"),
+        "1.5"
+    );
+    assert_eq!(
+        ok("new Temporal.Duration(0,0,0,-45).total({unit:'months',relativeTo:'2019-03-15'})"),
+        "-1.5483870967741935"
+    );
+    assert_eq!(
+        ok("new Temporal.Duration(0,0,0,0,1080).total({unit:'months',relativeTo:'2019-01-01'})"),
+        "1.5"
+    );
+}
+
+#[test]
 fn instant_converts_epoch_units_and_formats_utc_text() {
     assert_eq!(
         ok(

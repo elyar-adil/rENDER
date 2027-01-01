@@ -3278,6 +3278,9 @@ impl JsRuntime {
     }
 
     fn intl_parts_array(&mut self, parts: Vec<(String, String)>) -> Result<JsValue, JsError> {
+        // All part allocation and property writes below are infallible realm
+        // operations, so no collection occurs until the array is allocated.
+        self.ensure_heap_capacity(parts.len().saturating_add(1))?;
         let mut values = Vec::with_capacity(parts.len());
         for (kind, value) in parts {
             let object = self.realm.create_ordinary_object();
@@ -3366,6 +3369,7 @@ impl JsRuntime {
             IntlValue::Segments { input, entries } => (input, entries),
             _ => return Err(JsError::type_error("Illegal invocation")),
         };
+        self.ensure_heap_capacity(entries.len().saturating_add(1))?;
         let mut values = Vec::with_capacity(entries.len());
         for entry in entries.iter() {
             let object = self.intl_segment_data(&input, entry);
