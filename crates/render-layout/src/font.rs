@@ -107,7 +107,7 @@ impl Default for FontSynthesis {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FontRequest<'a> {
     /// The `font-family` list. An element that declared none arrives here with
-    /// the user agent's initial value, which is `system-ui`; see
+    /// the user agent's initial value, which is `serif`; see
     /// [`FontRequest::initial`].
     pub family: &'a str,
     /// §2.2: 1 to 1000, already resolved from `bolder`/`lighter` against the
@@ -126,11 +126,12 @@ impl Default for FontRequest<'_> {
 impl<'a> FontRequest<'a> {
     /// The name of the generic family this engine's initial `font-family` is.
     ///
-    /// §2.1 leaves the initial value user-agent defined. `system-ui` is what
-    /// every shipping engine uses, and it is the only choice that keeps the
-    /// reference path and a real platform agreeing about what "no declaration"
-    /// looks like.
-    pub const INITIAL_FAMILY: &'a str = "system-ui";
+    /// CSS Fonts §2.1 leaves the initial value user-agent defined. Ordinary
+    /// HTML documents traditionally start with the browser's standard serif
+    /// family; interface surfaces that want the native UI font explicitly
+    /// request `system-ui`. Keep CSS computation and real font fallback on
+    /// this same standard family.
+    pub const INITIAL_FAMILY: &'a str = "serif";
 
     /// The request an element that declares nothing makes: the user agent's
     /// initial family, weight 400 (§2.2) and `normal` style (§2.4).
@@ -736,6 +737,10 @@ mod tests {
     fn an_undeclared_family_is_this_engines_initial_value() {
         assert_eq!(
             family_entries(&FontRequest::initial()).collect::<Vec<_>>(),
+            vec![FamilyName::Generic(GenericFamily::Serif)]
+        );
+        assert_eq!(
+            family_entries(&FontRequest::of_family("system-ui")).collect::<Vec<_>>(),
             vec![FamilyName::Generic(GenericFamily::SystemUi)]
         );
     }

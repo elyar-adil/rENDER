@@ -1497,11 +1497,10 @@ impl<'a> Solver<'a> {
             }
         };
         let metrics = self.text_measurer.measure("", style.style);
-        let half_leading = (style.style.line_height - (metrics.ascent + metrics.descent)) / 2.0;
-        LineStrut {
-            ascent: half_leading + metrics.ascent,
-            descent: half_leading + metrics.descent,
-        }
+        let (ascent, descent) = self
+            .text_measurer
+            .line_box_metrics(style.style.line_height, metrics);
+        LineStrut { ascent, descent }
     }
 
     /// CSS 2.1 §10.8.1: align every inline-level box on one line and return
@@ -2825,7 +2824,8 @@ impl<'a> Solver<'a> {
                 .and_then(|node| node.style_source);
             return self
                 .contained_intrinsic_size(style.as_ref(), source, true)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + self.intrinsic_classic_width(node_id);
         }
         let preferred = self.atomic_inline_intrinsic_width(node_id);
         let preferred_minimum = self.atomic_inline_min_content_width(node_id);
@@ -2966,7 +2966,8 @@ impl<'a> Solver<'a> {
                 .cloned();
             return self
                 .contained_intrinsic_size(style.as_ref(), node.style_source, true)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + self.intrinsic_classic_width(node_id);
         }
         if let FormattingNodeKind::Text(text) = &node.kind {
             let style = self.inline_text_style(node.style_source);
@@ -3089,7 +3090,8 @@ impl<'a> Solver<'a> {
                 .cloned();
             return self
                 .contained_intrinsic_size(style.as_ref(), node.style_source, true)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + self.intrinsic_classic_width(node_id);
         }
         if let FormattingNodeKind::Text(text) = &node.kind {
             let style = self.inline_text_style(node.style_source);
@@ -3469,7 +3471,7 @@ impl<'a> Solver<'a> {
                 // had no contents, while a specified width keeps its own used
                 // size plus the padding, border, and margin below.
                 if let Some(size) = contained {
-                    return size;
+                    return size + self.intrinsic_classic_width(node_id);
                 }
                 if let Some(width) = self.grid_intrinsic_width(node_id, minimum) {
                     return width;
@@ -3582,9 +3584,9 @@ impl<'a> Solver<'a> {
         // taller than its font sits too high and is clipped by an ancestor's
         // `overflow:hidden` edge (the hot-search row is 23px tall around a
         // 13px font).
-        let half_leading =
-            (run.typography.style.line_height - (metrics.ascent + metrics.descent)) / 2.0;
-        let baseline_offset = half_leading + metrics.ascent;
+        let (baseline_offset, _) = self
+            .text_measurer
+            .line_box_metrics(run.typography.style.line_height, metrics);
         if let Some(fragment) = self.allocate_fragment(
             run.formatting_node,
             run.source,

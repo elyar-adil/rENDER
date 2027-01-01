@@ -2186,7 +2186,12 @@ impl Solver<'_> {
                 if let Some(size) =
                     self.contained_intrinsic_size(style.as_ref(), source, horizontal)
                 {
-                    return size;
+                    return size
+                        + if horizontal {
+                            self.intrinsic_classic_width(node)
+                        } else {
+                            0.0
+                        };
                 }
             }
         }

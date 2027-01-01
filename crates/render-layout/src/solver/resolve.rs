@@ -647,7 +647,7 @@ impl Solver<'_> {
             .get(node)
             .and_then(|entry| entry.style_source);
         if let Some(size) = self.contained_intrinsic_size(style, source, true) {
-            return size;
+            return size + self.intrinsic_classic_width(node);
         }
         let minimum = matches!(keyword, Size::MinContent);
         let Some(entry) = self.formatting.get(node) else {

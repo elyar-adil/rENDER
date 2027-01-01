@@ -248,17 +248,21 @@ pub(super) fn scrollbar_rules(
 
 /// Intrinsic widths contain unavoidable classic vertical scrollbar strips.
 /// Unlike explicit used widths, intrinsic contributions need enough nominal
-/// width for the content *and* the gutter. Ordinary auto scrollbars do not
-/// create a cyclic width contribution. Vertical writing-mode and overlay
-/// policy remain governed by the physical rules above.
+/// width for the content *and* the gutter. An ordinary auto scrollbar only
+/// contributes once a prior complete layout pass observed vertical overflow.
+/// The subsequent solver pass rebuilds all intrinsic caches and can expand
+/// shrink-to-fit ancestors without assuming a cyclic gutter up front.
+/// Vertical writing-mode and overlay remain governed by the physical rules.
 pub(super) fn intrinsic_scrollbar_width(
     style: Option<&ComputedStyle>,
     metrics: crate::solver::ScrollbarMetrics,
+    solved_vertical_auto: bool,
 ) -> f32 {
     let Some(rules) = scrollbar_rules(style, metrics) else {
         return 0.0;
     };
     if rules.y == Overflow::Scroll
+        || (rules.y == Overflow::Auto && solved_vertical_auto)
         || (rules.stable && matches!(rules.y, Overflow::Auto | Overflow::Hidden))
     {
         rules.thickness * if rules.mirrored { 2.0 } else { 1.0 }
@@ -423,7 +427,9 @@ impl Solver<'_> {
         let style = entry
             .style_source
             .and_then(|source| self.styles.get(&source));
-        let width = intrinsic_scrollbar_width(style, self.options.scrollbar_metrics);
+        let solved_vertical_auto = self.solved_scrollbars.get(&node).is_some_and(|axes| axes.y);
+        let width =
+            intrinsic_scrollbar_width(style, self.options.scrollbar_metrics, solved_vertical_auto);
         if width <= 0.0
             || self.overflow_is_propagated(source)
             || self.replaced_size(Some(source), None, None).is_some()

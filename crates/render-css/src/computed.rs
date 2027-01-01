@@ -108,7 +108,7 @@ impl PropertyRegistry {
             ("accent-color", "auto"),
             ("scrollbar-color", "auto"),
             ("direction", "ltr"),
-            ("font-family", "system-ui"),
+            ("font-family", "serif"),
             ("font-size", "medium"),
             ("font-style", "normal"),
             ("font-weight", "normal"),
@@ -5125,7 +5125,7 @@ mod tests {
     }
 
     /// CSS Fonts 4 §2.2 lists `font-family` as inherited. Without it in the
-    /// registry every nested element fell back to `system-ui`, so a parent's
+    /// registry every nested element fell back to the UA default, so a parent's
     /// family stopped at its direct text and icon fonts or webfonts vanished
     /// inside ordinary `<span>`/`<b>` wrappers.
     #[test]
@@ -5153,6 +5153,38 @@ mod tests {
             !child.specified("font-family"),
             "the child inherited the value; it did not author one"
         );
+    }
+
+    #[test]
+    fn ordinary_html_uses_standard_serif_and_explicit_ui_family_stays_explicit() {
+        let output = parse_document(
+            "<!doctype html><p id='standard'>text</p><div id='ui'><span id='nested'>UI</span></div><div id='initial' style='font-family:initial'>reset</div>",
+        );
+        let sheet = parse_stylesheet("#ui { font-family: system-ui }");
+        let registry = PropertyRegistry::standard_baseline();
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &registry,
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        for (selector, expected) in [
+            ("#standard", "serif"),
+            ("#ui", "system-ui"),
+            ("#nested", "system-ui"),
+            ("#initial", "serif"),
+        ] {
+            assert_eq!(
+                styles[&target_id(&output.dom, selector)]
+                    .get("font-family")
+                    .map(super::ComputedValue::css_text),
+                Some(expected)
+            );
+        }
     }
 
     /// Inheritance crosses every level through the shared inherited layer, and

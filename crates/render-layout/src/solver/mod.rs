@@ -200,6 +200,17 @@ pub trait TextMeasurer: Sync {
         font_size * 1.2
     }
 
+    /// The ascent/descent of an inline's used line-height (including leading).
+    /// Real platform font backends may quantize these to their text layout
+    /// grid; the deterministic reference measurer keeps fractional CSS pixels.
+    fn line_box_metrics(&self, line_height: f32, metrics: TextMeasure) -> (f32, f32) {
+        let half_leading = (line_height - (metrics.ascent + metrics.descent)) / 2.0;
+        (
+            half_leading + metrics.ascent,
+            half_leading + metrics.descent,
+        )
+    }
+
     /// The face's x-height in CSS pixels, used by `vertical-align: middle`
     /// (CSS 2.1 §10.8.1) to place a box's midpoint half an x-height above the
     /// parent's baseline.

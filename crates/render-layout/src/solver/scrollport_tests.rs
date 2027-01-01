@@ -1324,3 +1324,111 @@ fn classic_intrinsic_gutter_preserves_width_across_formatting_contexts() {
         }
     }
 }
+
+#[test]
+fn classic_intrinsic_gutter_survives_size_containment() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    for display in ["inline-block", "inline-flex", "inline-grid"] {
+        for fallback in [0, 40] {
+            for width in ["auto", "max-content", "min-content", "80px"] {
+                for gutter in ["auto", "stable both-edges"] {
+                    let (parsed, _, layout) = pipeline_with_options(
+                        "<!doctype html><body><div id=p><span id=child>FAIL</span></div></body>",
+                        &format!(
+                            "{RESET} #p{{display:{display};contain:size;contain-intrinsic-size:{fallback}px;width:{width};border:5px solid black;overflow:scroll;scrollbar-gutter:{gutter}}}"
+                        ),
+                        LayoutOptions {
+                            viewport: PhysicalSize {
+                                width: 400.,
+                                height: 300.,
+                            },
+                            scrollbar_metrics: ScrollbarMetrics {
+                                normal: 15.,
+                                thin: 10.,
+                            },
+                            ..LayoutOptions::default()
+                        },
+                    );
+                    let expected = if width == "80px" {
+                        90.
+                    } else {
+                        10. + f32::from(u16::try_from(fallback).unwrap())
+                            + if gutter == "auto" { 15. } else { 30. }
+                    };
+                    let actual = fragment(&layout, find(&parsed.dom, "#p")).rect.size.width;
+                    assert!(
+                        near(actual, expected),
+                        "{display} {width} {fallback} {gutter}: got {actual} expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn observed_auto_vertical_scrollbar_contributes_to_intrinsic_ancestors() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // Independent Chromium Linux geometry: no contribution for a fitting
+    // auto child, 15px for a genuinely overflowing auto or forced scroll
+    // child, and no enlargement of explicit 70px widths.
+    for (placement, parent, nested) in [
+        ("display:inline-block", "", false),
+        ("float:left", "", false),
+        ("position:absolute", "", false),
+        ("position:absolute", "", true),
+        ("flex:0 0 auto", "display:flex;align-items:start", false),
+        ("display:inline-grid", "", false),
+    ] {
+        for child_height in [20, 79, 80] {
+            for overflow in ["auto", "scroll", "hidden"] {
+                for width in ["auto", "max-content", "min-content", "70px"] {
+                    let (html, rules) = if nested {
+                        (
+                            "<!doctype html><body><div id=parent><div id=p><div id=scroll><div id=child></div></div></div></div></body>",
+                            format!(
+                                "#p{{{placement};width:{width}}} #scroll{{overflow-x:auto;overflow-y:{overflow};height:79px}}"
+                            ),
+                        )
+                    } else {
+                        (
+                            "<!doctype html><body><div id=parent><div id=p><div id=child></div></div></body>",
+                            format!(
+                                "#p{{{placement};width:{width};overflow-x:auto;overflow-y:{overflow};height:79px}}"
+                            ),
+                        )
+                    };
+                    let (parsed, _, layout) = pipeline_with_options(
+                        html,
+                        &format!(
+                            "{RESET} #parent{{position:relative;width:400px;height:100px;{parent}}} {rules} #child{{width:10px;height:{child_height}px}}"
+                        ),
+                        LayoutOptions {
+                            viewport: PhysicalSize {
+                                width: 400.,
+                                height: 320.,
+                            },
+                            scrollbar_metrics: ScrollbarMetrics {
+                                normal: 15.,
+                                thin: 10.,
+                            },
+                            ..LayoutOptions::default()
+                        },
+                    );
+                    let expected = if width == "70px" {
+                        70.
+                    } else if overflow == "scroll" || (overflow == "auto" && child_height > 79) {
+                        25.
+                    } else {
+                        10.
+                    };
+                    let actual = fragment(&layout, find(&parsed.dom, "#p")).rect.size.width;
+                    assert!(
+                        near(actual, expected),
+                        "{placement} nested={nested} {overflow} child={child_height} width={width}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+}

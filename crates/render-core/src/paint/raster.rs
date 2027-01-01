@@ -3330,6 +3330,17 @@ impl RectCellClip {
         if inside { 1.0 } else { 0.0 }
     }
 
+    /// Glyph masks quantize their origin to the nearest physical pixel.
+    /// Test the same pixel centre against a rectangular clip so a mask
+    /// starting at a fractional top or left edge is not clipped one row
+    /// or column later than its raster origin.
+    fn glyph_coverage(self, x: u32, y: u32) -> f32 {
+        let x = u32_to_f32(x) + 0.5;
+        let y = u32_to_f32(y) + 0.5;
+        let inside = x >= self.left && x < self.right && y >= self.top && y < self.bottom;
+        if inside { 1.0 } else { 0.0 }
+    }
+
     /// Whether the pixel cell is wholly inside, wholly outside, or straddling
     /// the rectangle. A mixed clip can answer interior and exterior cells
     /// without sampling.
@@ -4980,6 +4991,50 @@ fn solid_fill_bounds(
     Some(((left, right, top, bottom), rect_clip))
 }
 
+/// Solid fills retain their usual pixel-snapped rectangular interior. At a
+/// partially covered shaped clip, however, the primitive and clip must share
+/// the same covered subpixel samples; filling the entire rounded clip cell
+/// can paint where the two shapes never intersect.
+fn solid_clip_coverage(
+    rect: PhysicalRect,
+    clip: Option<&ClipRegion>,
+    rect_clip: Option<RectCellClip>,
+    x: u32,
+    y: u32,
+) -> f32 {
+    let coverage = pixel_coverage(clip, rect_clip, x, y);
+    let Some(clip) = clip else { return coverage };
+    if coverage <= 0.0 || coverage >= 1.0 || cell_inside_inset(rect, 0.0, x, y) {
+        return coverage;
+    }
+    let mut samples = 0;
+    for dy in CELL_SAMPLES {
+        for dx in CELL_SAMPLES {
+            let point = PhysicalPoint {
+                x: u32_to_f32(x) + dx,
+                y: u32_to_f32(y) + dy,
+            };
+            if point.x >= rect.origin.x
+                && point.x < rect.right()
+                && point.y >= rect.origin.y
+                && point.y < rect.bottom()
+                && clip.shapes[..clip.shape_count]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, shape)| match *shape {
+                        ClipShape::RoundedRect { rect, .. } => {
+                            point_in_normalized_rounded_rect(rect, clip.normalized_radii[i], point)
+                        }
+                        _ => clip_shape_contains(*shape, point),
+                    })
+            {
+                samples += 1;
+            }
+        }
+    }
+    u32_to_f32(samples) / 16.0
+}
+
 fn fill_rect(
     surface: &mut Surface,
     rect: PhysicalRect,
@@ -5039,7 +5094,7 @@ fn fill_rect(
         };
         for (start, end) in [(left, first_end), (second_start, right)] {
             for x in start..end {
-                let coverage = pixel_coverage(clip, rect_clip, x, y);
+                let coverage = solid_clip_coverage(rect, clip, rect_clip, x, y);
                 if coverage <= 0.0 {
                     continue;
                 }
@@ -5950,7 +6005,10 @@ fn paint_glyph(
             else {
                 continue;
             };
-            let clip_alpha = pixel_coverage(clip, rect_clip, target_x, target_y);
+            let clip_alpha = rect_clip.map_or_else(
+                || pixel_coverage(clip, None, target_x, target_y),
+                |rect| rect.glyph_coverage(target_x, target_y),
+            );
             if clip_alpha <= 0.0 {
                 continue;
             }
@@ -11558,5 +11616,74 @@ mod scaled_image_lifetime_tests {
         );
         let new = scaled_image_surface(&replacement, bounds, 160, 120).unwrap();
         assert_eq!(new.pixel(0, 0), Some(Color::rgb(180, 26, 31)));
+    }
+}
+
+#[cfg(test)]
+mod fractional_solid_clip_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_tangent_solid_edges_only_cover_shared_samples() {
+        let circle = PhysicalRect::new(8.0, 50.398_438, 100.0, 100.0);
+        let radius = CornerRadii {
+            top_left: 50.0,
+            top_right: 50.0,
+            bottom_left: 50.0,
+            bottom_right: 50.0,
+        };
+        let clip = translated_clip_region(
+            ClipShape::RoundedRect {
+                rect: circle,
+                radii: radius,
+            },
+            PhysicalPoint { x: 0.0, y: 0.0 },
+        );
+        for x in [21, 94] {
+            let tangent =
+                PhysicalRect::new(if x == 21 { 4.0 } else { 94.0 }, 47.398_438, 18.0, 18.0);
+            assert!(pixel_coverage(Some(&clip), None, x, 65) > 0.0);
+            assert!(solid_clip_coverage(tangent, Some(&clip), None, x, 65) <= 0.0);
+            let overlap = PhysicalRect::new(tangent.origin.x, tangent.origin.y, 18.0, 19.0);
+            assert!(solid_clip_coverage(overlap, Some(&clip), None, x, 65) > 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod fractional_glyph_clip_tests {
+    use super::*;
+
+    #[test]
+    fn rectangular_clip_matches_nearest_pixel_glyph_mask_origin() {
+        let mask = GlyphMask {
+            width: 4,
+            height: 4,
+            left: 0,
+            top: 0,
+            coverage: vec![255; 16],
+        };
+        for (origin, first) in [(1.398_437_5, 1), (1.625, 2)] {
+            let clip = ClipRegion::rect(PhysicalRect::new(origin, origin, 2.0, 2.0));
+            let mut surface = Surface::new(4, 4, Color::WHITE);
+            assert!(paint_glyph(
+                &mut surface,
+                &mask,
+                PhysicalPoint { x: 0.0, y: 0.0 },
+                Color::BLACK,
+                Some(&clip),
+                None,
+            ));
+            for y in 0..4 {
+                for x in 0..4 {
+                    let inside = (first..first + 2).contains(&x) && (first..first + 2).contains(&y);
+                    assert_eq!(
+                        surface.pixel(x, y),
+                        Some(if inside { Color::BLACK } else { Color::WHITE }),
+                        "fractional clip {origin}: pixel {x},{y}",
+                    );
+                }
+            }
+        }
     }
 }

@@ -257,9 +257,9 @@ struct FaceSource {
 ///
 /// `sans-serif`, `serif` and `monospace` resolve to the first family that claims
 /// them, which on every platform here is the platform's own default for that
-/// category. `system-ui` resolves to the platform's user interface font, which is
-/// §2.1.5's whole description of it and is also this engine's initial
-/// `font-family` (`FontRequest::INITIAL_FAMILY`).
+/// category. `system-ui` resolves to the platform's user interface font.
+/// The initial HTML document family (`FontRequest::INITIAL_FAMILY`) instead
+/// names the traditional standard serif; internal UI explicitly uses `system-ui`.
 const PLATFORM_FACES: &[FaceSource] = &[
     // ---- Windows ----------------------------------------------------------
     // Segoe UI is the Windows user interface font, so it is what `system-ui`,
@@ -470,7 +470,10 @@ const PLATFORM_FACES: &[FaceSource] = &[
         family: "Times New Roman",
         aliases: &["times new roman", "times", "liberation serif"],
         generics: &[GenericFamily::Serif, GenericFamily::UiSerif],
-        files: &["timesbi.ttf"],
+        files: &[
+            "timesbi.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+        ],
         collection_index: 0,
         weight: 700,
         style: FontStyle::Italic,
@@ -729,6 +732,45 @@ const PLATFORM_FACES: &[FaceSource] = &[
         local_names: &["Liberation Serif", "LiberationSerif"],
     },
     FaceSource {
+        family: "Liberation Serif",
+        aliases: &["liberation serif", "times new roman", "times"],
+        generics: &[GenericFamily::Serif],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        ],
+        collection_index: 0,
+        weight: 700,
+        style: FontStyle::Normal,
+        local_names: &["Liberation Serif Bold", "LiberationSerif-Bold"],
+    },
+    FaceSource {
+        family: "Liberation Serif",
+        aliases: &["liberation serif", "times new roman", "times"],
+        generics: &[GenericFamily::Serif],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSerif-Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+        ],
+        collection_index: 0,
+        weight: 400,
+        style: FontStyle::Italic,
+        local_names: &["Liberation Serif Italic", "LiberationSerif-Italic"],
+    },
+    FaceSource {
+        family: "Liberation Serif",
+        aliases: &["liberation serif", "times new roman", "times"],
+        generics: &[GenericFamily::Serif],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSerif-BoldItalic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+        ],
+        collection_index: 0,
+        weight: 700,
+        style: FontStyle::Italic,
+        local_names: &["Liberation Serif Bold Italic", "LiberationSerif-BoldItalic"],
+    },
+    FaceSource {
         family: "Liberation Mono",
         aliases: &["liberation mono", "courier new", "courier"],
         generics: &[GenericFamily::Monospace],
@@ -801,8 +843,12 @@ const PLATFORM_FACES: &[FaceSource] = &[
 /// The families installed font fallback visits, in order, as indices into
 /// [`PLATFORM_FAMILIES`] grouped by family. §5.2 leaves the choice to the user
 /// agent, and the order here is the order the files appear in the table: the
-/// platform's primary text face first, then its symbol and CJK faces.
+/// platform's standard serif first, then its UI, symbol and CJK faces.
+/// If the requested family is unavailable, use the same standard face as
+/// an undeclared family; when available it is tried before broader font fallback.
 const FALLBACK_FAMILIES: &[&str] = &[
+    "Times New Roman",
+    "Liberation Serif",
     "Segoe UI",
     "Arial",
     "Segoe UI Symbol",
@@ -1772,8 +1818,28 @@ fn line_metrics(font: &RasterFace, font_size: f32) -> (f32, f32) {
             let face = NominalFace::Proportional;
             (face.ascent_em() * font_size, face.descent_em() * font_size)
         },
-        |lines| (lines.ascent, -lines.descent),
+        |lines| platform_line_ascent_descent(lines.ascent, -lines.descent),
     )
+}
+
+/// Linux installed-face metrics use integral CSS-pixel ascent and descent
+/// independently. Rounding the combined line size misses some sizes where
+/// the two components round in the same direction. Other platforms keep
+/// their existing fractional metrics until independently verified.
+fn platform_line_ascent_descent(ascent: f32, descent: f32) -> (f32, f32) {
+    if cfg!(target_os = "linux") {
+        (ascent.round(), descent.round())
+    } else {
+        (ascent, descent)
+    }
+}
+
+fn platform_line_height(ascent: f32, descent: f32, gap: f32, unrounded: f32) -> f32 {
+    if cfg!(target_os = "linux") {
+        ascent.round() + descent.round() + gap.round()
+    } else {
+        unrounded
+    }
 }
 
 impl TextMeasurer for SystemFontBackend {
@@ -1788,8 +1854,21 @@ impl TextMeasurer for SystemFontBackend {
         self.face_for(&instance, ' ')
             .and_then(|(face, _, _)| face.horizontal_line_metrics(font_size))
             .map_or(font_size * 1.2, |metrics| {
-                metrics.new_line_size.max(font_size * 0.5)
+                platform_line_height(
+                    metrics.ascent,
+                    -metrics.descent,
+                    metrics.line_gap,
+                    metrics.new_line_size,
+                )
+                .max(font_size * 0.5)
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn line_box_metrics(&self, line_height: f32, metrics: TextMeasure) -> (f32, f32) {
+        let (ascent, descent) = platform_line_ascent_descent(metrics.ascent, metrics.descent);
+        let baseline = ascent + ((line_height - ascent - descent) / 2.0).floor();
+        (baseline, line_height - baseline)
     }
 
     fn x_height(&self, font_size: f32, font: &FontRequest<'_>) -> f32 {
@@ -2315,6 +2394,127 @@ mod tests {
         coverage.iter().map(|value| u32::from(*value)).sum()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_integral_metrics_round_each_component_and_floor_half_leading() {
+        use super::{platform_line_ascent_descent, platform_line_height};
+        use render_core::layout::TextMeasure;
+
+        // The hhea components are representative of installed Liberation
+        // Serif 16 px. Rounding the combined value or the final baseline
+        // would put descender ink a pixel below Chromium Linux's baseline.
+        let ascent = 1825.0_f32 * 16.0 / 2048.0;
+        let descent = 443.0_f32 * 16.0 / 2048.0;
+        let gap = 87.0_f32 * 16.0 / 2048.0;
+        let (a, d) = platform_line_ascent_descent(ascent, descent);
+        assert_eq!(
+            (a.to_bits(), d.to_bits()),
+            (14.0_f32.to_bits(), 3.0_f32.to_bits())
+        );
+        let height = platform_line_height(ascent, descent, gap, ascent + descent + gap);
+        assert_eq!(height.to_bits(), 18.0_f32.to_bits());
+        let backend = SystemFontBackend::load().expect("system fonts load");
+        let metrics = TextMeasure {
+            advance: 0.0,
+            ascent: a,
+            descent: d,
+        };
+        for (line_height, expected) in [
+            (18.0_f32, 14.0_f32),
+            (18.398_438, 14.0),
+            (12.0, 11.0),
+            (32.0, 21.0),
+        ] {
+            let (baseline, remaining) = backend.line_box_metrics(line_height, metrics);
+            assert_eq!(baseline.to_bits(), expected.to_bits());
+            assert_eq!((baseline + remaining).to_bits(), line_height.to_bits());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn actual_document_uses_rounded_platform_line_height_and_baseline() {
+        use render_core::document::{Document, DocumentBackends, DocumentRenderOptions};
+        use render_core::layout::{FragmentKind, LayoutOptions, PhysicalSize};
+        use std::fmt::Write as _;
+
+        let backend = SystemFontBackend::load().expect("installed fonts");
+        let mut html = String::from(
+            "<!doctype html><style>html,body,div{display:block;margin:0;padding:0}</style>",
+        );
+        let mut expected = Vec::new();
+        for family in [
+            "Liberation Serif",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Liberation Mono",
+        ] {
+            let request = FontRequest::of_family(family);
+            let instance = backend.resolve(&request);
+            let (font, _, _) = backend
+                .face_for(&instance, ' ')
+                .expect("installed Latin face");
+            for size in [
+                8.0_f32, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 15.5, 16.0, 17.0, 17.25, 18.0,
+                20.0, 24.0, 32.0, 48.0,
+            ] {
+                let m = font
+                    .horizontal_line_metrics(size)
+                    .expect("physical face has metrics");
+                let asc = m.ascent.round();
+                let des = (-m.descent).round();
+                let height = asc + des + m.line_gap.round();
+                let baseline = asc + ((height - asc - des) / 2.0).floor();
+                expected.push((family, size, height, baseline));
+                write!(html, "<div style=\"font-family:'{family}';font-size:{size}px;line-height:normal\">Agjy</div>").unwrap();
+            }
+        }
+        let output = Document::parse(&html).render(
+            DocumentRenderOptions {
+                layout: LayoutOptions {
+                    viewport: PhysicalSize {
+                        width: 320.0,
+                        height: 1800.0,
+                    },
+                    ..LayoutOptions::default()
+                },
+                ..DocumentRenderOptions::default()
+            },
+            DocumentBackends {
+                text_measurer: &backend,
+                text_shaper: &backend,
+                glyph_masks: &backend,
+                font_face_installer: None,
+            },
+        );
+        let runs: Vec<_> = output
+            .layout
+            .fragments
+            .iter()
+            .filter_map(|fragment| {
+                if let FragmentKind::Text(data) = &fragment.kind {
+                    Some((fragment.rect, data))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(runs.len(), expected.len());
+        for ((rect, data), (family, size, height, baseline)) in runs.into_iter().zip(expected) {
+            assert_eq!(data.font_size.to_bits(), size.to_bits());
+            assert_eq!(
+                rect.size.height.to_bits(),
+                height.to_bits(),
+                "{family} {size} line height"
+            );
+            assert_eq!(
+                (data.baseline - rect.origin.y).to_bits(),
+                baseline.to_bits(),
+                "{family} {size} baseline"
+            );
+        }
+    }
+
     #[test]
     fn normal_line_height_follows_the_selected_face() {
         let backend = SystemFontBackend::load().expect("system fonts load");
@@ -2420,9 +2620,8 @@ mod tests {
 
     #[test]
     fn system_ui_resolves_to_the_same_family_as_sans_serif() {
-        // The engine's initial `font-family` is `system-ui`, so the first family
-        // that claims it is what an element that declared no family gets, and
-        // that must be the same face `sans-serif` names.
+        // Explicit UI and sans-serif requests retain the platform UI-family
+        // mapping; the standard serif default is a separate HTML choice.
         let claims = |wanted: GenericFamily| {
             PLATFORM_FACES
                 .iter()
@@ -2432,8 +2631,58 @@ mod tests {
         assert_eq!(
             claims(GenericFamily::SystemUi),
             claims(GenericFamily::SansSerif),
-            "the initial family and `sans-serif` must resolve to the same face"
+            "`system-ui` and `sans-serif` must resolve to the same face"
         );
+    }
+
+    #[test]
+    fn standard_html_family_and_missing_author_family_resolve_to_real_serif() {
+        let backend = SystemFontBackend::load().expect("system fonts load");
+        let initial = selected_pair(&backend, &FontRequest::initial(), 'T', false)
+            .expect("the standard font covers Latin text");
+        let serif = selected_pair(&backend, &FontRequest::of_family("serif"), 'T', false)
+            .expect("the generic serif covers Latin text");
+        let missing = selected_pair(
+            &backend,
+            &FontRequest::of_family("A Deliberately Unavailable Family"),
+            'T',
+            false,
+        )
+        .expect("installed fallback covers Latin text");
+        let ui = selected_pair(&backend, &FontRequest::of_family("system-ui"), 'T', false)
+            .expect("the explicit UI font covers Latin text");
+        assert_eq!(initial, serif);
+        assert_eq!(missing, serif);
+        #[cfg(target_os = "linux")]
+        {
+            // A standard HTML default must have real bold/italic faces, not
+            // turn every unstyled heading into synthesized bold text.
+            let strong_em = FontRequest {
+                weight: 700,
+                style: FontStyle::Italic,
+                ..FontRequest::initial()
+            };
+            let chosen = selected_pair(&backend, &strong_em, 'T', false)
+                .expect("Linux serif bold italic installed");
+            assert_eq!(chosen.0, serif.0);
+            let font = backend.installed.loaded[chosen.0][chosen.1]
+                .font()
+                .expect("the selected serif face decodes");
+            assert!(
+                font.name()
+                    .is_some_and(|name| name.contains("Bold") && name.contains("Italic")),
+                "expected real serif bold italic, got {:?}",
+                font.name()
+            );
+        }
+        // A platform lacking real serif could substitute the same face;
+        // on the supported font tables these are distinct real families.
+        if backend.installed.families[serif.0]
+            .generics
+            .contains(&GenericFamily::Serif)
+        {
+            assert_ne!(serif.0, ui.0);
+        }
     }
 
     #[test]
