@@ -288,7 +288,9 @@ impl JsRuntime {
             NativeFunction::WindowParentGetter
             | NativeFunction::WindowSelfGetter
             | NativeFunction::WindowParentSetter
-            | NativeFunction::WindowSelfSetter => {
+            | NativeFunction::WindowSelfSetter
+            | NativeFunction::WindowEventGetter
+            | NativeFunction::WindowEventSetter => {
                 self.window_replaceable_attribute(receiver, function, arguments)
             }
             NativeFunction::WindowLocationGetter | NativeFunction::DocumentLocationGetter => {
@@ -1204,6 +1206,7 @@ impl JsRuntime {
             | NativeFunction::EventGetReturnValue
             | NativeFunction::EventSetReturnValue
             | NativeFunction::EventGetDefaultPrevented
+            | NativeFunction::EventGetIsTrusted
             | NativeFunction::EventInitEvent
             | NativeFunction::EventStopPropagation
             | NativeFunction::EventStopImmediatePropagation
