@@ -8,7 +8,9 @@ does not use headless raster output, an approximate scroll screenshot, or
 the app's internal CPU scratch as its observed native pixels.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -16,6 +18,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import tempfile
+from threading import Lock, Thread
 import time
 
 from PIL import Image
@@ -169,6 +172,39 @@ def fixture(path):
     )
 
 
+@contextmanager
+def serve_fixture(path):
+    # The native command-line URL accepts HTTP/HTTPS/data only. Serve the
+    # authored fixture unchanged on an ephemeral loopback address, with no
+    # external network dependency or filesystem URL exception.
+    payload = path.read_bytes()
+    requests = []
+    lock = Lock()
+
+    class FixtureHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                requests.append({"method": self.command, "path": self.path})
+            if self.path != "/retained-overlay.html":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/retained-overlay.html", requests
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", type=Path, required=True)
@@ -187,14 +223,16 @@ def main():
     require(display.screen().root_depth == 24, "24-bit Xvfb required")
     html = args.out / "retained-overlay.html"
     fixture(html)
-    with tempfile.TemporaryDirectory(prefix="profile-", dir=args.out) as home:
+    with serve_fixture(html) as (url, requests), tempfile.TemporaryDirectory(prefix="profile-", dir=args.out) as home:
         env = dict(os.environ)
         for key in ("WAYLAND_DISPLAY", "RENDER_DEBUG_FRAME", "RENDER_DUMP_FRAME", "RENDER_DEBUG_PRESENT",
-                    "RENDER_RASTER_PROFILE", "RENDER_FORCE_SOFTBUFFER", "RENDER_STAGE_TIMING"):
+                    "RENDER_RASTER_PROFILE", "RENDER_FORCE_SOFTBUFFER", "RENDER_STAGE_TIMING",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env.pop(key, None)
         env.update(HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home, XDG_RUNTIME_DIR=home,
                    RENDER_PROFILE_DIR=str(Path(home) / "profile"), WINIT_UNIX_BACKEND="x11",
-                   XDG_SESSION_TYPE="x11", WINIT_X11_SCALE_FACTOR=str(args.dpr), RENDER_CHROME_THEME="light")
+                   XDG_SESSION_TYPE="x11", WINIT_X11_SCALE_FACTOR=str(args.dpr), RENDER_CHROME_THEME="light",
+                   NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
         if args.backend == "softbuffer":
             env["RENDER_FORCE_SOFTBUFFER"] = "1"
         compose_dump = args.out / "full-cpu-compose.ppm"
@@ -203,7 +241,7 @@ def main():
                        RENDER_DUMP_FRAME=str(compose_dump.resolve()))
         log = args.out / "native.log"
         with log.open("wb") as output:
-            process = subprocess.Popen([str(args.browser.resolve()), html.resolve().as_uri()],
+            process = subprocess.Popen([str(args.browser.resolve()), url],
                                        stdout=output, stderr=output, env=env)
             try:
                 window, origin = wait_window(display, process, args.dpr)
@@ -330,6 +368,9 @@ def main():
                         report["gpu_owned_rgba_bytes"] = current_bytes
                         report["gpu_accepted_packed_capacity_bytes"] = 0
                         report["native_cpu_fallback_exact"] = True
+                require(any(request["method"] == "GET" and request["path"] == "/retained-overlay.html"
+                            for request in requests), "native browser did not request the exact authored HTTP fixture")
+                report["fixture_http_requests"] = list(requests)
                 (args.out / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
                 print(json.dumps(report), flush=True)
             finally:
