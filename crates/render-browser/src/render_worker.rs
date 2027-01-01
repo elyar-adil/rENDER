@@ -89,6 +89,7 @@ pub(super) enum PageRenderPayload {
 
 #[derive(Clone, Debug)]
 pub(super) struct FullPageRenderPayload {
+    pub(super) previous_compositor: Option<Arc<CompositorCache>>,
     pub(super) previous_layout: Option<Arc<RetainedLayout>>,
     pub(super) retained_raster: Option<Arc<RetainedFrame>>,
     pub(super) retain_raster: bool,
@@ -213,6 +214,7 @@ pub(super) fn process_page_render(
     match job.payload {
         PageRenderPayload::Full(full) => {
             let FullPageRenderPayload {
+                previous_compositor,
                 previous_layout,
                 retained_raster,
                 retain_raster,
@@ -547,11 +549,28 @@ pub(super) fn process_page_render(
                 Arc::new(PaintScene::from_shared_display_list(physical))
             });
             let paint_display_list = paint_scene.shared_display_list();
-            let compositor = CompositorCache::from_display_list(
-                Arc::clone(&paint_display_list),
-                raster_background,
-            )
-            .map(Arc::new);
+            let paint_images = output.augmented_paint_images.as_ref().unwrap_or(&images);
+            let glyph_epoch = fonts
+                .retained_mask_epoch()
+                .filter(|epoch| Some(*epoch) == mask_epoch_before);
+            let reused_compositor = previous_compositor.filter(|cache| {
+                cache.matches_immutable_scene(
+                    &paint_display_list,
+                    raster_background,
+                    paint_images,
+                    glyph_epoch,
+                )
+            });
+            if reused_compositor.is_some() && env::var_os("RENDER_STAGE_TIMING").is_some() {
+                eprintln!("NATIVE_RETAINED_COMPOSITOR exact_immutable_scene=true");
+            }
+            let compositor = reused_compositor.or_else(|| {
+                CompositorCache::from_display_list(
+                    Arc::clone(&paint_display_list),
+                    raster_background,
+                )
+                .map(|cache| Arc::new(cache.with_reuse_sources(paint_images, glyph_epoch)))
+            });
             if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                 match &compositor {
                     Some(cache) => eprintln!(
@@ -1084,15 +1103,294 @@ mod tests {
     use render_core::css::selector::InteractionState;
     use render_core::css::transition::TransitionState;
     use render_core::document::{Document, ExternalStyleSheets};
+    use render_core::dom::NodeId;
     use render_core::image::ImageResources;
     use render_core::paint::DisplayCommand;
     use render_net::Url;
 
     use super::{FullPageRenderPayload, PageRenderPayload, process_page_render};
 
+    fn find_fixture_node(document: &Document, id: &str) -> NodeId {
+        let dom = document.dom();
+        let mut pending = vec![dom.document()];
+        while let Some(node) = pending.pop() {
+            if dom.attribute(node, "id").ok().flatten() == Some(id) {
+                return node;
+            }
+            pending.extend(dom.children(node).unwrap_or_default().iter().copied());
+        }
+        panic!("fixture id not found: {id}");
+    }
+
+    fn scroll_fixture_document() -> Document {
+        use std::fmt::Write as _;
+        let mut html = String::from(
+            "<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;background:white} article{height:108px;margin:0;padding:8px;background:#e8f0f7;border:1px solid #b8cadd}.bar{height:62px;width:390px;background:linear-gradient(33deg,#b8c8d9,#496581)}article:hover{cursor:pointer} img{float:right;width:80px;height:60px} #row0.changed:hover{background:rgb(150,20,30)}</style><main>",
+        );
+        for n in 0..48 {
+            let class = if n == 0 { "changed" } else { "neutral" };
+            write!(
+                &mut html,
+                "<article id=row{n} class={class}><img id=img{n} src='file:///neutral-scroll-image.png' width=80 height=60><div class=bar></div></article>"
+            )
+            .unwrap();
+        }
+        html.push_str("</main>");
+        Document::parse(&html)
+    }
+
+    fn scroll_fixture_images(document: &Document) -> ImageResources {
+        use render_core::image::{
+            DecodedImage, ImageLimits, ImageResourceKey, ImageSelectionContext, ImageSource,
+        };
+        use render_core::paint::Color;
+        let pixels = (0_u8..24)
+            .flat_map(|y| (0_u8..32).map(move |x| Color::rgb(20 + x * 5, 40 + y * 6, 128)))
+            .collect();
+        let shared = Arc::new(DecodedImage::from_pixels(32, 24, pixels).unwrap());
+        let mut images = ImageResources::default();
+        for n in 0..48 {
+            images
+                .insert_shared(
+                    ImageResourceKey {
+                        owner: find_fixture_node(document, &format!("img{n}")),
+                        requested_url: Url::parse("file:///neutral-scroll-image.png").unwrap(),
+                        source_snapshot: "file:///neutral-scroll-image.png".into(),
+                        source: ImageSource::Element,
+                        selection_context: ImageSelectionContext {
+                            viewport_width: 640,
+                            viewport_height: 480,
+                            device_pixel_ratio_milli: 2000,
+                        },
+                    },
+                    Arc::clone(&shared),
+                    ImageLimits::default(),
+                )
+                .unwrap();
+        }
+        images
+    }
+
+    fn scroll_fixture_payload(
+        document: &Document,
+        images: &ImageResources,
+    ) -> FullPageRenderPayload {
+        FullPageRenderPayload {
+            previous_compositor: None,
+            previous_layout: None,
+            retained_raster: None,
+            retain_raster: true,
+            document: document.clone(),
+            base_url: Url::parse("file:///neutral-scroll-fixture.html").unwrap(),
+            document_serial: 21,
+            external_style_sheets: ExternalStyleSheets::default(),
+            style_batch: None,
+            font_resources: Arc::new(HashMap::new()),
+            discover_external_styles: false,
+            images: images.clone(),
+            interaction: InteractionState::default(),
+            transition_state: TransitionState::default(),
+            frame_documents: BTreeMap::default(),
+            element_scroll_offsets: BTreeMap::default(),
+        }
+    }
+
+    fn scroll_actual_worker(
+        worker: &render_browser::compositor::CompositorWorker,
+        frame: &super::PageRenderFrame,
+        identity: RenderIdentity,
+    ) -> render_browser::compositor::CompositorFrame {
+        use render_browser::compositor::CompositorScroll;
+        use std::time::{Duration, Instant};
+        worker
+            .submit(RenderJob {
+                identity,
+                source_snapshot: Arc::from("actual immutable scroll fixture"),
+                payload: CompositorScroll {
+                    compositor: frame.compositor.clone(),
+                    exact_scene: frame
+                        .paint_scene
+                        .as_ref()
+                        .map(|scene| (Arc::clone(scene), frame.raster_background)),
+                    images: frame.paint_images.clone().unwrap(),
+                    content_height: frame.content_height,
+                    viewport_height: frame.viewport_height,
+                },
+            })
+            .expect("actual dedicated scroll job");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let results = worker.drain_latest();
+            if let Some(completion) = results.into_iter().next() {
+                assert_eq!(completion.identity, identity);
+                return completion.result.expect("actual worker frame");
+            }
+            assert!(Instant::now() < deadline, "scroll worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Render real authored CSS through the full worker, change :hover to
+    /// an equivalent paint result, then compare the dedicated scroll worker
+    /// with the old rebuild-on-full-frame path and full raw raster reference.
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one actual worker oracle compares all scroll frames, full raw reference and real hover paint"
+    )]
+    fn exact_noop_hover_keeps_warm_scroll_bands_and_real_paint_change_invalidates() {
+        use render_core::layout::PhysicalPoint;
+        use render_core::paint::{CpuRasterizer, NoRasterCancellation, RasterRequest};
+        let document = scroll_fixture_document();
+        let images = scroll_fixture_images(&document);
+        let fonts = Arc::new(SystemFontBackend::load().unwrap());
+        let loader = DocumentFontLoader::new();
+        let worker =
+            render_browser::compositor::start_compositor_worker(Arc::clone(&fonts), || {}).unwrap();
+        let identity = RenderIdentity {
+            tab_id: 101,
+            generation: 1,
+            document_serial: 21,
+            dom_revision: document.dom().revision().as_u64(),
+            element_scroll_generation: 0,
+            viewport: RenderViewport {
+                width: 640,
+                height: 480,
+            },
+            scroll_offset: RenderOffset { x: 0.0, y: 0.0 },
+            device_scale: 2.0,
+            external_styles_generation: 0,
+            animation_time_millis: 0,
+            dark_mode: false,
+        };
+        let render = |identity, payload| {
+            process_page_render(
+                RenderJob {
+                    identity,
+                    source_snapshot: Arc::from("actual immutable scene"),
+                    payload: PageRenderPayload::Full(Box::new(payload)),
+                },
+                &RenderCancellation::default(),
+                &fonts,
+                &loader,
+            )
+            .unwrap()
+        };
+        let warm = render(identity, scroll_fixture_payload(&document, &images));
+        let mut accepted = render(identity, scroll_fixture_payload(&document, &images));
+        // Ensure the app's font table has been established before checking reuse.
+        assert_eq!(warm.frame, accepted.frame);
+        assert!(
+            accepted
+                .display_list
+                .as_ref()
+                .unwrap()
+                .items()
+                .iter()
+                .any(|item| matches!(item.command, DisplayCommand::Image(_))),
+            "actual image paint commands"
+        );
+        let cache = accepted
+            .compositor
+            .clone()
+            .expect("compositable actual page");
+        let cold_worker = scroll_actual_worker(&worker, &accepted, identity);
+        assert!(cache.stats().bands_rasterized > 0);
+        assert_eq!(cold_worker.surface.width(), 1280);
+        let mut cold_bands = 0;
+        for (n, offset) in [24.0, 48.0, 72.0, 96.0, 120.0, 144.0, 168.0, 192.0]
+            .into_iter()
+            .enumerate()
+        {
+            let now = RenderIdentity {
+                generation: (n as u64) * 2 + 2,
+                scroll_offset: RenderOffset { x: 0.0, y: offset },
+                ..identity
+            };
+            let mut payload = scroll_fixture_payload(&document, &images);
+            let hover_node = find_fixture_node(&document, if n % 2 == 0 { "row1" } else { "row2" });
+            payload.interaction.hovered.insert(hover_node);
+            let fresh = render(now, payload.clone());
+            payload.previous_compositor = accepted.compositor.clone();
+            let retained = render(now, payload);
+            let retained_cache = retained
+                .compositor
+                .as_ref()
+                .expect("compositor still accepted");
+            assert!(
+                Arc::ptr_eq(retained_cache, &cache),
+                "same exact layer cache"
+            );
+            assert_eq!(fresh.frame, retained.frame, "full native pixels");
+            assert_eq!(fresh.geometry, retained.geometry, "full native geometry");
+            let fresh_cache = fresh.compositor.as_ref().unwrap();
+            assert!(!Arc::ptr_eq(fresh_cache, retained_cache), "cold control");
+            let next = RenderIdentity {
+                generation: now.generation + 1,
+                ..now
+            };
+            let (new, old) = if n % 2 == 0 {
+                (
+                    scroll_actual_worker(&worker, &retained, now),
+                    scroll_actual_worker(&worker, &fresh, next),
+                )
+            } else {
+                let old = scroll_actual_worker(&worker, &fresh, now);
+                (scroll_actual_worker(&worker, &retained, next), old)
+            };
+            assert!(old.surface == new.surface, "dedicated worker raw pixels");
+            let reference = CpuRasterizer
+                .rasterize_request(
+                    RasterRequest::new(
+                        retained.paint_scene.as_ref().unwrap(),
+                        retained.raster_background,
+                        fonts.as_ref(),
+                    )
+                    .with_images(retained.paint_images.as_ref().unwrap())
+                    .with_viewport_origin(PhysicalPoint {
+                        x: 0.0,
+                        y: offset * identity.device_scale,
+                    }),
+                    &NoRasterCancellation,
+                )
+                .unwrap();
+            assert!(new.surface == reference.surface, "full raster raw pixels");
+            let bands = fresh_cache.stats().bands_rasterized;
+            cold_bands += bands;
+            eprintln!(
+                "NATIVE_IMMUTABLE_SCROLL offset={offset} rebuilt_us={} reused_us={} rebuilt_bands={bands} cumulative_reused_bands={}",
+                old.render_time.as_micros(),
+                new.render_time.as_micros(),
+                cache.stats().bands_rasterized
+            );
+            accepted = retained;
+        }
+        assert!(
+            cache.stats().bands_rasterized < cold_bands,
+            "actual saved band rasterization"
+        );
+        let mut payload = scroll_fixture_payload(&document, &images);
+        payload.previous_compositor = accepted.compositor.clone();
+        payload
+            .interaction
+            .hovered
+            .insert(find_fixture_node(&document, "row0"));
+        let changed = render(identity, payload);
+        assert!(!Arc::ptr_eq(changed.compositor.as_ref().unwrap(), &cache));
+        assert_ne!(
+            warm.frame, changed.frame,
+            "real :hover paint is not suppressed"
+        );
+        worker.shutdown();
+    }
+
     /// The shell-level contract: identity and layout are CSS pixels, the
     /// presented surface and every raster coordinate are physical.
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one complete worker frame verifies CSS geometry, device pixels and retained rendering"
+    )]
     fn a_two_x_full_frame_lays_out_in_css_pixels_and_rasters_at_device_size() {
         let fonts = SystemFontBackend::load().expect("system fonts load");
         let loader = DocumentFontLoader::new();
@@ -1118,6 +1416,7 @@ mod tests {
             dark_mode: false,
         };
         let payload = PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+            previous_compositor: None,
             previous_layout: None,
             retained_raster: None,
             retain_raster: false,
@@ -1252,6 +1551,7 @@ mod tests {
             dark_mode: false,
         };
         let make_payload = || FullPageRenderPayload {
+            previous_compositor: None,
             previous_layout: None,
             retained_raster: None,
             retain_raster: true,
@@ -1413,6 +1713,7 @@ mod tests {
             dark_mode: false,
         };
         let make_payload = || FullPageRenderPayload {
+            previous_compositor: None,
             previous_layout: None,
             retained_raster: None,
             retain_raster: true,

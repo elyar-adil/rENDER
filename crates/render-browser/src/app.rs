@@ -1091,6 +1091,12 @@ impl BrowserApp {
             .then(|| page.retained_layout.clone())
             .flatten();
             PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+                previous_compositor: (id == active
+                    && page
+                        .committed_render
+                        .is_some_and(|old| old.document_serial == page.document_serial))
+                .then(|| page.compositor.clone())
+                .flatten(),
                 previous_layout,
                 retained_raster,
                 retain_raster: id == active,

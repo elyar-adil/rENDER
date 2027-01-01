@@ -65,6 +65,8 @@ use super::raster::{
 };
 use super::sticky::sticky_displacement;
 
+mod reuse;
+
 /// Report why the retained compositor refused a scene when
 /// `RENDER_DEBUG_COMPOSITOR` is set, then take the conservative path.
 macro_rules! compositor_refuse {
@@ -294,6 +296,7 @@ pub struct CompositorCache {
     band_height: u32,
     band_budget: usize,
     exact_alpha: bool,
+    reuse_sources: Option<reuse::ReuseSources>,
     state: Mutex<CompositorState>,
 }
 
@@ -656,8 +659,40 @@ impl CompositorCache {
             band_height: DEFAULT_COMPOSITOR_BAND_HEIGHT.max(1),
             band_budget: MAX_BAND_BYTES,
             exact_alpha: std::env::var_os("RENDER_COMPOSITOR_EXACT_ALPHA").is_some(),
+            reuse_sources: None,
             state: Mutex::new(CompositorState::default()),
         })
+    }
+
+    /// Construct the accepted scene's scroll cache and preserve a proof of
+    /// its immutable raster inputs. The epoch must have stayed stable during
+    /// the completed full frame; callers pass None when it did not.
+    #[must_use]
+    pub fn with_reuse_sources(
+        mut self,
+        images: &ImageResources,
+        glyph_epoch: Option<(u64, u64)>,
+    ) -> Self {
+        self.reuse_sources = reuse::ReuseSources::capture(&self.display_list, images, glyph_epoch);
+        self
+    }
+
+    /// Whether a new full frame can retain these exact warm scroll bands.
+    /// The display list, decoded raster inputs and glyph epoch must match.
+    #[must_use]
+    pub fn matches_immutable_scene(
+        &self,
+        display_list: &DisplayList,
+        background: Color,
+        images: &ImageResources,
+        glyph_epoch: Option<(u64, u64)>,
+    ) -> bool {
+        self.background == background
+            && self
+                .reuse_sources
+                .as_ref()
+                .is_some_and(|sources| sources.matches(images, glyph_epoch))
+            && reuse::same_list(&self.display_list, display_list)
     }
 
     /// The scene's viewport, which is the size of the surface `render` returns.
