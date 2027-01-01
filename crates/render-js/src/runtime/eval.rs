@@ -6671,6 +6671,7 @@ impl JsRuntime {
                 }
                 property if property.starts_with("on") && property.len() > 2 => {
                     let event_type = property[2..].to_ascii_lowercase();
+                    self.sync_script_content_handler(dom, node, &event_type)?;
                     return Ok(self
                         .event_handlers
                         .get(&node)
@@ -7604,6 +7605,18 @@ impl JsRuntime {
                 }
                 if property.starts_with("on") && property.len() > 2 {
                     let event_type = property[2..].to_ascii_lowercase();
+                    if matches!(event_type.as_str(), "load" | "error")
+                        && super::nested::is_html_element(dom, node, "script")
+                    {
+                        let value_root = match &value {
+                            JsValue::Object(value) => *value,
+                            _ => object,
+                        };
+                        self.with_transient_roots(&[object, value_root], |runtime| {
+                            runtime.sync_script_content_handler(dom, node, &event_type)
+                        })?;
+                    }
+                    self.script_content_handler_idl_changed(node, &event_type);
                     match value {
                         JsValue::Null | JsValue::Undefined => {
                             if let Some(handlers) = self.event_handlers.get_mut(&node) {

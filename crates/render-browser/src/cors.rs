@@ -307,6 +307,19 @@ fn list_allows(
         })
 }
 
+/// Child networking is opt-in per committed document. Until the engine can
+/// enforce frame-src/default-src and other CSP directives, protected pages
+/// must not gain new network-backed child browsing contexts.
+#[must_use]
+pub fn allows_nested_network(response: &FetchResponse) -> bool {
+    response.status.is_success()
+        && matches!(response.final_url.scheme(), "http" | "https")
+        && !response
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-security-policy"))
+}
+
 /// One document's policy for a page-initiated transfer.
 pub struct Policy {
     origin: String,
@@ -314,6 +327,9 @@ pub struct Policy {
     inline_media: bool,
     media: bool,
     unsafe_names: Vec<String>,
+    /// Internal child frame loads are same-origin, nonredirected until a
+    /// real `WindowProxy` and redirected document base are implemented.
+    nested_url: Option<Url>,
 }
 
 pub struct Transfer {
@@ -389,6 +405,7 @@ impl Transfer {
             unsafe_names,
             inline_media,
             media,
+            nested_url: None,
         };
         if policy.use_cookies(cross) {
             actual = decorate(actual);
@@ -398,6 +415,25 @@ impl Transfer {
             actual,
             preflight,
         })
+    }
+
+    /// Restrict a child document/classic script to its exact same-origin
+    /// HTTP(S) URL. Cross-origin CORS grants do not grant DOM access to frames.
+    /// # Errors
+    /// Reject an invalid origin, preflight, or non-HTTP URL.
+    pub fn restrict_nested(mut self) -> Result<Self, String> {
+        let url = &self.actual.url;
+        if self.preflight.is_some()
+            || !matches!(url.scheme(), "http" | "https")
+            || self.policy.origin == "null"
+            || url.origin().ascii_serialization() != self.policy.origin
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(BLOCKED_MESSAGE.to_owned());
+        }
+        self.policy.nested_url = Some(url.clone());
+        Ok(self)
     }
 }
 
@@ -431,6 +467,11 @@ impl Policy {
         response: FetchResponse,
         mut set_cookie: impl FnMut(&Url, &str),
     ) -> Result<FetchOutcome, String> {
+        if let Some(expected) = &self.nested_url
+            && (!response.redirects.is_empty() || response.final_url != *expected)
+        {
+            return Err(BLOCKED_MESSAGE.to_owned());
+        }
         let include = self.credentials == FetchCredentials::Include;
         let mut cross = false;
         for (url, headers) in response
@@ -612,6 +653,73 @@ mod tests {
             author.policy.finish(response, |_, _| {}).unwrap().headers,
             [] as [(String, String); 0]
         );
+    }
+
+    #[test]
+    fn nested_document_policy_does_not_treat_cors_or_redirects_as_dom_origin_permission() {
+        let page = Url::parse("https://app.example.test/page").unwrap();
+        let mut pending = PendingFetch {
+            id: 1,
+            url: "https://app.example.test/child".into(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: FetchCredentials::SameOrigin,
+        };
+        let origin = Url::parse(&pending.url).unwrap();
+        let mut response = FetchResponse {
+            requested_url: origin.clone(),
+            final_url: origin.clone(),
+            redirect_chain: vec![origin.clone()],
+            redirects: Vec::new(),
+            status: render_net::HttpStatus::from_u16(200),
+            headers: vec![header("Content-Type", "text/html")],
+            content_type: None,
+            body: b"<p>child</p>".to_vec(),
+        };
+        assert!(allows_nested_network(&response));
+        let transfer = Transfer::prepare(&page, &pending, false, |request| request)
+            .unwrap()
+            .restrict_nested()
+            .unwrap();
+        assert_eq!(
+            transfer
+                .policy
+                .finish(response.clone(), |_, _| {})
+                .unwrap()
+                .body,
+            b"<p>child</p>"
+        );
+        response.final_url = Url::parse("https://app.example.test/redirected").unwrap();
+        assert_eq!(
+            transfer
+                .policy
+                .finish(response.clone(), |_, _| {})
+                .unwrap_err(),
+            BLOCKED_MESSAGE
+        );
+        response.final_url = Url::parse("https://other.example.test/secret").unwrap();
+        response
+            .headers
+            .push(header("Access-Control-Allow-Origin", "*"));
+        assert_eq!(
+            transfer
+                .policy
+                .finish(response.clone(), |_, _| {})
+                .unwrap_err(),
+            BLOCKED_MESSAGE
+        );
+        pending.url = response.final_url.to_string();
+        assert!(
+            Transfer::prepare(&page, &pending, false, |request| request)
+                .unwrap()
+                .restrict_nested()
+                .is_err()
+        );
+        response
+            .headers
+            .push(header("Content-Security-Policy", "frame-src 'none'"));
+        assert!(!allows_nested_network(&response));
     }
 
     #[test]

@@ -2002,3 +2002,150 @@ fn headless_lazy_unproven_fixed_and_nested_geometry_still_loads() {
     assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
     run.finish();
 }
+
+#[test]
+fn network_child_document_executes_ordered_classic_scripts_before_parent_load() {
+    let page = br"<!doctype html><p id=out>not loaded</p><iframe id=f src='/child/frame.html'></iframe><script>
+        var log=[];
+        document.getElementById('f').addEventListener('load',function(){log.push('frame');});
+        window.addEventListener('load',function(){log.push('parent');document.getElementById('out').textContent=log.join(',');});
+    </script>";
+    let child = br"<!doctype html><script>parent.log.push('inline');</script><script src='one.js'></script><script>parent.log.push('middle');</script><script src='two.js'></script><script>addEventListener('load',function(){parent.log.push('child')});</script>";
+    let run = run_fixture(
+        "nested-network",
+        HashMap::from([
+            ("/", Response::ok("text/html", page.as_slice())),
+            (
+                "/child/frame.html",
+                Response::ok("text/html", child.as_slice()),
+            ),
+            (
+                "/child/one.js",
+                Response::ok("application/javascript", b"parent.log.push('one');"),
+            ),
+            (
+                "/child/two.js",
+                Response::ok("text/javascript", b"parent.log.push('two');"),
+            ),
+        ]),
+        "/",
+        3000,
+    );
+    assert!(
+        run.dom.contains("inline,one,middle,two,child,frame,parent"),
+        "{}\n{}\n{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(health_number(&run.stdout, "page_fetches"), Some(3));
+    run.finish();
+}
+
+#[test]
+fn parent_csp_prevents_new_frame_networking_and_redirected_frames_never_execute() {
+    use std::sync::atomic::AtomicUsize;
+    const PARENT: &[u8] = br"<!doctype html><p id=out>initial</p><iframe src='/child'></iframe><script>addEventListener('load',function(){document.getElementById('out').textContent=typeof secret;});</script>";
+    let child_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&child_hits);
+    let csp = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(
+            stream,
+            "200 OK",
+            "text/html",
+            "Content-Security-Policy: frame-src 'none'\r\n",
+            PARENT,
+        ),
+        "/child" => {
+            hits.fetch_add(1, Ordering::Relaxed);
+            reply(
+                stream,
+                "200 OK",
+                "text/html",
+                "",
+                b"<script>parent.secret=1;</script>",
+            );
+        }
+        _ => reply(stream, "404 Not Found", "text/plain", "", b"not found"),
+    });
+    let restricted = run_server_fixture("nested-csp", &csp, "/", 2000);
+    assert_eq!(child_hits.load(Ordering::Relaxed), 0);
+    assert!(
+        restricted.dom.contains(">undefined</p>"),
+        "{}",
+        restricted.dom
+    );
+    restricted.finish();
+    let redirect = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", PARENT),
+        "/child" => reply(
+            stream,
+            "302 Found",
+            "text/plain",
+            "Location: /redirected\r\n",
+            b"",
+        ),
+        "/redirected" => reply(
+            stream,
+            "200 OK",
+            "text/html",
+            "",
+            b"<script>parent.secret=1;</script>",
+        ),
+        _ => reply(stream, "404 Not Found", "text/plain", "", b"not found"),
+    });
+    let result = run_server_fixture("nested-redirect", &redirect, "/", 2000);
+    assert!(result.dom.contains(">undefined</p>"), "{}", result.dom);
+    result.finish();
+}
+
+#[test]
+fn child_document_missing_type_is_sniffed_but_explicit_inert_and_nosniff_are_not_executed() {
+    const PARENT: &[u8] = br"<!doctype html><p id=out>initial</p><iframe src='/unknown'></iframe><iframe src='/plain'></iframe><iframe src='/nosniff'></iframe><iframe src='/attachment'></iframe><script>var log=[];addEventListener('load',function(){document.getElementById('out').textContent=log.join(',')});</script>";
+    let server = TestServer::with_handler(move |mut stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", PARENT),
+        "/unknown" | "/nosniff" => {
+            let (body, header) = if path == "/unknown" {
+                (
+                    b"<!doctype html><script>parent.log.push('unknown')</script>".as_slice(),
+                    "",
+                )
+            } else {
+                (
+                    b"<!doctype html><script>parent.log.push('nosniff')</script>".as_slice(),
+                    "X-Content-Type-Options: nosniff\r\n",
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        "/plain" => reply(
+            stream,
+            "200 OK",
+            "text/plain",
+            "",
+            b"<!doctype html><script>parent.log.push('plain')</script>",
+        ),
+        "/attachment" => reply(
+            stream,
+            "200 OK",
+            "text/html",
+            "Content-Disposition: attachment\r\n",
+            b"<!doctype html><script>parent.log.push('attachment')</script>",
+        ),
+        _ => reply(stream, "404 Not Found", "text/plain", "", b"not found"),
+    });
+    let run = run_server_fixture("nested-mime", &server, "/", 3000);
+    assert!(
+        run.dom.contains(">unknown</p>"),
+        "{}\n{}\n{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    run.finish();
+}
