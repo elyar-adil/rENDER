@@ -25,6 +25,8 @@ jobs:
       block: ${{ steps.scope.outputs.block }}
       shards: ${{ steps.scope.outputs.shards }}
       shard_count: ${{ steps.scope.outputs.shard_count }}
+      group_count: ${{ steps.scope.outputs.group_count }}
+      part_count: ${{ steps.scope.outputs.part_count }}
     steps:
       - name: Select exact official block and checkpoint-sized shards
         id: scope
@@ -41,14 +43,16 @@ jobs:
           # A full run previously lost thousands of completed results when a
           # long-lived hosted runner shut down. Independently uploaded small
           # shards bound lost work without changing one manifest ID or verdict.
-          count=4
-          if [ "$WPT_BLOCK" = all ]; then count=64; fi
-          printf 'block=%s\nshard_count=%s\n' "$WPT_BLOCK" "$count" >> "$GITHUB_OUTPUT"
-          python3 - "$count" <<'PYTHON' >> "$GITHUB_OUTPUT"
+          groups=4
+          parts=1
+          if [ "$WPT_BLOCK" = all ]; then groups=16; parts=4; fi
+          count=$((groups * parts))
+          printf 'block=%s\nshard_count=%s\ngroup_count=%s\npart_count=%s\n' "$WPT_BLOCK" "$count" "$groups" "$parts" >> "$GITHUB_OUTPUT"
+          python3 - "$groups" <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json, sys
           print("shards=" + json.dumps(list(range(int(sys.argv[1]))), separators=(",",":")))
           PYTHON
-          printf 'Official WPT block=%s shards=%s\n' "$WPT_BLOCK" "$count"
+          printf 'Official WPT block=%s shards=%s checkout groups=%s\n' "$WPT_BLOCK" "$count" "$groups"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -113,6 +117,7 @@ jobs:
           path: wpt-checkout
           key: wpt-full-${{ env.WPT_REVISION }}
       - name: Verified full WPT source checkout
+        id: source
         run: |
           if [ ! -d wpt-checkout/.git ]; then
             git init wpt-checkout
@@ -124,23 +129,42 @@ jobs:
           git -C wpt-checkout diff --quiet HEAD --
           printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
           RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
-      - name: Run selected official block
-        env:
-          WPT_BLOCK: ${{ needs.prepare.outputs.block }}
-          WPT_SHARDS: ${{ needs.prepare.outputs.shard_count }}
-          WPT_SHARD: ${{ matrix.shard }}
-        run: |
-          block=()
-          if [ "$WPT_BLOCK" != all ]; then block=(--block "$WPT_BLOCK"); fi
-          printf 'Official WPT block=%s shard=%s/%s\n' "$WPT_BLOCK" "$WPT_SHARD" "$WPT_SHARDS"
-          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_SHARD.jsonl" --commit "$GITHUB_SHA" --shards "$WPT_SHARDS" --shard "$WPT_SHARD" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Execute and preserve checkpoint 0
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        uses: ./.github/actions/wpt-checkpoint
         with:
-          name: wpt-block-${{ matrix.shard }}
-          path: audit/block-*.jsonl
-          if-no-files-found: warn
-          retention-days: 14
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '0'
+      - name: Execute and preserve checkpoint 1
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '1'
+      - name: Execute and preserve checkpoint 2
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '2'
+      - name: Execute and preserve checkpoint 3
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '3'
   report:
     if: always() && needs.prepare.result == 'success'
     needs: [prepare, run-block]

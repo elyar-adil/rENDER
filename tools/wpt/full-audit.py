@@ -207,13 +207,17 @@ def run_batch(batch, engine, root, kind, timeout):
                     evidence={"exit_status":rc,"reason":"no verdict emitted"})
 
 
+def select_rows(plan, blocks, shards, shard):
+    selected = [r for r in plan
+                if not blocks or any(r["block"] == b or r["source"].startswith(b.rstrip("/")+"/")
+                                     for b in blocks)]
+    if not selected:
+        raise ValueError("no official entries in requested block")
+    return [r for r in selected if int(r["id"], 16) % shards == shard]
+
+
 def run(args):
-    rows = [r for r in read_rows(args.plan)
-            if (not args.block or any(r["block"] == b or r["source"].startswith(b.rstrip("/")+"/")
-                                     for b in args.block))
-            and int(r["id"], 16) % args.shards == args.shard]
-    if not rows:
-        raise ValueError("no official entries in requested block/shard")
+    rows = select_rows(read_rows(args.plan), args.block, args.shards, args.shard)
     root = args.root.resolve()
     marker = (root / ".render-revision").read_text().strip()
     if marker != PIN or subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()!=PIN:
@@ -222,6 +226,10 @@ def run(args):
     # engine commit, WPT revision, official IDs and exact requested shard.
     # A truncated or duplicate result is an error, not a skipped test.
     append = getattr(args, "resume", False) and args.out.exists()
+    if not rows and not append:
+        write_rows(args.out, [])
+        print("No official IDs in this valid block shard", flush=True)
+        return
     if append:
         prior = validate_records({row["id"]: row for row in rows}, [args.out], args.commit)
         rows = [row for row in rows if row["id"] not in prior]

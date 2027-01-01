@@ -60,6 +60,15 @@ class ManifestAudit(unittest.TestCase):
         ids=[set(r["id"] for r in p if int(r["id"],16)%64==i) for i in range(64)]
         self.assertEqual(sum(map(len,ids)),len(p));self.assertEqual(set.union(*ids),set(r["id"] for r in p))
 
+    def test_empty_checkpoint_in_small_valid_block_is_not_an_unknown_block(self):
+        p=self.plan()
+        groups=[audit.select_rows(p,["dom"],64,shard) for shard in range(64)]
+        expected={r["id"] for r in p if r["source"].startswith("dom/")}
+        self.assertEqual({r["id"] for group in groups for r in group},expected)
+        self.assertEqual(sum(map(len,groups)),len(expected))
+        self.assertTrue(any(not group for group in groups))
+        with self.assertRaises(ValueError): audit.select_rows(p,["missing"],64,0)
+
     def test_resume_rejects_old_revision_wrong_shard_and_vacuous_pass(self):
         p=self.plan()
         r=next(r for r in p if r["adapter"]=="offline-testharness")
