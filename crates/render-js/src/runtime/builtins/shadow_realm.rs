@@ -111,11 +111,21 @@ impl JsRuntime {
             }
         };
         let referrer = self.active_script_or_module();
+        let caller_scope = self.nested_module_scope(dom);
         let import = self.with_realm(shadow, |runtime| {
+            let target_scope = runtime.nested_module_scope(dom);
+            let nested_origin = match (caller_scope, target_scope) {
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Ok(Some(caller)), Ok(Some(target))) if caller != target => Err(
+                    JsError::type_error("nested shadow realm module scope mismatch"),
+                ),
+                (Ok(caller), Ok(target)) => Ok(caller.or(target)),
+            };
             let (import, import_object) = runtime.create_promise_record()?;
             runtime.start_import(
                 &referrer,
                 Ok((specifier, Vec::new())),
+                nested_origin,
                 import,
                 import_object,
                 ImportPhase::Evaluation,

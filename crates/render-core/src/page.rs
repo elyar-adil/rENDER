@@ -1563,12 +1563,19 @@ impl Page {
         self.runtime.pending_module_load_queue_empty()
     }
 
+    /// Recheck that an asynchronous module graph is still permitted by its
+    /// original browsing context, before handing off a new fetch round.
+    pub fn pending_module_load_allowed(&mut self, id: u64) -> bool {
+        self.runtime
+            .pending_module_load_allowed(self.document.dom_mut(), id)
+    }
+
     /// Declare a fetched dynamic-import graph and settle its promise.
     ///
     /// # Errors
     ///
-    /// Propagates module declaration errors; link/evaluation failures reject
-    /// the import promise instead.
+    /// Graph declaration, link and evaluation failures reject the import
+    /// promise in its initiating realm.
     pub fn resolve_dynamic_import(
         &mut self,
         id: u64,
@@ -1582,6 +1589,11 @@ impl Page {
     /// Reject a dynamic import whose fetch or resolution failed.
     pub fn reject_dynamic_import(&mut self, id: u64, message: impl Into<String>) {
         self.runtime.reject_dynamic_import(id, message);
+    }
+
+    /// Reject a dynamic module with the original typed parser/loader error.
+    pub fn reject_dynamic_import_error(&mut self, id: u64, error: JsError) {
+        self.runtime.reject_dynamic_import_error(id, error);
     }
 
     /// Schedule a completed network transfer without executing JavaScript on

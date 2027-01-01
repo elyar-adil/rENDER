@@ -330,7 +330,9 @@ impl JsRuntime {
             // `open()` leaves an empty whole-document session behind, so this
             // sees it before the readiness check can misroute the write.
             None if whole_document_open => WriteStream::WholeDocument,
-            None if self.ready_state == DocumentReadyState::Loading => WriteStream::BodyTail,
+            None if self.document_ready_state() == DocumentReadyState::Loading => {
+                WriteStream::BodyTail
+            }
             None => WriteStream::WholeDocument,
         };
         let index = match self

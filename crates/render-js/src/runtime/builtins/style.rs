@@ -957,6 +957,297 @@ impl JsRuntime {
         )
     }
 
+    /// CSSOM exposes line-height's used pixel length except for normal.
+    /// The cascade preserves a unitless factor for inheritance; this getter
+    /// resolves it against the queried element's computed font size.
+    fn cssom_line_height(&self, dom: &Dom, style: &ComputedStyle) -> Option<String> {
+        use render_css::properties::{Length, LengthPercentage, LengthUnit};
+        let text = style.get("line-height")?.css_text();
+        if text.trim().eq_ignore_ascii_case("normal") {
+            return Some("normal".to_owned());
+        }
+        let lower = text.to_ascii_lowercase();
+        // The cascade deliberately leaves viewport-dependent inherited
+        // expressions unresolved. A compound value with an element-relative
+        // em/percentage basis still needs its declaration owner's basis;
+        // don't pretend the child's font size determines that length.
+        if ["vw", "vh", "vi", "vb", "vmin", "vmax"]
+            .iter()
+            .any(|unit| lower.contains(unit))
+            && (lower.replace("rem", "").contains("em") || lower.contains('%'))
+        {
+            return None;
+        }
+        let context = self.computed_length_context(dom, Some(style));
+        let font_size = style
+            .get("font-size")
+            .and_then(|value| value.css_text().trim().strip_suffix("px"))
+            .and_then(|digits| digits.parse::<f64>().ok())
+            .filter(|size| size.is_finite() && *size >= 0.0);
+        let pixels = render_css::length::resolve_line_height_expr(
+            text,
+            &render_css::length::LengthContext {
+                percentage_base: font_size,
+                em_base: font_size.unwrap_or(f64::NAN),
+                rem_base: f64::from(context.root_font_size),
+                viewport_width: f64::from(context.viewport_width),
+                viewport_height: f64::from(context.viewport_height),
+                ..render_css::length::LengthContext::default()
+            },
+        )
+        .ok()?;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "CSS layout and CSSOM lengths use f32"
+        )]
+        let value = pixels as f32;
+        value.is_finite().then(|| {
+            LengthPercentage::Length(Length {
+                value,
+                unit: LengthUnit::Px,
+            })
+            .to_css()
+        })
+    }
+
+    /// CSS Display blockification is contextual. The layout tree already
+    /// uses the corresponding blockified formatting kinds, but retains the
+    /// specified display value to resolve the hypothetical static position
+    /// of out-of-flow inline boxes. Expose the computed value to CSSOM
+    /// without erasing that layout input.
+    fn cssom_flex_or_grid_item(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        pseudo: ComputedPseudo,
+        style: &ComputedStyle,
+    ) -> bool {
+        use render_css::properties::{Display, DisplayInside, Position, TypedPropertyValue};
+        if matches!(
+            style.typed("position"),
+            Some(TypedPropertyValue::Position(
+                Position::Absolute | Position::Fixed
+            ))
+        ) || matches!(
+            style.typed("display"),
+            Some(TypedPropertyValue::Display(Display::Box(_)))
+        ) {
+            return false;
+        }
+        let mut parent = if pseudo == ComputedPseudo::Element {
+            dom.parent(node)
+        } else {
+            Some(node)
+        };
+        while let Some(id) = parent {
+            let Some(parent_style) = self.computed_styles.get(&id) else {
+                return false;
+            };
+            // The historical -webkit-box algorithm does not blockify its
+            // children or apply the modern flex automatic minimum, even
+            // though layout reuses the typed flex context internally.
+            if parent_style.get("display").is_some_and(|value| {
+                matches!(
+                    value.css_text().trim(),
+                    "-webkit-box" | "-webkit-inline-box"
+                )
+            }) {
+                return false;
+            }
+            let display = parent_style.legacy_clamp_display().or_else(|| {
+                match parent_style.typed("display") {
+                    Some(TypedPropertyValue::Display(display)) => Some(display.clone()),
+                    _ => None,
+                }
+            });
+            match display {
+                Some(Display::Box(render_css::properties::DisplayBox::Contents)) => {
+                    parent = dom.parent(id);
+                }
+                Some(Display::Normal {
+                    inside: DisplayInside::Flex | DisplayInside::Grid,
+                    ..
+                }) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Canonical serialization of a typed display value. The shortest legacy
+    /// single keyword is equivalent to the two/three keyword syntax where
+    /// CSS Display defines one; the original authored token order is not
+    /// the computed value.
+    fn canonical_cssom_display(display: &render_css::properties::Display) -> String {
+        use render_css::properties::{Display, DisplayInside, DisplayOutside, TypedPropertyValue};
+        let Display::Normal {
+            outside,
+            inside,
+            list_item,
+        } = display
+        else {
+            return TypedPropertyValue::Display(display.clone()).to_css();
+        };
+        if *list_item {
+            let outside = match outside {
+                DisplayOutside::Block => "",
+                DisplayOutside::Inline => "inline ",
+                DisplayOutside::RunIn => "run-in ",
+            };
+            let inner = if *inside == DisplayInside::FlowRoot {
+                "flow-root "
+            } else {
+                ""
+            };
+            return format!("{outside}{inner}list-item");
+        }
+        match (outside, inside) {
+            (DisplayOutside::Block, DisplayInside::Flow) => "block",
+            (DisplayOutside::Inline, DisplayInside::Flow) => "inline",
+            (DisplayOutside::RunIn, DisplayInside::Flow) => "run-in",
+            (DisplayOutside::Block, DisplayInside::FlowRoot) => "flow-root",
+            (DisplayOutside::Inline, DisplayInside::FlowRoot) => "inline-block",
+            (DisplayOutside::RunIn, DisplayInside::FlowRoot) => "run-in flow-root",
+            (DisplayOutside::Block, DisplayInside::Flex) => "flex",
+            (DisplayOutside::Inline, DisplayInside::Flex) => "inline-flex",
+            (DisplayOutside::RunIn, DisplayInside::Flex) => "run-in flex",
+            (DisplayOutside::Block, DisplayInside::Grid) => "grid",
+            (DisplayOutside::Inline, DisplayInside::Grid) => "inline-grid",
+            (DisplayOutside::RunIn, DisplayInside::Grid) => "run-in grid",
+            (DisplayOutside::Block, DisplayInside::Table) => "table",
+            (DisplayOutside::Inline, DisplayInside::Table) => "inline-table",
+            (DisplayOutside::RunIn, DisplayInside::Table) => "run-in table",
+            (DisplayOutside::Block, DisplayInside::Ruby) => "block ruby",
+            (DisplayOutside::Inline, DisplayInside::Ruby) => "ruby",
+            (DisplayOutside::RunIn, DisplayInside::Ruby) => "run-in ruby",
+        }
+        .to_owned()
+    }
+
+    fn cssom_display_must_blockify(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        pseudo: ComputedPseudo,
+        style: &ComputedStyle,
+    ) -> bool {
+        use render_css::properties::{Float, Position, TypedPropertyValue};
+        self.cssom_flex_or_grid_item(dom, node, pseudo, style)
+            || matches!(
+                style.typed("position"),
+                Some(TypedPropertyValue::Position(
+                    Position::Absolute | Position::Fixed
+                ))
+            )
+            || matches!(
+                style.typed("float"),
+                Some(TypedPropertyValue::Float(float)) if *float != Float::None
+            )
+            || (pseudo == ComputedPseudo::Element && dom.parent(node) == Some(dom.document()))
+    }
+
+    fn cssom_contextual_display(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        pseudo: ComputedPseudo,
+        style: &ComputedStyle,
+    ) -> Option<String> {
+        use render_css::properties::{
+            Display, DisplayBox, DisplayInside, DisplayOutside, TypedPropertyValue,
+        };
+        let Some(TypedPropertyValue::Display(display)) = style.typed("display") else {
+            return None;
+        };
+        let root = pseudo == ComputedPseudo::Element && dom.parent(node) == Some(dom.document());
+        let must_blockify = self.cssom_display_must_blockify(dom, node, pseudo, style);
+        // Legacy -webkit-box values are not aliases in resolved CSSOM (unlike
+        // -webkit-flex). Keep their established spelling and blockify only
+        // the inline-box variant. The line-clamp derived display is handled
+        // separately before this method.
+        if let Some(value) = style.get("display") {
+            match value.css_text().trim() {
+                "-webkit-box" => return Some("-webkit-box".to_owned()),
+                "-webkit-inline-box" => {
+                    return Some(
+                        if must_blockify {
+                            "-webkit-box"
+                        } else {
+                            "-webkit-inline-box"
+                        }
+                        .to_owned(),
+                    );
+                }
+                // rENDER intentionally accepts this nonstandard old IE value;
+                // do not silently change the already exported spelling.
+                "-ms-flexbox" => return Some("-ms-flexbox".to_owned()),
+                _ => {}
+            }
+        }
+        if !must_blockify {
+            return Some(Self::canonical_cssom_display(display));
+        }
+        match display {
+            Display::Box(DisplayBox::Contents) if root => Some("block".to_owned()),
+            Display::Internal(_) => Some("block".to_owned()),
+            Display::Normal {
+                outside: outside @ (DisplayOutside::Inline | DisplayOutside::RunIn),
+                inside,
+                list_item,
+            } => {
+                // Legacy inline-block blockifies to block. An explicit
+                // flow-root list-item instead keeps its inner context.
+                let inside = if *outside == DisplayOutside::Inline
+                    && *inside == DisplayInside::FlowRoot
+                    && !*list_item
+                {
+                    DisplayInside::Flow
+                } else {
+                    *inside
+                };
+                Some(Self::canonical_cssom_display(&Display::Normal {
+                    outside: DisplayOutside::Block,
+                    inside,
+                    list_item: *list_item,
+                }))
+            }
+            _ => Some(Self::canonical_cssom_display(display)),
+        }
+    }
+
+    /// A flex/grid item's automatic minimum can only depend on content if
+    /// it actually generates a box. Computed display still blockifies under
+    /// a display:none ancestor, while CSSOM resolved min-size is zero there.
+    fn cssom_auto_minimum_is_content_based(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        pseudo: ComputedPseudo,
+        style: &ComputedStyle,
+    ) -> bool {
+        use render_css::properties::{Display, DisplayBox, TypedPropertyValue};
+        if !self.cssom_flex_or_grid_item(dom, node, pseudo, style) {
+            return false;
+        }
+        let mut parent = if pseudo == ComputedPseudo::Element {
+            dom.parent(node)
+        } else {
+            Some(node)
+        };
+        while let Some(id) = parent {
+            if self.computed_styles.get(&id).is_some_and(|style| {
+                matches!(
+                    style.typed("display"),
+                    Some(TypedPropertyValue::Display(Display::Box(DisplayBox::None)))
+                )
+            }) {
+                return false;
+            }
+            parent = dom.parent(id);
+        }
+        true
+    }
+
     fn lookup_computed_property(
         &self,
         dom: &Dom,
@@ -966,18 +1257,45 @@ impl JsRuntime {
         property: &str,
     ) -> Option<String> {
         if property == "display"
-            && let Some(display) = style.and_then(ComputedStyle::legacy_clamp_display)
+            && let Some(style) = style
+            && let Some(display) = style.legacy_clamp_display()
         {
             return Some(
                 match display {
                     render_css::properties::Display::Normal {
                         outside: render_css::properties::DisplayOutside::Inline,
                         ..
-                    } => "inline-block",
+                    } if !self.cssom_display_must_blockify(dom, node, pseudo, style) => {
+                        "inline-block"
+                    }
                     _ => "flow-root",
                 }
                 .to_owned(),
             );
+        }
+        if property == "display"
+            && let Some(style) = style
+            && let Some(display) = self.cssom_contextual_display(dom, node, pseudo, style)
+        {
+            return Some(display);
+        }
+        // CSS Sizing's automatic minimum is resolved as zero outside
+        // in-flow flex/grid items. Keep explicit lengths and intrinsic
+        // keywords, and keep auto for the items whose min-content minimum
+        // actually depends on layout.
+        if matches!(
+            property,
+            "min-width" | "min-height" | "min-inline-size" | "min-block-size"
+        ) && let Some(style) = style
+            && matches!(
+                style.typed(property),
+                Some(render_css::properties::TypedPropertyValue::Size(
+                    render_css::properties::Size::Auto
+                ))
+            )
+            && !self.cssom_auto_minimum_is_content_based(dom, node, pseudo, style)
+        {
+            return Some("0px".to_owned());
         }
         if property == "-webkit-box-orient"
             && let Some(render_css::properties::TypedPropertyValue::LegacyBoxOrient(value)) =
@@ -1004,6 +1322,12 @@ impl JsRuntime {
             && let Some(value) = style.and_then(|style| style.typed(property))
         {
             return Some(value.to_css());
+        }
+        if property == "line-height"
+            && let Some(style) = style
+            && let Some(value) = self.cssom_line_height(dom, style)
+        {
+            return Some(value);
         }
         if let Some(value) = self.computed_absolute_length(dom, style, property) {
             return Some(value);
@@ -1659,5 +1983,122 @@ impl JsRuntime {
                 "incompatible CSSStyleDeclaration method receiver",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod contextual_display_tests {
+    use crate::JsRuntime;
+    use render_css::cascade::{CascadeInput, CascadeOrigin};
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+    use render_css::stylesheet::parse_stylesheet;
+    use render_html::parse_document;
+
+    #[test]
+    fn computed_display_and_auto_minimum_follow_box_context_not_specified_display() {
+        let mut parsed = parse_document(
+            "<!doctype html><div class=flex><span id=a></span><span id=b></span><span id=c></span><span id=d></span><span id=e></span><span id=f></span><span id=g></span><div class=contents><div class=contents><span id=h></span></div></div></div><div class=grid><span id=i></span><span id=j></span><span id=k></span><span id=l></span></div><div><span id=m></span><span id=n></span><span id=o></span><span id=p></span><span id=q></span><span id=r></span><span id=s></span><span id=t></span><span id=u></span></div>",
+        );
+        let sheet = parse_stylesheet(
+            ".flex{display:flex}.grid{display:grid}.contents{display:contents} \
+             #a,#i,#m,#q,#r,#s{display:inline} \
+             #b,#j,#n{display:inline-block} \
+             #c,#k,#o{display:inline-flex} \
+             #d,#l,#p{display:inline-grid} \
+             #e{display:inline;position:absolute} #f{display:none} #g{display:contents} \
+             #h{display:inline-table} #q{position:fixed} #r{float:left} \
+             #s{min-width:max-content;min-height:12px} \
+             #t{display:inline flow-root} #u{display:inline list-item}",
+        );
+        let styles = compute_document_styles(
+            &parsed.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime.install_computed_styles(parsed.dom.revision(), &styles);
+        let result = runtime
+            .execute(
+                &mut parsed.dom,
+                "'abcdefghijklmnopqrstu'.split('').map(function(id){var s=getComputedStyle(document.getElementById(id));return [s.display,s.minWidth,s.minHeight].join(':');}).join('|')",
+            )
+            .expect("contextual CSSOM values");
+        // Independently measured Chrome 159 on the same authored display,
+        // position and contents combinations. No layout dimensions or
+        // private page assumptions are substituted.
+        assert_eq!(
+            result.value.to_js_string().to_lossy(),
+            concat!(
+                "block:auto:auto|block:auto:auto|flex:auto:auto|grid:auto:auto|",
+                "block:0px:0px|none:0px:0px|contents:0px:0px|table:auto:auto|",
+                "block:auto:auto|block:auto:auto|flex:auto:auto|grid:auto:auto|",
+                "inline:0px:0px|inline-block:0px:0px|inline-flex:0px:0px|inline-grid:0px:0px|",
+                "block:0px:0px|block:0px:0px|inline:max-content:12px|",
+                "inline-block:0px:0px|inline list-item:0px:0px"
+            ),
+        );
+    }
+    #[test]
+    fn canonical_display_preserves_legacy_box_and_resolves_hidden_auto_minimum() {
+        let mut parsed = parse_document(
+            "<!doctype html><html id=root><body><div class=hidden><div class=flex><span id=a></span><div class=contents><span id=b></span></div></div></div><div class=flex><span id=c></span><span id=d></span><span id=e></span><span id=f></span></div><div class=legacy><span id=g></span></div><span id=h></span><span id=i></span><span id=j></span><span id=k></span><span id=l></span><span id=m></span></body></html>",
+        );
+        let sheet = parse_stylesheet(
+            "#root{display:contents}.hidden{display:none}.flex{display:flex}.contents{display:contents}.legacy{display:-webkit-box}              #a,#b,#g{display:inline} #c{display:-webkit-inline-box}              #d{display:-webkit-inline-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}              #e{display:-webkit-flex} #f{display:none}              #h{display:flow block list-item} #i{display:grid inline}              #j{display:inline flow-root list-item;float:left}              #k{display:inline ruby;position:absolute}              #l{display:run-in flow-root} #m{display:-webkit-inline-box}",
+        );
+        let styles = compute_document_styles(
+            &parsed.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime.install_computed_styles(parsed.dom.revision(), &styles);
+        let result = runtime.execute(
+            &mut parsed.dom,
+            "['root','a','b','c','d','e','f','g','h','i','j','k','l','m'].map(function(id){var s=getComputedStyle(document.getElementById(id));return [s.display,s.minWidth,s.minHeight].join(':');}).join('|')",
+        ).expect("typed display CSSOM values");
+        assert_eq!(
+            result.value.to_js_string().to_lossy(),
+            concat!(
+                "block:0px:0px|block:0px:0px|block:0px:0px|",
+                "-webkit-box:auto:auto|flow-root:auto:auto|flex:auto:auto|none:0px:0px|",
+                "inline:0px:0px|list-item:0px:0px|inline-grid:0px:0px|",
+                "flow-root list-item:0px:0px|block ruby:0px:0px|run-in flow-root:0px:0px|",
+                "-webkit-inline-box:0px:0px"
+            ),
+        );
+    }
+    #[test]
+    fn cssom_line_height_uses_current_font_for_factor_but_inherited_absolute_length() {
+        let parsed_html = "<!doctype html><div id=p style='font-size:20px;line-height:150%'><span id=a style='font-size:10px'>A</span></div><div id=q style='font-size:20px;line-height:calc(3 / 2)'><span id=b style='font-size:10px'>B</span></div><div id=r style='font-size:20px;line-height:calc(1em + 10px)'><span id=c style='font-size:10px'>C</span></div><div id=d style='font-size:14px;line-height:1.67'>D</div><div id=e style='line-height:normal'>E</div>";
+        let mut parsed = parse_document(parsed_html);
+        let styles = compute_document_styles(
+            &parsed.dom,
+            &[],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime.install_computed_styles(parsed.dom.revision(), &styles);
+        let result = runtime.execute(
+            &mut parsed.dom,
+            "['p','a','q','b','r','c','d','e'].map(function(id){return getComputedStyle(document.getElementById(id)).lineHeight;}).join('|')",
+        ).expect("line-height CSSOM resolved values");
+        assert_eq!(
+            result.value.to_js_string().to_lossy(),
+            "30px|30px|30px|15px|30px|30px|23.38px|normal"
+        );
     }
 }

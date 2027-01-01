@@ -371,12 +371,17 @@ impl JsRuntime {
                     self.time_to_string(dom, time, &first)?,
                 )))
             }
-            // `toJSON` and `toLocaleString` take no options, so none are read.
-            TemporalMethod::ToJSON | TemporalMethod::ToLocaleString => {
+            // toJSON ignores arguments, whereas locale formatting uses
+            // the intrinsic formatter's time-only fields and options.
+            TemporalMethod::ToJSON => {
                 let time = self.time_of(receiver)?;
                 Ok(JsValue::String(
                     self.time_to_string(dom, time, &JsValue::Undefined)?.into(),
                 ))
+            }
+            TemporalMethod::ToLocaleString => {
+                let time = self.time_of(receiver)?;
+                self.intl_temporal_to_locale_string(dom, TemporalValue::PlainTime(time), arguments)
             }
             TemporalMethod::ValueOf => Err(JsError::type_error(
                 "Temporal.PlainTime cannot be converted to a primitive; use compare() or toString()",

@@ -33,6 +33,8 @@ mod columns;
 mod flex;
 mod grid;
 mod inline;
+mod inline_boundary;
+mod inline_geometry;
 pub(crate) mod resolve;
 mod root_overflow;
 mod table;
@@ -620,6 +622,7 @@ fn run_reference_layout_once(
         containers,
         fragments: Vec::new(),
         inline_bidi: BTreeMap::new(),
+        inline_boundary_anchors: BTreeMap::new(),
         diagnostics: Vec::new(),
         intrinsic_sizing_refusals: intrinsic_sizing_observation_enabled().then(BTreeMap::new),
         inline_characters: 0,
@@ -733,6 +736,7 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
                 )
             })
         });
+    let inline_boxes = solver.finalized_inline_boxes(root);
     let fragments = FragmentTree::new_with_document_extent(
         solver.formatting.dom_revision,
         solver.options.viewport,
@@ -741,6 +745,7 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
         scrollable_content_size,
         document_element,
     )
+    .with_inline_boxes(inline_boxes)
     .with_viewport_scrollport_size(solver.initial_containing_rect.size)
     .with_sticky_constraints(sticky)
     .with_scrollports(clips);
@@ -770,6 +775,10 @@ struct Solver<'a> {
     /// them; descendants of an atomic inline are not top-level inline content
     /// and never appear here.
     inline_bidi: BTreeMap<FragmentId, InlineBidiPlacement>,
+    /// Empty/collapsed inline cursor rectangles relative to the actual inline
+    /// container fragment. Speculative layout must discard/remap them with
+    /// that fragment's identity.
+    inline_boundary_anchors: BTreeMap<FragmentId, Vec<crate::fragment::InlineBoxSegment>>,
     diagnostics: Vec<LayoutDiagnostic>,
     intrinsic_sizing_refusals: Option<BTreeMap<IntrinsicSizingRefusal, usize>>,
     inline_characters: usize,
@@ -1157,6 +1166,9 @@ impl Solver<'_> {
         let index = usize::try_from(root.as_u32()).unwrap_or(self.fragments.len());
         if index < self.fragments.len() {
             self.fragments.truncate(index);
+            if self.inline_boundary_anchors.range(root..).next().is_some() {
+                let _discarded = self.inline_boundary_anchors.split_off(&root);
+            }
             // Speculative flex/grid/float measurement reuses truncated ids.
             // Never let a removed fixed fragment's axes or containing-block
             // identity apply to the subsequently allocated replacement.
@@ -1195,6 +1207,18 @@ impl Solver<'_> {
         obsolete: &[FragmentId],
         remap: &HashMap<FragmentId, FragmentId>,
     ) {
+        if !self.inline_boundary_anchors.is_empty() {
+            for id in obsolete {
+                self.inline_boundary_anchors.remove(id);
+            }
+            let mut replacements = Vec::new();
+            for (&old, &new) in remap {
+                if let Some(boundaries) = self.inline_boundary_anchors.remove(&old) {
+                    replacements.push((new, boundaries));
+                }
+            }
+            self.inline_boundary_anchors.extend(replacements);
+        }
         if self.fixed_relocations.is_empty() {
             return;
         }

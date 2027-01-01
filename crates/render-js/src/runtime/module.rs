@@ -30,7 +30,7 @@ use super::types::{Binding, BindingRead, Environment, EnvironmentRecord, Promise
 use crate::module::{IMPORT_META_BINDING, ImportName, ImportPhase, ModuleInfo};
 use crate::parser::{Statement, VariableKind};
 use crate::value::{NamespaceExport, ObjectHost};
-use crate::{CompiledScript, JsError, JsRuntime, JsValue, ObjectId, ScriptOutcome};
+use crate::{CompiledScript, JsError, JsRuntime, JsValue, ObjectId, RealmId, ScriptOutcome};
 use render_dom::Dom;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -78,6 +78,10 @@ pub struct PendingModuleLoad {
     pub specifier: String,
     /// Import attributes as `(key, value)` pairs.
     pub attributes: Vec<(String, String)>,
+    /// A nested browsing context requires its own same-origin fetch policy.
+    /// The embedding must not use the parent document's import map or follow
+    /// a cross-origin dependency/redirect for this request.
+    pub nested_origin: Option<String>,
 }
 
 /// One compiled module and its specifier resolutions, handed to the runtime
@@ -94,6 +98,8 @@ pub(super) struct PendingModuleImportState {
     promise: usize,
     object: ObjectId,
     phase: ImportPhase,
+    realm: RealmId,
+    nested_owner: Option<RealmId>,
 }
 
 /// The status of a cyclic module record (ECMA-262 16.2.1.5).
@@ -438,7 +444,16 @@ impl JsRuntime {
             .iter()
             .rev()
             .find_map(|environment| environment.borrow().module.clone())
-            .unwrap_or_else(|| self.realm.document_base_url())
+            .unwrap_or_else(|| {
+                let context = &self.contexts[self.current_realm().0];
+                if context.frame.is_some() || context.module_scope_owner.is_some() {
+                    self.script_filename
+                        .clone()
+                        .unwrap_or_else(|| context.base.to_string())
+                } else {
+                    self.realm.document_base_url()
+                }
+            })
     }
 
     /// `import(specifier, options)` (ECMA-262 13.3.10.1), and its deferred and
@@ -453,12 +468,15 @@ impl JsRuntime {
         phase: ImportPhase,
     ) -> Result<JsValue, JsError> {
         let (promise, object) = self.create_promise_record()?;
-        let referrer = self.active_script_or_module();
-        let specifier = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        let options = arguments.get(1).cloned();
-        let request = self.import_request(dom, &specifier, options.as_ref());
-        self.start_import(&referrer, request, promise, object, phase)?;
-        Ok(JsValue::Object(object))
+        self.with_transient_roots(&[object], |runtime| {
+            let referrer = runtime.active_script_or_module();
+            let specifier = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+            let options = arguments.get(1).cloned();
+            let request = runtime.import_request(dom, &specifier, options.as_ref());
+            let nested_origin = runtime.nested_module_scope(dom);
+            runtime.start_import(&referrer, request, nested_origin, promise, object, phase)?;
+            Ok(JsValue::Object(object))
+        })
     }
 
     /// Starts an import of the `request` (a specifier and its attributes) made
@@ -470,29 +488,48 @@ impl JsRuntime {
         &mut self,
         referrer: &str,
         request: Result<(String, Vec<(String, String)>), JsError>,
+        nested_origin: Result<Option<(RealmId, String)>, JsError>,
         promise: usize,
         object: ObjectId,
         phase: ImportPhase,
     ) -> Result<(), JsError> {
-        let (specifier, attributes) = match request {
-            Ok(request) => request,
-            Err(error) => {
+        let ((specifier, attributes), nested_origin) = match (request, nested_origin) {
+            (Ok(request), Ok(origin)) => (request, origin),
+            (Err(error), _) | (_, Err(error)) => {
                 let reason = self.error_value(&error);
                 self.reject_promise(promise, &reason);
                 return Ok(());
             }
         };
+        // The optional synchronous host loader has no per-hop origin, MIME or
+        // redirect checks. Child graphs must go through the browser policy.
+        if nested_origin.is_some() && self.module_loader.is_some() {
+            let error = JsError::type_error("nested imports require an origin-restricted loader");
+            let reason = self.error_value(&error);
+            self.reject_promise(promise, &reason);
+            return Ok(());
+        }
+        if nested_origin.is_some() && !attributes.is_empty() {
+            let error = JsError::type_error("nested import attributes are not supported");
+            let reason = self.error_value(&error);
+            self.reject_promise(promise, &reason);
+            return Ok(());
+        }
         // No synchronous loader: hand the request to the embedding, which
         // fetches through render-net (honouring the document's import map) and
         // calls resolve_dynamic_import when the graph is declared.
         if self.module_loader.is_none() {
             let id = self.next_module_load_id;
             self.next_module_load_id = self.next_module_load_id.saturating_add(1);
+            let realm = self.current_realm();
+            let (nested_owner, nested_origin) =
+                nested_origin.map_or((None, None), |(owner, origin)| (Some(owner), Some(origin)));
             self.pending_module_loads.push(PendingModuleLoad {
                 id,
                 referrer: referrer.to_owned(),
                 specifier,
                 attributes,
+                nested_origin,
             });
             self.pending_module_imports.insert(
                 id,
@@ -500,6 +537,8 @@ impl JsRuntime {
                     promise,
                     object,
                     phase,
+                    realm,
+                    nested_owner,
                 },
             );
             self.pending_module_targets.insert(id, object);
@@ -600,6 +639,18 @@ impl JsRuntime {
         self.pending_module_loads.is_empty() && self.pending_module_imports.is_empty()
     }
 
+    /// Is the pending request still associated with an active child (or
+    /// an ordinary non-child realm)? Call before each module fetch round.
+    pub fn pending_module_load_allowed(&mut self, dom: &mut Dom, id: u64) -> bool {
+        let Some(state) = self.pending_module_imports.get(&id) else {
+            return false;
+        };
+        let owner = state.nested_owner;
+        let target_owner = self.nested_module_owner(state.realm);
+        owner.is_none_or(|owner| self.nested_module_owner_allowed(dom, owner))
+            && target_owner.is_none_or(|owner| self.nested_module_owner_allowed(dom, owner))
+    }
+
     /// Finish one asynchronous dynamic import after its graph was fetched.
     ///
     /// Every unit is declared before linking, so a link failure rejects the
@@ -607,8 +658,8 @@ impl JsRuntime {
     ///
     /// # Errors
     ///
-    /// Propagates a module declaration error; link/evaluation failures reject
-    /// the promise and return `Ok`.
+    /// Graph declaration, link and evaluation failures reject the import
+    /// promise in the realm that initiated the load.
     pub fn resolve_dynamic_import(
         &mut self,
         dom: &mut Dom,
@@ -616,34 +667,58 @@ impl JsRuntime {
         entry_key: &str,
         units: &[DynamicModuleUnit],
     ) -> Result<(), JsError> {
+        if !self.pending_module_load_allowed(dom, id) {
+            self.reject_dynamic_import(id, "nested module import no longer has an active context");
+            return Ok(());
+        }
         let Some(state) = self.pending_module_imports.remove(&id) else {
             return Ok(());
         };
-        self.pending_module_targets.remove(&id);
-        for unit in units {
-            if !self.modules().contains_key(&unit.key) {
-                self.declare_module(&unit.key, &unit.compiled, unit.resolutions.clone())?;
+        self.with_realm(state.realm, |runtime| {
+            let result = (|| {
+                for unit in units {
+                    if !runtime.modules().contains_key(&unit.key) {
+                        runtime.declare_module(
+                            &unit.key,
+                            &unit.compiled,
+                            unit.resolutions.clone(),
+                        )?;
+                    }
+                }
+                runtime.continue_dynamic_import(
+                    dom,
+                    entry_key,
+                    state.promise,
+                    state.object,
+                    state.phase,
+                )
+            })();
+            if let Err(error) = result {
+                let reason = runtime.error_value(&error);
+                runtime.reject_promise(state.promise, &reason);
             }
-        }
-        if let Err(error) =
-            self.continue_dynamic_import(dom, entry_key, state.promise, state.object, state.phase)
-        {
-            let reason = self.error_value(&error);
-            self.reject_promise(state.promise, &reason);
-        }
+        });
+        self.pending_module_targets.remove(&id);
         Ok(())
     }
 
     /// Reject one asynchronous dynamic import (fetch, decode or resolution
     /// failure) with a `TypeError`.
     pub fn reject_dynamic_import(&mut self, id: u64, message: impl Into<String>) {
+        self.reject_dynamic_import_error(id, JsError::type_error(message));
+    }
+
+    /// Reject with the actual error from module parsing or linking, rather
+    /// than misclassifying every failure as a network TypeError.
+    pub fn reject_dynamic_import_error(&mut self, id: u64, error: JsError) {
         let Some(state) = self.pending_module_imports.remove(&id) else {
             return;
         };
+        self.with_realm(state.realm, |runtime| {
+            let reason = runtime.error_value(&error);
+            runtime.reject_promise(state.promise, &reason);
+        });
         self.pending_module_targets.remove(&id);
-        let error = JsError::type_error(message.into());
-        let reason = self.error_value(&error);
-        self.reject_promise(state.promise, &reason);
     }
 
     /// `ContinueDynamicImport`'s `onLoadFulfilled` (ECMA-262 13.3.10.1): link the

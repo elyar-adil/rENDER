@@ -2266,6 +2266,7 @@ impl Solver<'_> {
             positioning_containing,
             positioning_containing_rtl,
             InlineTextContextSource {
+                container_fragment: fragment,
                 // An anonymous block borrows its parent's style source, so
                 // `text-indent`, `overflow` and `text-overflow` all resolve on
                 // the element that actually carries them.

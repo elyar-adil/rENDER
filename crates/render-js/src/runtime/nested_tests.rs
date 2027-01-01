@@ -846,3 +846,97 @@ fn script_content_handler_idl_replacement_does_not_reactivate_unchanged_markup()
         .unwrap();
     assert_eq!(run(&mut dom, &mut runtime, "log.join()"), "idl,new-content");
 }
+
+#[test]
+fn child_and_its_shadow_realms_share_the_child_module_scope_until_detached() {
+    let html = "<body><iframe srcdoc=\"<p>child</p>\"></iframe></body>";
+    let (mut dom, mut runtime) = page(html, BTreeMap::new());
+    runtime.set_nested_network_allowed(true);
+    settle(&mut dom, &mut runtime);
+    let child = crate::RealmId(
+        runtime
+            .contexts
+            .iter()
+            .position(|context| context.frame.is_some())
+            .unwrap(),
+    );
+    let script = crate::CompiledScript::compile(
+        r#"globalThis.s=new ShadowRealm(); globalThis.log=[];
+        import('./normal.js').catch(e=>log.push(e.name));
+        s.importValue('./shadow.js','x').catch(e=>log.push(e.name));
+        s.evaluate("import('./wrapped.js').catch(()=>{}); 0");"#,
+        &RuntimeLimits::default(),
+    )
+    .unwrap();
+    runtime
+        .with_realm(child, |rt| rt.execute_nested(&mut dom, &script))
+        .unwrap();
+    let pending = runtime.take_pending_module_loads();
+    assert_eq!(pending.len(), 3);
+    assert!(pending.iter().all(|request| {
+        request.nested_origin.as_deref() == Some("http://example.test")
+            && request.referrer == PAGE_URL
+    }));
+    for request in &pending {
+        assert!(runtime.pending_module_load_allowed(&mut dom, request.id));
+    }
+    run(
+        &mut dom,
+        &mut runtime,
+        "document.querySelector('iframe').remove();",
+    );
+    for request in &pending {
+        assert!(!runtime.pending_module_load_allowed(&mut dom, request.id));
+        runtime.reject_dynamic_import(request.id, "detached");
+    }
+    settle(&mut dom, &mut runtime);
+    assert!(runtime.pending_module_load_queue_empty());
+}
+
+#[test]
+fn child_document_lifecycle_is_independent_and_visible_from_parent() {
+    let html = "<body><iframe id=f src='/child' onload=\"marks.push('frame:'+this.contentDocument.readyState+':'+(this.contentDocument.defaultView===this.contentWindow))\"></iframe></body>";
+    let child = r"<!doctype html><script>
+        parent.marks.push('script:'+document.readyState+':'+parent.document.readyState);
+        document.addEventListener('readystatechange',()=>parent.marks.push('state:'+document.readyState));
+        document.addEventListener('DOMContentLoaded',e=>parent.marks.push('document:'+document.readyState+':'+(e.target===document)));
+        addEventListener('DOMContentLoaded',e=>parent.marks.push('window:'+e.bubbles));
+        addEventListener('load',()=>parent.marks.push('load:'+document.readyState));
+    </script>";
+    let (mut dom, mut runtime) = page(
+        html,
+        BTreeMap::from([("http://example.test/child".into(), child.into())]),
+    );
+    runtime.set_document_ready_state(crate::DocumentReadyState::Interactive);
+    runtime.set_nested_network_allowed(true);
+    run(&mut dom, &mut runtime, "var marks=[];");
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "marks.join(',')"),
+        "script:loading:interactive,state:interactive,document:interactive:true,window:true,state:complete,load:complete,frame:complete:true"
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            "document.readyState+':'+document.getElementById('f').contentDocument.readyState"
+        ),
+        "interactive:complete"
+    );
+}
+
+#[test]
+fn iframe_load_idl_replacement_takes_precedence_over_unchanged_markup() {
+    let (mut dom, mut runtime) = page(
+        "<body><iframe id=f srcdoc='<p>child</p>' onload=\"marks.push('markup')\"></iframe></body>",
+        BTreeMap::new(),
+    );
+    runtime.set_nested_network_allowed(true);
+    run(
+        &mut dom,
+        &mut runtime,
+        "var marks=[];document.getElementById('f').onload=()=>marks.push('assigned');",
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(run(&mut dom, &mut runtime, "marks.join(',')"), "assigned");
+}

@@ -51,6 +51,11 @@ jobs:
           "SYSTEM_DEPS_DAV1D_INCLUDE=$(Join-Path $prefix 'include')" >> $env:GITHUB_ENV
           (Join-Path $prefix "bin") >> $env:GITHUB_PATH
 
+      - name: Verify real Windows CJK metric test fonts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/check_windows_cjk_fonts.ps1
+
       - uses: Swatinem/rust-cache@v2
         with:
           # Only the engine workspace. The standalone roots under tests/ are their own
@@ -76,6 +81,10 @@ jobs:
 
       - name: Site neutrality
         run: python tools/check_site_neutrality.py
+
+      - name: Record actual Windows selected face and line metrics
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p render-browser --lib font_backend::tests::normal_line_height_follows_the_selected_face -- --exact --nocapture
 
       - name: Test workspace
         if: runner.os != 'Linux'

@@ -128,21 +128,48 @@ pub fn resolve_length_expr(input: &str, context: &LengthContext) -> Result<f64, 
     }
 }
 
-/// Resolve a line-height math expression. A length or percentage resolves
-/// in pixels; a unitless number multiplies the element font size.
+/// Computed line-height retains the distinction required by inheritance:
+/// a unitless factor multiplies each descendant's own font size, while a
+/// computed length is inherited as that absolute length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ComputedLineHeight {
+    Number(f64),
+    Length(f64),
+}
+
+/// Resolve a line-height expression's computed numeric kind. Percentages
+/// and font-relative lengths resolve in the declaration's font context;
+/// unitless math remains a factor rather than becoming pixels.
+/// # Errors
+/// Returns an error for invalid dimensions or missing required metrics.
+pub fn compute_line_height_expr(
+    input: &str,
+    context: &LengthContext,
+) -> Result<ComputedLineHeight, CssValueError> {
+    let result = resolve_numeric_expr(input, context)?;
+    if !result.value.is_finite() {
+        return Err(CssValueError::at(0, "non-finite line height"));
+    }
+    let value = result.value.max(0.0);
+    Ok(match result.kind {
+        NumericKind::Length => ComputedLineHeight::Length(value),
+        NumericKind::Number => ComputedLineHeight::Number(value),
+    })
+}
+
+/// Resolve the used line height of an element. Unitless factors multiply
+/// the element's font size; computed lengths are already CSS pixels.
 /// # Errors
 /// Returns an error for invalid dimensions or missing required metrics.
 pub fn resolve_line_height_expr(
     input: &str,
     context: &LengthContext,
 ) -> Result<f64, CssValueError> {
-    let result = resolve_numeric_expr(input, context)?;
-    let used = match result.kind {
-        NumericKind::Length => result.value,
-        NumericKind::Number => result.value * context.em_base,
+    let used = match compute_line_height_expr(input, context)? {
+        ComputedLineHeight::Length(value) => value,
+        ComputedLineHeight::Number(value) => value * context.em_base,
     };
     if used.is_finite() {
-        // CSS math functions clamp to the property's non-negative range.
         Ok(used.max(0.0))
     } else {
         Err(CssValueError::at(0, "non-finite line height"))
@@ -547,7 +574,16 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        Ok(factor)
+        if factor.is_finite() {
+            Ok(factor)
+        } else {
+            // An unavailable context must fail before min()/max()/clamp()
+            // can accidentally choose another finite argument.
+            Err(CssValueError::at(
+                offset,
+                format!("CSS length unit '{unit}' requires a known basis"),
+            ))
+        }
     }
 
     fn parse_identifier(&mut self) -> String {

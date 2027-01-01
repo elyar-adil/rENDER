@@ -1539,6 +1539,11 @@ impl Compiler {
 
     /// Explode a call's callee, keeping a method call's receiver intact.
     fn explode_callee(&mut self, callee: &Expr, later_suspends: bool) -> Result<Expr, JsError> {
+        if crate::parser::import_call_phase(callee).is_some() {
+            // The reserved import keyword is not a value to spill before
+            // an awaited argument. Preserve its syntactic phase.
+            return Ok(callee.clone());
+        }
         match callee {
             Expr::Member {
                 object,

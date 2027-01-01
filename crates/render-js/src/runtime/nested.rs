@@ -29,8 +29,8 @@ use url::Url;
 use super::builtins::dom_exception::DomExceptionName;
 use super::{INTRINSICS_PRELUDE_SOURCE, JsRuntime, PRELUDE_SOURCE};
 use crate::{
-    FetchCredentials, FetchOutcome, JsError, JsValue, NavigationRequest, ObjectId, PendingFetch,
-    RealmId, TimerRequest,
+    DocumentReadyState, FetchCredentials, FetchOutcome, JsError, JsValue, NavigationRequest,
+    ObjectId, PendingFetch, RealmId, TimerRequest,
 };
 
 /// The host's source of the documents and scripts that nested browsing
@@ -57,6 +57,11 @@ pub(super) struct BrowsingContextRecord {
     pub(super) origin: String,
     /// The iframe element that embeds the context, `None` for the page.
     pub(super) frame: Option<NodeId>,
+    /// Non-document realms created by a child (e.g. `ShadowRealm` or worker)
+    /// cannot escape the child document's module fetch restrictions.
+    pub(super) module_scope_owner: Option<RealmId>,
+    /// The parser lifecycle of this document; never use the parent's state.
+    pub(super) ready_state: DocumentReadyState,
 }
 
 impl BrowsingContextRecord {
@@ -68,6 +73,8 @@ impl BrowsingContextRecord {
             base: url,
             origin,
             frame,
+            module_scope_owner: None,
+            ready_state: DocumentReadyState::Loading,
         }
     }
 }
@@ -246,6 +253,42 @@ impl JsRuntime {
         (!http || self.nested_network_allowed) && !self.root_meta_csp(dom)
     }
 
+    /// The network scope of a dynamic import initiated by a child document.
+    /// Until cross-origin `WindowProxy` and child import maps are implemented,
+    /// the browser may only load an exact same-origin module graph without
+    /// redirects, in a still-connected context whose policy permits it.
+    pub(super) fn nested_module_scope(
+        &mut self,
+        dom: &mut Dom,
+    ) -> Result<Option<(RealmId, String)>, JsError> {
+        let Some(realm) = self.nested_module_owner(self.current_realm()) else {
+            return Ok(None);
+        };
+        if !self.nested_module_owner_allowed(dom, realm) {
+            return Err(JsError::type_error(
+                "nested module import blocked by document policy",
+            ));
+        }
+        Ok(Some((realm, self.contexts[realm.0].origin.clone())))
+    }
+
+    pub(super) fn nested_module_owner(&self, realm: RealmId) -> Option<RealmId> {
+        let context = &self.contexts[realm.0];
+        context.frame.map(|_| realm).or(context.module_scope_owner)
+    }
+
+    /// Recheck a graph's initiating child on each browser fetch round and
+    /// settlement. A stale or policy-denied document cannot schedule more
+    /// module requests or evaluate the old graph in a new realm.
+    pub(super) fn nested_module_owner_allowed(&mut self, dom: &mut Dom, realm: RealmId) -> bool {
+        self.sync_nested_contexts(dom);
+        self.contexts[realm.0].frame.is_some_and(|frame| {
+            self.frames.get(&frame) == Some(&FrameState::Realm(realm))
+                && !frame_restricted(dom, frame)
+                && same_origin_http(&self.contexts[realm.0].base, &self.contexts[realm.0].origin)
+        }) && self.nested_network_permitted(dom)
+    }
+
     /// Discover parser-connected frames and report whether any current child
     /// document still delays the top-level window load event.
     #[must_use]
@@ -411,6 +454,9 @@ impl JsRuntime {
         let document = dom.graft_document(Dom::new());
         match self.create_browsing_context(dom, document, &blank_url(), Some(frame)) {
             Ok(realm) => {
+                // The temporary initial about:blank document already exists
+                // while a later network navigation is being prepared.
+                self.contexts[realm.0].ready_state = DocumentReadyState::Complete;
                 self.link_context(dom, realm);
                 self.frames.insert(frame, FrameState::Realm(realm));
             }
@@ -459,6 +505,8 @@ impl JsRuntime {
                 base: self.contexts[creator.0].base.clone(),
                 origin: self.contexts[creator.0].origin.clone(),
                 frame,
+                module_scope_owner: None,
+                ready_state: DocumentReadyState::Loading,
             },
             _ => BrowsingContextRecord::own(document, url.clone(), frame),
         }
@@ -592,7 +640,7 @@ impl JsRuntime {
                 );
                 return Ok(());
             }
-            // We do not yet implement cross-origin WindowProxy isolation. Do
+            // We do not yet implement cross-origin `WindowProxy` isolation. Do
             // not expose a foreign document, even if its server permits CORS.
             self.frames.insert(frame, FrameState::Refused);
             self.schedule(InternalTask::FrameLoad { frame, generation });
@@ -654,11 +702,63 @@ impl JsRuntime {
         realm: RealmId,
     ) -> Result<(), JsError> {
         self.sync_nested_contexts(dom);
-        if self.current_frame_generation(dom, frame, generation) {
+        if !self.current_frame_generation(dom, frame, generation)
+            || self.frames.get(&frame) != Some(&FrameState::Realm(realm))
+        {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if self.contexts[realm.0].ready_state == DocumentReadyState::Loading {
+            result = self.dispatch_child_ready_state(dom, realm, DocumentReadyState::Interactive);
+            self.sync_nested_contexts(dom);
+            if !self.current_frame_generation(dom, frame, generation)
+                || self.frames.get(&frame) != Some(&FrameState::Realm(realm))
+            {
+                return result;
+            }
+            if let Some(document) = self.contexts[realm.0].document {
+                let dispatched = self.with_realm(realm, |runtime| {
+                    let event = runtime.create_event_object(
+                        "DOMContentLoaded",
+                        true,
+                        false,
+                        false,
+                        true,
+                    )?;
+                    runtime.dispatch_prepared_event(dom, document, event, "DOMContentLoaded", true)
+                });
+                result = result.and(dispatched.map(|_| ()));
+            }
+            self.sync_nested_contexts(dom);
+        }
+        if self.current_frame_generation(dom, frame, generation)
+            && self.frames.get(&frame) == Some(&FrameState::Realm(realm))
+        {
             self.frames_ready_for_window_load
                 .insert(frame, (generation, realm));
         }
-        self.advance_waiting_load_events(dom)
+        result.and(self.advance_waiting_load_events(dom))
+    }
+
+    fn dispatch_child_ready_state(
+        &mut self,
+        dom: &mut Dom,
+        realm: RealmId,
+        state: DocumentReadyState,
+    ) -> Result<(), JsError> {
+        let Some(document) = self.contexts[realm.0].document else {
+            return Ok(());
+        };
+        if self.contexts[realm.0].ready_state == state {
+            return Ok(());
+        }
+        self.contexts[realm.0].ready_state = state;
+        self.with_realm(realm, |runtime| {
+            let event =
+                runtime.create_event_object("readystatechange", false, false, false, true)?;
+            runtime.dispatch_prepared_event(dom, document, event, "readystatechange", false)
+        })?;
+        Ok(())
     }
 
     /// Delay each window's load event until its connected descendant frames
@@ -679,9 +779,21 @@ impl JsRuntime {
         let mut load_result = Ok(());
         for (frame, generation, realm) in ready {
             self.frames_ready_for_window_load.remove(&frame);
-            if self.current_frame_generation(dom, frame, generation) {
-                let result = self.dispatch_window_load(dom, realm);
-                self.schedule(InternalTask::FrameLoad { frame, generation });
+            if self.current_frame_generation(dom, frame, generation)
+                && self.frames.get(&frame) == Some(&FrameState::Realm(realm))
+            {
+                let result =
+                    self.dispatch_child_ready_state(dom, realm, DocumentReadyState::Complete);
+                self.sync_nested_contexts(dom);
+                let result = if self.current_frame_generation(dom, frame, generation)
+                    && self.frames.get(&frame) == Some(&FrameState::Realm(realm))
+                {
+                    let result = result.and(self.dispatch_window_load(dom, realm));
+                    self.schedule(InternalTask::FrameLoad { frame, generation });
+                    result
+                } else {
+                    result
+                };
                 load_result = load_result.and(result);
             }
         }

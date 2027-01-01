@@ -815,12 +815,19 @@ impl JsRuntime {
     /// The ECMAScript built-ins are a fixed script that installs in any fresh
     /// realm, so a failure there is a bug in the runtime.
     pub fn create_realm(&mut self, dom: &mut Dom) -> RealmId {
+        let owner = self.nested_module_owner(self.current_realm());
         let realm = self.realm.create_realm();
-        self.push_realm_state(BrowsingContextRecord::own(
+        let mut context = BrowsingContextRecord::own(
             None,
             Url::parse("about:blank").expect("constant URL"),
             None,
-        ));
+        );
+        if let Some(owner) = owner {
+            context.base = self.contexts[owner.0].base.clone();
+            context.origin.clone_from(&self.contexts[owner.0].origin);
+            context.module_scope_owner = Some(owner);
+        }
+        self.push_realm_state(context);
         self.with_realm(realm, |runtime| {
             runtime.run_self_hosted(dom, INTRINSICS_PRELUDE_SOURCE)
         })
@@ -1290,15 +1297,35 @@ impl JsRuntime {
 
     /// The state `document.readyState` reports.
     #[must_use]
-    pub const fn document_ready_state(&self) -> DocumentReadyState {
-        self.ready_state
+    pub fn document_ready_state(&self) -> DocumentReadyState {
+        self.ready_state_in_realm(self.current_realm())
+    }
+
+    fn ready_state_in_realm(&self, realm: RealmId) -> DocumentReadyState {
+        if realm == RealmId::default() {
+            self.ready_state
+        } else {
+            self.contexts[realm.0].ready_state
+        }
+    }
+
+    fn ready_state_of_document(&self, document: NodeId) -> DocumentReadyState {
+        self.realm_of_document(document)
+            .map_or(DocumentReadyState::Complete, |realm| {
+                self.ready_state_in_realm(realm)
+            })
     }
 
     /// Set the state `document.readyState` reports. The embedding calls this
     /// before it queues the matching lifecycle event, so a handler sees the
     /// state the event announces.
     pub fn set_document_ready_state(&mut self, state: DocumentReadyState) {
-        self.ready_state = state;
+        let realm = self.current_realm();
+        if realm == RealmId::default() {
+            self.ready_state = state;
+        } else {
+            self.contexts[realm.0].ready_state = state;
+        }
     }
 
     pub fn take_pending_timer_requests(&mut self) -> Vec<TimerRequest> {
@@ -1797,7 +1824,8 @@ impl JsRuntime {
             return Ok(true);
         }
         if (matches!(event_type, "load" | "DOMContentLoaded")
-            || event_type == "readystatechange" && self.ready_state != DocumentReadyState::Loading)
+            || event_type == "readystatechange"
+                && self.ready_state_of_document(target) != DocumentReadyState::Loading)
             && let Some(realm) = self.realm_of_document(target)
         {
             self.sync_body_load_content(dom, realm, false)?;

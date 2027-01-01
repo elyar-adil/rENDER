@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 use crate::import_map::{ImportMap, ImportMapMiss};
-use crate::js::{CompiledScript, RuntimeLimits};
+use crate::js::{CompiledScript, JsError, RuntimeLimits};
 
 /// Upper bound on distinct modules one graph will accept.
 pub const MAX_GRAPH_MODULES: usize = 2_048;
@@ -43,12 +43,21 @@ pub struct ModuleEntry {
     pub units: Vec<ModuleUnit>,
 }
 
+/// A real graph failure. The diagnostic names the resource for the host,
+/// while the error retains its original ECMAScript type for promise rejection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleGraphFailure {
+    pub diagnostic: String,
+    pub error: JsError,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModuleGraph {
     modules: BTreeMap<String, GraphModule>,
     requested: BTreeSet<String>,
     import_map: ImportMap,
-    diagnostics: Vec<String>,
+    reject_unhandled_attributes: bool,
+    failures: Vec<ModuleGraphFailure>,
 }
 
 /// The key a fetched module is stored under: its URL without a fragment.
@@ -70,6 +79,13 @@ impl ModuleGraph {
         self.import_map = import_map;
     }
 
+    /// Child graphs currently support JavaScript modules without import
+    /// attributes. Reject a module declaring other types before dependency
+    /// fetching: never execute it as ordinary JavaScript by accident.
+    pub fn reject_unhandled_attributes(&mut self, enabled: bool) {
+        self.reject_unhandled_attributes = enabled;
+    }
+
     /// The map currently used for bare specifiers.
     #[must_use]
     pub const fn import_map(&self) -> &ImportMap {
@@ -82,6 +98,12 @@ impl ModuleGraph {
         let mut fetched = base.clone();
         fetched.set_fragment(None);
         self.requested.insert(module_key(&fetched));
+        if self.reject_unhandled_attributes && compiled.has_module_import_attributes() {
+            self.record_load_failure(format!(
+                "module {key} declares unsupported import attributes"
+            ));
+            return;
+        }
         self.modules.insert(
             key.to_owned(),
             GraphModule {
@@ -107,13 +129,13 @@ impl ModuleGraph {
                 let target = match self.import_map.resolve(&base, &request) {
                     Ok(target) => target,
                     Err(ImportMapMiss::Blocked) => {
-                        self.diagnostics.push(format!(
+                        self.record_load_failure(format!(
                             "module specifier {request:?} in {key} is blocked by the import map"
                         ));
                         continue;
                     }
                     Err(ImportMapMiss::Unmapped) => {
-                        self.diagnostics.push(format!(
+                        self.record_load_failure(format!(
                             "module specifier {request:?} in {key} is not a URL and has no import-map entry"
                         ));
                         continue;
@@ -124,7 +146,7 @@ impl ModuleGraph {
                     module.resolutions.insert(request, target_key.clone());
                 }
                 if self.requested.len() >= MAX_GRAPH_MODULES {
-                    self.diagnostics.push(format!(
+                    self.record_load_failure(format!(
                         "module graph exceeds {MAX_GRAPH_MODULES} modules; {target_key} was not requested"
                     ));
                 } else if self.requested.insert(target_key) {
@@ -146,6 +168,14 @@ impl ModuleGraph {
         let key = module_key(requested);
         match outcome {
             Ok((final_url, source)) => match CompiledScript::compile_module(&source, limits) {
+                Ok(compiled)
+                    if self.reject_unhandled_attributes
+                        && compiled.has_module_import_attributes() =>
+                {
+                    self.record_load_failure(format!(
+                        "module {key} declares unsupported import attributes"
+                    ));
+                }
                 Ok(mut compiled) => {
                     compiled.set_source_name(final_url.as_str());
                     self.modules.insert(
@@ -157,13 +187,14 @@ impl ModuleGraph {
                         },
                     );
                 }
-                Err(error) => self
-                    .diagnostics
-                    .push(format!("module {key} failed to compile: {error}")),
+                Err(error) => self.failures.push(ModuleGraphFailure {
+                    diagnostic: format!("module {key} failed to compile: {error}"),
+                    error,
+                }),
             },
-            Err(message) => self
-                .diagnostics
-                .push(format!("module {key} failed to load: {message}")),
+            Err(message) => {
+                self.record_load_failure(format!("module {key} failed to load: {message}"))
+            }
         }
     }
 
@@ -172,9 +203,24 @@ impl ModuleGraph {
         self.modules.contains_key(key)
     }
 
-    /// Drain the problems found so far.
+    fn record_load_failure(&mut self, diagnostic: String) {
+        self.failures.push(ModuleGraphFailure {
+            error: JsError::type_error(diagnostic.clone()),
+            diagnostic,
+        });
+    }
+
+    /// Drain the problems found so far with their actual error types.
+    pub fn take_failures(&mut self) -> Vec<ModuleGraphFailure> {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Drain diagnostics for embedders that only need to display warnings.
     pub fn take_diagnostics(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.diagnostics)
+        self.take_failures()
+            .into_iter()
+            .map(|failure| failure.diagnostic)
+            .collect()
     }
 
     /// The entry module and everything reachable from it.
@@ -215,6 +261,72 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).expect("url")
+    }
+
+    #[test]
+    fn module_failures_keep_the_actual_parse_or_transport_error_kind() {
+        use crate::js::JsErrorKind;
+        let root = url("https://a.test/root.js");
+        let mut graph = ModuleGraph::new();
+        graph.complete(
+            &root,
+            Ok((root.clone(), "let =;".into())),
+            &RuntimeLimits::default(),
+        );
+        let failures = graph.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error.kind(), JsErrorKind::Syntax);
+        assert!(failures[0].diagnostic.contains("failed to compile"));
+        graph.complete(&root, Err("HTTP 404".into()), &RuntimeLimits::default());
+        let failures = graph.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error.kind(), JsErrorKind::Type);
+        assert!(failures[0].diagnostic.contains("HTTP 404"));
+
+        graph.complete(
+            &root,
+            Ok((root.clone(), "import 'unmapped';".into())),
+            &RuntimeLimits::default(),
+        );
+        assert_eq!(graph.take_pending(), [] as [Url; 0]);
+        let failures = graph.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error.kind(), JsErrorKind::Type);
+    }
+
+    #[test]
+    fn restricted_graph_rejects_unhandled_attributes_before_dependency_requests() {
+        let root = url("https://a.test/root.js");
+        let source = "import x from './typed.js' with {type:'json'}; export {x};";
+        let mut restricted = ModuleGraph::new();
+        restricted.reject_unhandled_attributes(true);
+        restricted.complete(
+            &root,
+            Ok((root.clone(), source.into())),
+            &RuntimeLimits::default(),
+        );
+        assert_eq!(restricted.take_pending(), [] as [Url; 0]);
+        assert!(restricted.entry(root.as_str()).is_none());
+        assert_eq!(restricted.take_diagnostics().len(), 1);
+        let mut ordinary = ModuleGraph::new();
+        ordinary.complete(
+            &root,
+            Ok((root.clone(), source.into())),
+            &RuntimeLimits::default(),
+        );
+        assert_eq!(
+            ordinary.take_pending(),
+            vec![url("https://a.test/typed.js")]
+        );
+        assert_eq!(ordinary.take_diagnostics(), [] as [String; 0]);
+        let mut empty = ModuleGraph::new();
+        empty.reject_unhandled_attributes(true);
+        empty.complete(
+            &root,
+            Ok((root.clone(), "import './empty.js' with {};".into())),
+            &RuntimeLimits::default(),
+        );
+        assert_eq!(empty.take_pending(), vec![url("https://a.test/empty.js")]);
     }
 
     #[test]

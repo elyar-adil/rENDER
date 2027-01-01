@@ -32,6 +32,14 @@ fn is_html_element(dom: &Dom, node: NodeId, name: &str) -> bool {
     )
 }
 
+/// Resource load handlers supported by the parser event path. Iframe load
+/// occurs in the embedding document and is subject to the same content
+/// handler policy as ordinary parser scripts.
+pub(super) fn resource_content_handler_target(dom: &Dom, node: NodeId, event_type: &str) -> bool {
+    (matches!(event_type, "load" | "error") && is_html_element(dom, node, "script"))
+        || (event_type == "load" && is_html_element(dom, node, "iframe"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BodyLoadContent {
     node: NodeId,
@@ -143,7 +151,7 @@ impl JsRuntime {
         result
     }
 
-    /// Synchronize a script element's native resource event content handler.
+    /// Synchronize a supported resource element's native event content handler.
     /// Its raw markup is lazily compiled in the owning realm. An unchanged
     /// attribute never overwrites a later IDL assignment (including null).
     /// Other HTML element/form-scoped handlers remain a separate gap.
@@ -153,7 +161,7 @@ impl JsRuntime {
         node: NodeId,
         event_type: &str,
     ) -> Result<(), JsError> {
-        if !matches!(event_type, "load" | "error") || !is_html_element(dom, node, "script") {
+        if !resource_content_handler_target(dom, node, event_type) {
             return Ok(());
         }
         let attr = if event_type == "load" {

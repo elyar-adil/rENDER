@@ -2185,3 +2185,178 @@ fn child_document_missing_type_is_sniffed_but_explicit_inert_and_nosniff_are_not
     );
     run.finish();
 }
+
+#[test]
+fn child_dynamic_import_uses_own_realm_and_restricts_every_graph_hop() {
+    use std::sync::atomic::AtomicUsize;
+    let foreign_hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&foreign_hits);
+    let foreign = TestServer::with_handler(move |stream, _, _| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        reply(
+            stream,
+            "200 OK",
+            "text/javascript",
+            "",
+            b"export const x=999;",
+        );
+    });
+    let foreign_url = format!("{}foreign.js", foreign.url());
+    let redirect = format!("Location: {foreign_url}\r\n");
+    let child = format!(
+        r"<!doctype html><script>
+        globalThis.marker=37;
+        import('./root.js').then(ns=>parent.record('ok:'+ns.x),e=>parent.record('unexpected:'+e.name));
+        import('parent-only').then(()=>parent.record('badAlias'),e=>parent.record('alias:'+e.name));
+        import('{foreign_url}').then(()=>parent.record('badEntry'),e=>parent.record('entry:'+e.name));
+        import('./bad-dependency.js').then(()=>parent.record('badDep'),e=>parent.record('dep:'+e.name));
+        import('./redirect.js').then(()=>parent.record('badRedirect'),e=>parent.record('redirect:'+e.name));
+        import('./wrong.js').then(()=>parent.record('badMime'),e=>parent.record('mime:'+e.name));
+        import('./attrs.js',{{with:{{type:'json'}}}}).then(()=>parent.record('badAttrs'),e=>parent.record('attrs:'+e.name));
+        import('./static-attrs.js').then(()=>parent.record('badStaticAttrs'),e=>parent.record('staticAttrs:'+e.name));
+    </script>"
+    );
+    let bad_dependency = format!("import {{x}} from '{foreign_url}'; export {{x}};");
+    let main = br#"<!doctype html><p id=out>initial</p>
+      <script type=importmap>{"imports":{"parent-only":"/parent-only.js"}}</script>
+      <script>globalThis.marker=5;var marks=[];function record(x){marks.push(x);document.getElementById('out').textContent=marks.sort().join(',')+';parent:'+marker;}</script>
+      <iframe src='/child/frame.html'></iframe>"#;
+    let alias_hits = Arc::new(AtomicUsize::new(0));
+    let alias_counted = Arc::clone(&alias_hits);
+    let attrs_hits = Arc::new(AtomicUsize::new(0));
+    let attrs_counted = Arc::clone(&attrs_hits);
+    let server = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", main),
+        "/child/frame.html" => reply(stream, "200 OK", "text/html", "", child.as_bytes()),
+        "/child/root.js" => reply(
+            stream,
+            "200 OK",
+            "text/javascript",
+            "",
+            b"import {v} from './dep.js';export const x=v+globalThis.marker;",
+        ),
+        "/child/dep.js" => reply(
+            stream,
+            "200 OK",
+            "application/javascript",
+            "",
+            b"export const v=5;",
+        ),
+        "/child/bad-dependency.js" => reply(
+            stream,
+            "200 OK",
+            "text/javascript",
+            "",
+            bad_dependency.as_bytes(),
+        ),
+        "/child/redirect.js" => reply(stream, "302 Found", "text/plain", &redirect, b""),
+        "/child/wrong.js" => reply(stream, "200 OK", "text/plain", "", b"export const x=1;"),
+        "/parent-only.js" => {
+            alias_counted.fetch_add(1, Ordering::Relaxed);
+            reply(
+                stream,
+                "200 OK",
+                "text/javascript",
+                "",
+                b"export const x=1;",
+            );
+        }
+        "/child/static-attrs.js" => reply(
+            stream,
+            "200 OK",
+            "text/javascript",
+            "",
+            br#"import x from './attrs.js' with {type:"json"};export {x};"#,
+        ),
+        "/child/attrs.js" => {
+            attrs_counted.fetch_add(1, Ordering::Relaxed);
+            reply(
+                stream,
+                "200 OK",
+                "text/javascript",
+                "",
+                b"export const x=1;",
+            );
+        }
+        _ => reply(stream, "404 Not Found", "text/plain", "", b"not found"),
+    });
+    let run = run_server_fixture("child-dynamic-modules", &server, "/", 6000);
+    assert!(run.dom.contains("alias:TypeError,attrs:TypeError,dep:TypeError,entry:TypeError,mime:TypeError,ok:42,redirect:TypeError,staticAttrs:TypeError;parent:5"), "{}\n{}\n{}", run.dom, run.stdout, run.stderr);
+    assert_eq!(foreign_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(alias_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(attrs_hits.load(Ordering::Relaxed), 0);
+    run.finish();
+}
+
+#[test]
+fn child_document_lifecycle_and_frame_load_markup_match_native_event_order() {
+    let main = br#"<!doctype html><p id=out>initial</p><script>
+         var marks=[];function record(x){marks.push(x);document.getElementById('out').textContent=marks.join(',')}
+         addEventListener('load',()=>record('parent-load'));
+    </script><iframe src='/child' onload="record('frame:'+this.contentDocument.readyState+':'+(this.contentDocument.defaultView===this.contentWindow))"></iframe>"#;
+    let child = br"<!doctype html><script>
+        parent.record('script:'+document.readyState);
+        document.addEventListener('readystatechange',()=>parent.record('state:'+document.readyState));
+        document.addEventListener('DOMContentLoaded',e=>parent.record('document:'+document.readyState+':'+(e.target===document)));
+        addEventListener('DOMContentLoaded',e=>parent.record('window:'+e.bubbles));
+        addEventListener('load',()=>parent.record('load:'+document.readyState));
+    </script>";
+    let run = run_fixture(
+        "child-lifecycle-native",
+        HashMap::from([
+            ("/", Response::ok("text/html", main.as_slice())),
+            ("/child", Response::ok("text/html", child.as_slice())),
+        ]),
+        "/",
+        3000,
+    );
+    assert!(run.dom.contains("script:loading,state:interactive,document:interactive:true,window:true,state:complete,load:complete,frame:complete:true,parent-load"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    run.finish();
+}
+
+#[test]
+fn dynamic_module_parser_and_fetch_failures_have_distinct_error_types() {
+    let main=br#"<!doctype html><p id=out>initial</p><script>
+        var marks=[];function record(s){marks.push(s);document.getElementById('out').textContent=marks.sort().join(',')}
+        function check(label,url){import(url).then(()=>record(label+':unexpected'),e=>record(label+':'+e.name))}
+        check('rootParse','/parse.js');check('rootFetch','/missing.js');check('rootDepParse','/dep-parse.js');check('rootDepFetch','/dep-fetch.js');
+        check('rootLink','/link.js');check('rootThrow','/throw.js');
+    </script><iframe src='/child'></iframe>"#;
+    let child=br"<!doctype html><script>
+        function check(label,url){import(url).then(()=>parent.record(label+':unexpected'),e=>parent.record(label+':'+e.name))}
+        check('childParse','/parse.js');check('childFetch','/missing.js');check('childDepParse','/dep-parse.js');check('childDepFetch','/dep-fetch.js');
+        check('childLink','/link.js');check('childThrow','/throw.js');
+    </script>";
+    let run = run_fixture(
+        "dynamic-module-errors",
+        HashMap::from([
+            ("/", Response::ok("text/html", main.as_slice())),
+            ("/child", Response::ok("text/html", child.as_slice())),
+            ("/parse.js", Response::ok("text/javascript", b"let =;")),
+            (
+                "/dep-parse.js",
+                Response::ok("text/javascript", b"import './parse.js';"),
+            ),
+            (
+                "/dep-fetch.js",
+                Response::ok("text/javascript", b"import './missing.js';"),
+            ),
+            (
+                "/link.js",
+                Response::ok("text/javascript", b"import { missing } from './valid.js';"),
+            ),
+            (
+                "/valid.js",
+                Response::ok("text/javascript", b"export const value = 1;"),
+            ),
+            (
+                "/throw.js",
+                Response::ok("text/javascript", b"throw new RangeError('module error');"),
+            ),
+        ]),
+        "/",
+        6000,
+    );
+    assert!(run.dom.contains("childDepFetch:TypeError,childDepParse:SyntaxError,childFetch:TypeError,childLink:SyntaxError,childParse:SyntaxError,childThrow:RangeError,rootDepFetch:TypeError,rootDepParse:SyntaxError,rootFetch:TypeError,rootLink:SyntaxError,rootParse:SyntaxError,rootThrow:RangeError"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    run.finish();
+}

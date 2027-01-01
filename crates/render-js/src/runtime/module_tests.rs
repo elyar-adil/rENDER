@@ -457,3 +457,174 @@ fn an_async_dynamic_import_can_be_rejected_by_the_embedding() {
         .to_js_string();
     assert_eq!(log.to_lossy(), "TypeError");
 }
+
+#[test]
+fn async_dynamic_import_keeps_modules_and_errors_in_the_initiating_realm() {
+    let mut dom = parse_document("<!doctype html><html><body></body></html>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let one = runtime.create_realm(&mut dom);
+    let two = runtime.create_realm(&mut dom);
+    let run_in = |runtime: &mut JsRuntime, dom: &mut render_dom::Dom, realm, source: &str| {
+        let script = CompiledScript::compile(source, &RuntimeLimits::default()).unwrap();
+        runtime
+            .with_realm(realm, |rt| rt.execute_nested(dom, &script))
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy()
+    };
+    runtime.execute(&mut dom, "globalThis.mark=0;").unwrap();
+    for (realm, number) in [(one, 11), (two, 22)] {
+        run_in(
+            &mut runtime,
+            &mut dom,
+            realm,
+            &format!(
+                "globalThis.mark={number}; globalThis.log=[]; import('same').then(ns => {{ log[0]=ns.value; log[1]=ns.constructor===undefined; }}); import('missing').catch(e => log[2]=e instanceof TypeError); import('invalid').catch(e => log[3]=e instanceof Error);"
+            ),
+        );
+    }
+    let requests = runtime.take_pending_module_loads();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.nested_origin.is_none())
+    );
+    let key = "https://example.test/same.js";
+    let module = CompiledScript::compile_module(
+        "export const value = globalThis.mark;",
+        &RuntimeLimits::default(),
+    )
+    .unwrap();
+    let classic = CompiledScript::compile("42;", &RuntimeLimits::default()).unwrap();
+    for request in requests {
+        assert!(runtime.pending_module_load_allowed(&mut dom, request.id));
+        match request.specifier.as_str() {
+            "same" => runtime
+                .resolve_dynamic_import(
+                    &mut dom,
+                    request.id,
+                    key,
+                    &[DynamicModuleUnit {
+                        key: key.into(),
+                        compiled: module.clone(),
+                        resolutions: BTreeMap::new(),
+                    }],
+                )
+                .unwrap(),
+            "missing" => runtime.reject_dynamic_import(request.id, "network failed"),
+            "invalid" => runtime
+                .resolve_dynamic_import(
+                    &mut dom,
+                    request.id,
+                    "invalid",
+                    &[DynamicModuleUnit {
+                        key: "invalid".into(),
+                        compiled: classic.clone(),
+                        resolutions: BTreeMap::new(),
+                    }],
+                )
+                .unwrap(),
+            _ => unreachable!(),
+        }
+    }
+    while let Some(task) = runtime.take_next_microtask() {
+        runtime.invoke_microtask(&mut dom, task).unwrap();
+    }
+    assert!(runtime.pending_module_load_queue_empty());
+    assert_eq!(
+        run_in(&mut runtime, &mut dom, one, "log.join(',')"),
+        "11,true,true,true"
+    );
+    assert_eq!(
+        run_in(&mut runtime, &mut dom, two, "log.join(',')"),
+        "22,true,true,true"
+    );
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "mark+':'+typeof log")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "0:undefined"
+    );
+}
+
+#[test]
+fn dynamic_import_keyword_does_not_read_the_mutable_global_import_property() {
+    let mut dom = parse_document("<!doctype html><html><body></body></html>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(
+        &mut dom,
+        "globalThis['import']=()=>{throw Error('should not call property')}; var log=[]; import('first').then(ns=>log.push(ns.value)); async function run(){let ns=await import.defer(await Promise.resolve('second')); log.push(ns.value);} run();",
+    ).unwrap();
+    // The ordinary import queues synchronously; the awaited specifier queues
+    // only after its actual coroutine continuation.
+    while let Some(task) = runtime.take_next_microtask() {
+        runtime.invoke_microtask(&mut dom, task).unwrap();
+    }
+    let pending = runtime.take_pending_module_loads();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|p| p.specifier.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    for (index, request) in pending.iter().enumerate() {
+        let compiled = CompiledScript::compile_module(
+            &format!("export const value={};", index + 1),
+            &RuntimeLimits::default(),
+        )
+        .unwrap();
+        runtime
+            .resolve_dynamic_import(
+                &mut dom,
+                request.id,
+                &request.specifier,
+                &[DynamicModuleUnit {
+                    key: request.specifier.clone(),
+                    compiled,
+                    resolutions: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+    }
+    while let Some(task) = runtime.take_next_microtask() {
+        runtime.invoke_microtask(&mut dom, task).unwrap();
+    }
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "log.sort().join(',')")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "1,2"
+    );
+}
+
+#[test]
+fn embedding_rejects_bad_module_source_with_its_actual_parser_error() {
+    let mut dom = parse_document("<!doctype html><html><body></body></html>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(&mut dom, "var marker='pending';import('bad').catch(e=>marker=(e instanceof SyntaxError)+':'+e.name);").unwrap();
+    let request = runtime.take_pending_module_loads();
+    assert_eq!(request.len(), 1);
+    let error = CompiledScript::compile_module("let =;", &RuntimeLimits::default()).unwrap_err();
+    runtime.reject_dynamic_import_error(request[0].id, error);
+    while let Some(task) = runtime.take_next_microtask() {
+        runtime.invoke_microtask(&mut dom, task).unwrap();
+    }
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "marker")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "true:SyntaxError"
+    );
+}

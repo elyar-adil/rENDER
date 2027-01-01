@@ -441,6 +441,98 @@ impl Transfer {
     }
 }
 
+/// Limit an asynchronous child module graph to the child origin. A caller
+/// applies this to the entry URL and to *every* discovered dependency before
+/// handing it to the shared transport. Top-level module requests are unchanged.
+///
+/// # Errors
+///
+/// Returns a blocked-request error if the nested target is not an exact
+/// same-origin HTTP(S) URL without credentials.
+pub fn restrict_nested_module_request(
+    request: FetchRequest,
+    origin: Option<&str>,
+) -> Result<FetchRequest, String> {
+    let Some(origin) = origin else {
+        return Ok(request);
+    };
+    let url = &request.url;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.origin().ascii_serialization() != origin
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(BLOCKED_MESSAGE.to_owned());
+    }
+    Ok(request.without_redirects())
+}
+
+/// A nested JS module must remain the requested same-origin resource and
+/// declare a JavaScript MIME type; no foreign response or redirect is exposed.
+/// A normal top-level module follows its existing graph policy.
+#[must_use]
+pub fn nested_module_response_permitted(
+    request: &FetchRequest,
+    response: &FetchResponse,
+    origin: Option<&str>,
+) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    if request.follow_redirects
+        || !response.redirects.is_empty()
+        || response.redirect_chain.len() > 1
+        || response.final_url.origin().ascii_serialization() != origin
+    {
+        return false;
+    }
+    let mut requested = request.url.clone();
+    let mut final_url = response.final_url.clone();
+    requested.set_fragment(None);
+    final_url.set_fragment(None);
+    if requested != final_url {
+        return false;
+    }
+    let mut saw_type = false;
+    for header in &response.headers {
+        if !header.name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let Ok(value) = std::str::from_utf8(&header.value) else {
+            return false;
+        };
+        let mime = value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "application/x-ecmascript"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
+                | "text/jscript"
+                | "text/livescript"
+                | "text/x-javascript"
+                | "text/x-ecmascript"
+        ) {
+            return false;
+        }
+        saw_type = true;
+    }
+    saw_type
+}
+
 impl Policy {
     fn use_cookies(&self, cross: bool) -> bool {
         !self.inline_media

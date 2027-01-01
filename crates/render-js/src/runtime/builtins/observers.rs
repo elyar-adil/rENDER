@@ -326,6 +326,15 @@ impl JsRuntime {
     /// `getBoundingClientRect` reports for an unlaid-out element, so the
     /// initial observation and a later geometry pass agree on the baseline.
     fn installed_element_rect(&self, target: NodeId) -> ElementRect {
+        // CSS Resize Observer excludes non-replaced inline boxes. Their
+        // CSSOM border rectangles are useful for geometry, not observed size.
+        if self
+            .element_metrics
+            .get(&target.as_u64())
+            .is_some_and(|metrics| metrics.non_replaced_inline)
+        {
+            return ElementRect::default();
+        }
         self.element_geometry
             .get(&target.as_u64())
             .copied()

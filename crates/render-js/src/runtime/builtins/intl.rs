@@ -18,10 +18,10 @@
 //! `timeStyle` are expanded to their en-US field sets. `era`, `dayPeriod` and
 //! `fractionalSecondDigits` are not implemented and are rejected loudly.
 //!
-//! **Segmentation.** Extended grapheme clusters, UAX #29 word boundaries (with
-//! `isWordLike` when a segment contains an alphanumeric code point) and UAX #29
-//! sentence boundaries come from `unicode-segmentation`. Indices are UTF-16
-//! code-unit offsets, as ECMAScript requires.
+//! **Segmentation.** Unicode UAX #29 grapheme, word and sentence boundaries
+//! use ICU4X's pinned Unicode data and actual dictionary segmentation for
+//! complex scripts. Original JavaScript UTF-16, including lone surrogates,
+//! is preserved and all indices are UTF-16 code-unit offsets.
 //!
 //! **Collation.** `Intl.Collator` uses ICU4X versioned Unicode/CLDR collation
 //! data and locale tailoring, with numeric, sensitivity, case-first, search
@@ -45,7 +45,8 @@
 
 use std::rc::Rc;
 
-use unicode_segmentation::UnicodeSegmentation;
+use icu_segmenter::options::{SentenceBreakOptions, WordBreakOptions};
+use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
 
 use crate::runtime::JsRuntime;
 use crate::utf16::JsString;
@@ -363,10 +364,24 @@ pub(crate) struct PluralRulesOptions {
     digits: NumberDigits,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct SegmenterOptions {
     pub(crate) locale: String,
     pub(crate) granularity: Granularity,
+    provider: SegmenterProvider,
+}
+
+#[derive(Clone, Debug)]
+enum SegmenterProvider {
+    Grapheme,
+    Word(Rc<WordSegmenter>),
+    Sentence(Rc<SentenceSegmenter>),
+}
+
+impl PartialEq for SegmenterOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.locale == other.locale && self.granularity == other.granularity
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,9 +669,11 @@ impl JsRuntime {
             }
             IntlOp::SupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
                 let values: Vec<JsValue> = locales
                     .into_iter()
-                    .filter(|locale| locale == "en" || locale.starts_with("en-"))
+                    .filter(|locale| date_locale_data::match_locale(locale).is_some())
                     .map(|locale| JsValue::String(locale.into()))
                     .collect();
                 let array = self.create_array_from_values(&values)?;
@@ -922,11 +939,10 @@ impl JsRuntime {
             }
             IntlOp::SegmenterSegment => {
                 let options = self.intl_segmenter_receiver(receiver)?;
-                // `segment` takes a USVString: an unpaired surrogate becomes
-                // U+FFFD before segmentation, and the reported `input` must
-                // match the text the indices address.
-                let input = JsString::from(self.intl_to_string(dom, arguments.first())?.to_lossy());
-                let entries = Rc::new(segment_string(&input, options.granularity));
+                // ECMA-402 coerces to an ECMAScript String, not USVString.
+                // Keep its exact code units and slice them at UTF-16 breaks.
+                let input = self.intl_to_string(dom, arguments.first())?;
+                let entries = Rc::new(segment_string(&input, &options.provider));
                 let prototype = self.realm.intl_prototype(IntlKind::Segments);
                 self.ensure_heap_capacity(1)?;
                 let object = self.realm.allocate_host(
@@ -1436,15 +1452,6 @@ impl JsRuntime {
             auto,
             numbering,
         })
-    }
-
-    fn intl_locale(&mut self, dom: &mut Dom, locales: Option<&JsValue>) -> Result<String, JsError> {
-        // Validate and canonicalize the request, then report the locale whose
-        // data is actually used. There is no non-English formatter to resolve
-        // a request to, and claiming the requested locale was resolved would
-        // be a lie about the patterns in the output.
-        let _ = self.intl_canonicalize_locale_list(dom, locales)?;
-        Ok("en-US".to_owned())
     }
 
     fn intl_canonicalize_locale_list(
@@ -2836,8 +2843,13 @@ impl JsRuntime {
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<SegmenterOptions, JsError> {
-        let locale = self.intl_locale(dom, locales)?;
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = Self::intl_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let locale = requested
+            .iter()
+            .find_map(|locale| date_locale_data::match_locale(locale))
+            .unwrap_or_else(|| "en-US".to_owned());
         let granularity = match self
             .intl_string_option(dom, &options, "granularity")?
             .as_deref()
@@ -2847,9 +2859,32 @@ impl JsRuntime {
             Some("sentence") => Granularity::Sentence,
             Some(_) => return Err(self.range_error("Invalid segmentation granularity")),
         };
+        let content_locale = locale
+            .parse::<icu_locale::LanguageIdentifier>()
+            .map_err(|_| self.range_error("Invalid segmenter locale"))?;
+        let provider = match granularity {
+            Granularity::Grapheme => SegmenterProvider::Grapheme,
+            Granularity::Word => {
+                let mut options = WordBreakOptions::default();
+                options.content_locale = Some(&content_locale);
+                SegmenterProvider::Word(Rc::new(
+                    WordSegmenter::try_new_dictionary(options)
+                        .map_err(|_| self.range_error("Word segmentation data unavailable"))?,
+                ))
+            }
+            Granularity::Sentence => {
+                let mut options = SentenceBreakOptions::default();
+                options.content_locale = Some(&content_locale);
+                SegmenterProvider::Sentence(Rc::new(
+                    SentenceSegmenter::try_new(options)
+                        .map_err(|_| self.range_error("Sentence segmentation data unavailable"))?,
+                ))
+            }
+        };
         Ok(SegmenterOptions {
             locale,
             granularity,
+            provider,
         })
     }
 
@@ -3349,6 +3384,7 @@ impl JsRuntime {
     }
 
     fn intl_segment_iterator_next(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        self.ensure_heap_capacity_with_values(2, &[JsValue::Object(receiver)])?;
         let (input, entry) = match self.realm.host_mut(receiver) {
             Some(ObjectHost::Intl(value)) => match value.as_mut() {
                 IntlValue::SegmentIterator {
@@ -3412,11 +3448,14 @@ impl JsRuntime {
         }
         let index = index as usize;
         let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.index <= index && index < entry.end())
+            .partition_point(|entry| entry.index <= index)
+            .checked_sub(1)
+            .and_then(|i| entries.get(i))
+            .filter(|entry| index < entry.end())
         else {
             return Ok(JsValue::Undefined);
         };
+        self.ensure_heap_capacity(1)?;
         let object = self.intl_segment_data(&input, entry);
         Ok(JsValue::Object(object))
     }
@@ -3519,9 +3558,18 @@ impl JsRuntime {
         value: TemporalValue,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let options =
-            self.intl_date_time_format_options(dom, arguments.first(), arguments.get(1))?;
-        // The Temporal locale methods use date-only required fields. In
+        let defaults = match value {
+            TemporalValue::Instant(_) => DateTimeDefaults::All,
+            TemporalValue::PlainTime(_) => DateTimeDefaults::Time,
+            _ => DateTimeDefaults::Constructor,
+        };
+        let options = self.intl_date_time_options_with_defaults(
+            dom,
+            arguments.first(),
+            arguments.get(1),
+            defaults,
+        )?;
+        // The Temporal date-only locale methods use date-only required fields. In
         // contrast, a general DateTimeFormat may ignore an inapplicable time
         // style when formatting these values with a date style.
         if options.time_style.is_some()
@@ -3536,8 +3584,20 @@ impl JsRuntime {
                 "timeStyle is invalid for this Temporal date type",
             ));
         }
-        let (options, input) =
-            self.date_time_format_record(&options, DateTimeFormattable::Temporal(value))?;
+        let (options, input) = if let TemporalValue::Instant(nanos) = value {
+            // Instant.toLocaleString has the same field/default selection
+            // as legacy Date.toLocaleString, but retain the real nanos and
+            // the formatter's resolved timezone instead of converting Date.
+            (
+                options,
+                DateTimeInput {
+                    epoch_nanos: nanos,
+                    is_plain: false,
+                },
+            )
+        } else {
+            self.date_time_format_record(&options, DateTimeFormattable::Temporal(value))?
+        };
         let parts = self.date_time_format_parts(&options, input)?;
         Ok(JsValue::String(
             parts
@@ -4535,39 +4595,65 @@ fn format_number_range(
     number_range::partition(&start_parts, &end_parts, range, approximately)
 }
 
-fn segment_string(input: &JsString, granularity: Granularity) -> Vec<IntlSegment> {
-    let text = input.to_lossy();
+/// Word segmentation status can be absent at an ICU4X complex-script
+/// dictionary boundary. A real word still contains Unicode letters or
+/// numbers; attached marks alone are not enough to turn punctuation or
+/// an isolated combining mark into a word. Keep all actual break positions.
+fn segment_has_letter_or_number(units: &[u16]) -> bool {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+
+    if units.iter().all(|unit| *unit < 128) {
+        return units
+            .iter()
+            .any(|unit| matches!(*unit, 48..=57 | 65..=90 | 97..=122));
+    }
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    char::decode_utf16(units.iter().copied())
+        .filter_map(Result::ok)
+        .any(|character| {
+            let category = categories.get32(u32::from(character));
+            GeneralCategoryGroup::Letter.contains(category)
+                || matches!(
+                    category,
+                    GeneralCategory::DecimalNumber | GeneralCategory::LetterNumber
+                )
+        })
+}
+
+fn segment_string(input: &JsString, provider: &SegmenterProvider) -> Vec<IntlSegment> {
     let mut entries = Vec::new();
     let mut index = 0usize;
-    match granularity {
-        Granularity::Grapheme => {
-            for grapheme in text.graphemes(true) {
-                entries.push(IntlSegment {
-                    segment: grapheme.into(),
-                    index,
-                    word_like: None,
-                });
-                index += grapheme.encode_utf16().count();
+    let mut push = |end: usize, word_like: Option<bool>| {
+        if end > index {
+            let word_like = word_like
+                .map(|known| known || segment_has_letter_or_number(&input.units()[index..end]));
+            entries.push(IntlSegment {
+                segment: input.substring(index, end),
+                index,
+                word_like,
+            });
+            index = end;
+        }
+    };
+    match provider {
+        SegmenterProvider::Grapheme => {
+            for end in GraphemeClusterSegmenter::new().segment_utf16(input.units()) {
+                push(end, None);
             }
         }
-        Granularity::Word => {
-            for (_, word) in text.split_word_bound_indices() {
-                entries.push(IntlSegment {
-                    segment: word.into(),
-                    index,
-                    word_like: Some(word.chars().any(char::is_alphanumeric)),
-                });
-                index += word.encode_utf16().count();
+        SegmenterProvider::Word(segmenter) => {
+            for (end, kind) in segmenter
+                .as_borrowed()
+                .segment_utf16(input.units())
+                .iter_with_word_type()
+            {
+                push(end, Some(kind.is_word_like()));
             }
         }
-        Granularity::Sentence => {
-            for (_, sentence) in text.split_sentence_bound_indices() {
-                entries.push(IntlSegment {
-                    segment: sentence.into(),
-                    index,
-                    word_like: None,
-                });
-                index += sentence.encode_utf16().count();
+        SegmenterProvider::Sentence(segmenter) => {
+            for end in segmenter.as_borrowed().segment_utf16(input.units()) {
+                push(end, None);
             }
         }
     }
@@ -5074,6 +5160,59 @@ mod tests {
             "RangeError"
         );
         assert_eq!(error_name("Intl.getCanonicalLocales(' en')"), "RangeError");
+    }
+
+    #[test]
+    fn segmenter_preserves_raw_utf16_and_real_locale_options() {
+        assert_eq!(
+            ok(
+                r"let log=[];let s=new Intl.Segmenter(['xyz','sr'],{get localeMatcher(){log.push('locale');return 'lookup'},get granularity(){log.push('granularity');return 'grapheme'}});
+                let raw='\ud800a\udc00';let parts=Array.from(s.segment(raw));[s.resolvedOptions().locale,log.join(','),parts.map(x=>x.segment.charCodeAt(0)).join(','),parts.every(x=>x.input===raw),s.segment(raw).containing(2).segment.charCodeAt(0)].join('|')"
+            ),
+            "sr|locale,granularity|55296,97,56320|true|56320"
+        );
+        assert_eq!(
+            ok(
+                r"Intl.Segmenter.supportedLocalesOf(['sr','fr','xyz','zh-CN'],{localeMatcher:'lookup'}).join(',')"
+            ),
+            "sr,fr,zh-CN"
+        );
+        assert_eq!(
+            error_name("Intl.Segmenter.supportedLocalesOf('en',null)"),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn segmenter_uses_actual_complex_script_dictionary() {
+        assert_eq!(
+            ok(
+                r"let text='北京市朝阳区位于中国。';let p=Array.from(new Intl.Segmenter('zh-CN',{granularity:'word'}).segment(text));[p.map(x=>x.segment).join('')===text,p.some(x=>x.isWordLike&&x.segment.length>1),p.at(-1).isWordLike].join('|')"
+            ),
+            "true|true|false"
+        );
+    }
+
+    #[test]
+    fn segmenter_complex_word_status_uses_actual_unicode_categories() {
+        assert_eq!(
+            ok(
+                r"const s=new Intl.Segmenter('xyz',{granularity:'word'});Array.from(s.segment('नमस्ते दुनिया a\u0301')).map(x=>x.isWordLike).join(',')"
+            ),
+            "true,false,true,false,true"
+        );
+        assert_eq!(
+            ok(
+                r"const s=new Intl.Segmenter('en',{granularity:'word'});Array.from(s.segment('。 😀 !')).every(x=>!x.isWordLike)"
+            ),
+            "true"
+        );
+        assert_eq!(
+            ok(
+                r"const s=new Intl.Segmenter('en',{granularity:'word'});[...s.segment('² ½ Ⅷ')].filter(x=>x.segment!==' ').map(x=>x.isWordLike).join(',')"
+            ),
+            "false,false,true"
+        );
     }
 
     #[test]

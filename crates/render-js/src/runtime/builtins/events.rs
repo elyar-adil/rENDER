@@ -1137,9 +1137,7 @@ impl JsRuntime {
         event_type: &str,
         bubbles: bool,
     ) -> Result<bool, JsError> {
-        if !matches!(event_type, "load" | "error")
-            || !crate::runtime::nested::is_html_element(dom, target, "script")
-        {
+        if !crate::runtime::body_load::resource_content_handler_target(dom, target, event_type) {
             return self.dispatch_event_inner(dom, target, event, event_type, bubbles, None);
         }
         // Compilation may allocate and collect; the native-created Event must

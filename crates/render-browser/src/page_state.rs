@@ -328,6 +328,8 @@ pub(super) struct PendingDynamicImport {
     pub(super) request_id: u64,
     pub(super) entry_key: String,
     pub(super) graph: ModuleGraph,
+    /// Restricts every hop of a child document's asynchronous module graph.
+    pub(super) nested_origin: Option<String>,
     pub(super) handle: Option<CachedBatchHandle>,
     pub(super) requests: Vec<render_net::FetchRequest>,
     pub(super) since: Instant,

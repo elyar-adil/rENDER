@@ -45,7 +45,7 @@ use render_core::import_map::ImportMap;
 use render_core::interaction::{FormEnctype, FormMethod, plan_form_submission};
 use render_core::js::{
     DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FormSubmissionRequest,
-    HistoryRequest, NestedScriptAudit, PendingFetch,
+    HistoryRequest, JsError, NestedScriptAudit, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
 use render_core::module_graph::{ModuleGraph, module_key};
@@ -1697,8 +1697,22 @@ impl HeadlessSession {
             return false;
         }
         for load in loads {
+            if !self.page.pending_module_load_allowed(load.id) {
+                self.page
+                    .reject_dynamic_import(load.id, cors::BLOCKED_MESSAGE);
+                self.page.drain_pending_microtasks();
+                continue;
+            }
             let referrer = Url::parse(&load.referrer).unwrap_or_else(|_| self.base_url.clone());
-            let Ok(target) = self.import_map.resolve(&referrer, &load.specifier) else {
+            // Each document owns its import map; a nested document must not
+            // accidentally inherit the embedding page's bare-name mappings.
+            // Child import maps are not connected yet, so use URL resolution.
+            let map = if load.nested_origin.is_some() {
+                ImportMap::default()
+            } else {
+                self.import_map.clone()
+            };
+            let Ok(target) = map.resolve(&referrer, &load.specifier) else {
                 self.page.reject_dynamic_import(
                     load.id,
                     format!(
@@ -1706,10 +1720,11 @@ impl HeadlessSession {
                         load.specifier, load.referrer
                     ),
                 );
+                self.page.drain_pending_microtasks();
                 continue;
             };
             let entry_key = module_key(&target);
-            match self.load_module_graph(target) {
+            match self.load_module_graph(target, map, load.nested_origin.as_deref()) {
                 Ok(graph) => {
                     let units = graph.entry(&entry_key).map(|entry| {
                         entry
@@ -1728,7 +1743,7 @@ impl HeadlessSession {
                                 .page
                                 .resolve_dynamic_import(load.id, &entry_key, &units)
                             {
-                                self.page.reject_dynamic_import(load.id, error.to_string());
+                                self.page.reject_dynamic_import_error(load.id, error);
                             }
                         }
                         None => self.page.reject_dynamic_import(
@@ -1738,7 +1753,7 @@ impl HeadlessSession {
                     }
                 }
                 Err(error) => {
-                    self.page.reject_dynamic_import(load.id, error);
+                    self.page.reject_dynamic_import_error(load.id, error);
                 }
             }
             self.page.drain_pending_microtasks();
@@ -1747,27 +1762,51 @@ impl HeadlessSession {
         true
     }
 
-    fn load_module_graph(&mut self, root: Url) -> Result<ModuleGraph, String> {
+    fn load_module_graph(
+        &mut self,
+        root: Url,
+        map: ImportMap,
+        nested_origin: Option<&str>,
+    ) -> Result<ModuleGraph, JsError> {
         let mut graph = ModuleGraph::new();
-        graph.set_import_map(self.import_map.clone());
-        let mut requests = vec![FetchRequest::get(root).with_accept(SCRIPT_ACCEPT)];
+        graph.set_import_map(map);
+        graph.reject_unhandled_attributes(nested_origin.is_some());
+        let module_request = |url| {
+            cors::restrict_nested_module_request(
+                FetchRequest::get(url).with_accept(SCRIPT_ACCEPT),
+                nested_origin,
+            )
+        };
+        let mut requests = vec![module_request(root).map_err(JsError::type_error)?];
         loop {
             let results = self.fetch_batch(requests.clone());
             for (request, result) in requests.iter().zip(results) {
-                graph.complete(&request.url, module_outcome(result), &runtime_limits());
+                let outcome = match result {
+                    Ok(response)
+                        if !cors::nested_module_response_permitted(
+                            request,
+                            &response,
+                            nested_origin,
+                        ) =>
+                    {
+                        Err(cors::BLOCKED_MESSAGE.to_owned())
+                    }
+                    other => module_outcome(other),
+                };
+                graph.complete(&request.url, outcome, &runtime_limits());
             }
             let pending = graph.take_pending();
             if pending.is_empty() {
-                let diagnostics = graph.take_diagnostics();
-                if let Some(message) = diagnostics.into_iter().next() {
-                    return Err(message);
+                if let Some(failure) = graph.take_failures().into_iter().next() {
+                    return Err(failure.error);
                 }
                 return Ok(graph);
             }
             requests = pending
                 .into_iter()
-                .map(|url| FetchRequest::get(url).with_accept(SCRIPT_ACCEPT))
-                .collect();
+                .map(module_request)
+                .collect::<Result<_, _>>()
+                .map_err(JsError::type_error)?;
         }
     }
 

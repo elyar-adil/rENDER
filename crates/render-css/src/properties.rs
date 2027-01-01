@@ -4679,19 +4679,28 @@ pub fn absolute_font_size_keyword(keyword: &str, parent_font_size: f32) -> Optio
 #[allow(clippy::cast_possible_truncation)] // CSS pixels are stored as f32 throughout layout
 pub(crate) fn computed_font_size_px(
     value: &str,
-    parent_font_size: f32,
-    root_font_size: f32,
+    parent_font_size: Option<f32>,
+    root_font_size: Option<f32>,
+    viewport: Option<(f32, f32)>,
 ) -> Option<f32> {
     let lowered = value.trim().to_ascii_lowercase();
-    if let Some(pixels) = absolute_font_size_keyword(&lowered, parent_font_size) {
-        return Some(pixels);
+    let parent = parent_font_size.map_or(f64::NAN, f64::from);
+    if let Some(pixels) = absolute_font_size_keyword(&lowered, parent_font_size.unwrap_or(f32::NAN))
+    {
+        return (pixels.is_finite() && pixels >= 0.0).then_some(pixels);
     }
+    // Viewport dimensions are real CSS viewport values from the stylesheet
+    // matching context. Unknown is not a zero-sized viewport: dependent
+    // expressions must remain unresolved in standalone style computation.
+    let (width, height) = viewport.unwrap_or((f32::NAN, f32::NAN));
     crate::length::resolve_length_expr(
         &lowered,
         &crate::length::LengthContext {
-            percentage_base: Some(f64::from(parent_font_size)),
-            em_base: f64::from(parent_font_size),
-            rem_base: f64::from(root_font_size),
+            percentage_base: parent_font_size.map(f64::from),
+            em_base: parent,
+            rem_base: root_font_size.map_or(f64::NAN, f64::from),
+            viewport_width: f64::from(width),
+            viewport_height: f64::from(height),
             ..crate::length::LengthContext::default()
         },
     )

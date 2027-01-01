@@ -21,8 +21,8 @@ pub use font::{
     unquote_family_name,
 };
 pub use fragment::{
-    BoxGeometry, Fragment, FragmentId, FragmentKind, FragmentTree, StoredFontRequest,
-    TextFragmentData,
+    BoxGeometry, Fragment, FragmentId, FragmentKind, FragmentTree, InlineBoxSegment,
+    StoredFontRequest, TextFragmentData,
 };
 pub use geometry::{
     Direction, EdgeSizes, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect,

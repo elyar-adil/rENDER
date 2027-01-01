@@ -1462,7 +1462,9 @@ impl Solver<'_> {
                     // size would paint the old position behind the new one.
                     let fragment = match items[index].fragment {
                         Some(previous) => {
-                            if !self.fixed_relocations.is_empty() {
+                            if !self.fixed_relocations.is_empty()
+                                || !self.inline_boundary_anchors.is_empty()
+                            {
                                 let obsolete = self.fragment_subtree_ids(previous);
                                 let remap =
                                     std::collections::HashMap::from([(result.fragment, previous)]);

@@ -3571,6 +3571,22 @@ pub fn element_metrics_from_layout(
     use render_js::{ElementMetrics, ElementRect};
     let mut result = BTreeMap::new();
     for fragment in fragments.reachable_fragments() {
+        for inline in fragments.inline_boxes(fragment.id) {
+            let rect = ElementRect {
+                x: inline.rect.origin.x,
+                y: inline.rect.origin.y,
+                width: inline.rect.size.width,
+                height: inline.rect.size.height,
+            };
+            result
+                .entry(inline.source.as_u64())
+                .and_modify(|metrics: &mut ElementMetrics| metrics.add_border_fragment(rect))
+                .or_insert(ElementMetrics {
+                    border: rect,
+                    non_replaced_inline: true,
+                    ..ElementMetrics::default()
+                });
+        }
         let (FragmentKind::Box(geometry), Some(source)) = (&fragment.kind, fragment.source) else {
             continue;
         };
@@ -3601,6 +3617,7 @@ pub fn element_metrics_from_layout(
             .or_insert(ElementMetrics {
                 border: rect,
                 fragmented_borders: None,
+                non_replaced_inline: false,
                 client_width: padding.size.width,
                 client_height: padding.size.height,
                 client_left: geometry.border.left + gutter.left,
@@ -5311,6 +5328,93 @@ mod tests {
             assert_eq!(
                 reused_layout.layout.fragments, layout.layout.fragments,
                 "layout step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_cssom_and_layout_resolve_responsive_fonts_after_each_viewport_change() {
+        let document = Document::parse(
+            "<!doctype html><html style='font-size:2vw'><style>html,body,div{margin:0;padding:0}#child{font-size:150%;line-height:1.5}</style><body><div id=child>Abc</div></body></html>",
+        );
+        let root = target_id(document.dom(), "html");
+        let child = target_id(document.dom(), "#child");
+        let base_url = Url::parse("https://layout.example/").unwrap();
+        let sheets = ExternalStyleSheets::default();
+        let images = ImageResources::default();
+        let interaction = InteractionState::default();
+        let backends = DocumentBackends {
+            text_measurer: &crate::layout::SimpleTextMeasurer,
+            text_shaper: &crate::paint::ReferenceTextShaper,
+            glyph_masks: &crate::paint::NoGlyphMasks,
+            font_face_installer: None,
+        };
+        let mut options = DocumentRenderOptions::default();
+        let mut cache = None;
+        for (width, root_size, child_size, height) in [
+            (400.0, "8px", "12px", 18.0_f32),
+            (800.0, "16px", "24px", 36.0),
+            (1200.0, "24px", "36px", 54.0),
+            (400.0, "8px", "12px", 18.0),
+        ] {
+            options.layout.viewport.width = width;
+            options.layout.viewport.height = 690.0;
+            let styles = super::computed_document_styles_for_cssom_cached(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+                &mut cache,
+            );
+            assert_eq!(
+                styles[&root].get("font-size").unwrap().css_text(),
+                root_size
+            );
+            assert_eq!(
+                styles[&child].get("font-size").unwrap().css_text(),
+                child_size
+            );
+            let layout = super::layout_document_geometry_cached(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+                &mut cache,
+            );
+            let full = super::layout_document_geometry(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            assert_eq!(layout.styles, full.styles, "viewport {width}");
+            assert_eq!(
+                layout.layout.fragments, full.layout.fragments,
+                "viewport {width}"
+            );
+            let metrics = super::element_metrics_from_layout(&layout.layout.fragments);
+            assert_eq!(
+                metrics[&child.as_u64()].border.height.to_bits(),
+                height.to_bits(),
+                "viewport {width}"
             );
         }
     }
