@@ -357,13 +357,11 @@ pub(super) struct BrowserApp {
     /// uploading, so an operating-system redraw can never show the older
     /// scroll position.
     pub(super) cpu_frame_stale: bool,
-    /// Wheel movement accumulated since the last redraw, in document pixels.
-    ///
-    /// A high-resolution trackpad reports several wheel events per display
-    /// frame. Applying each one immediately would compose, submit and present
-    /// once per event; applying the sum at redraw time keeps scrolling at the
-    /// frame rate instead.
+    /// Wheel movement accumulated during a native input burst, in document
+    /// pixels. Submit it once before page work or at the redraw fallback,
+    /// rather than waiting a platform refresh to begin raster work.
     pub(super) pending_scroll_delta: f32,
+    wheel_applied_generation: u64,
     /// A pending `--screenshot` request: where to write the composed frame and
     /// when. The event loop exits once it is written.
     pub(super) screenshot: Option<ScreenshotRequest>,
@@ -599,6 +597,7 @@ impl BrowserApp {
             frame: Vec::new(),
             cpu_frame_stale: false,
             pending_scroll_delta: 0.0,
+            wheel_applied_generation: 0,
             frame_size: WindowSize::new(0, 0),
             frame_damage: FrameDamage {
                 full: true,
@@ -7404,25 +7403,56 @@ impl BrowserApp {
             });
             return;
         }
-        // Trackpads emit many events between two display frames. Accumulating
-        // here means one scroll application, one composite submission and one
-        // native present per redraw instead of one per input event.
-        self.pending_scroll_delta += delta_y;
+        // The wheel belongs to the same ordered native input stream as
+        // earlier deferred default actions. Contiguous same-target samples
+        // coalesce in its bounded queue; distinct targets stay FIFO.
+        let Some(origin) = self.native_origin() else {
+            return;
+        };
+        self.enqueue_native_wheel(origin, self.cursor, delta_y);
         self.request_redraw();
     }
 
-    /// Applies wheel movement accumulated since the last redraw.
-    ///
-    /// Returns whether the scroll position was updated. The caller is the
-    /// redraw path, so the frame it is about to present reflects the sum of
-    /// every wheel event that arrived since the previous frame.
+    /// Redraw fallback consumes input only if the end-of-turn path has not.
     pub(super) fn flush_pending_scroll(&mut self) -> bool {
-        let delta_y = std::mem::take(&mut self.pending_scroll_delta);
+        self.flush_pending_scroll_from("redraw")
+    }
+
+    /// Start scroll work immediately after the native input burst, before
+    /// network/script work. A platform redraw may be delayed to its next
+    /// frame; it must not delay submission of an independent scroll worker.
+    pub(super) fn flush_pending_scroll_before_page_work(&mut self) -> bool {
+        self.flush_pending_scroll_from("event-turn")
+    }
+
+    fn flush_pending_scroll_from(&mut self, route: &'static str) -> bool {
+        let before = self.wheel_applied_generation;
+        let previous = self.native_input.wheel_flush_route.replace(route);
+        // Existing tracked native action outcomes remain authoritative. A
+        // pending result stops this drain before any subsequent wheel.
+        self.pump_native_input(0);
+        self.native_input.wheel_flush_route = previous;
+        if !self.native_input.pending() {
+            // Existing private CPU fixtures can inject a direct delta.
+            // Actual native wheel movement always enters the ordered queue.
+            let direct = std::mem::take(&mut self.pending_scroll_delta);
+            if direct.is_finite() && direct != 0.0 {
+                let target = self.content_hover_node_at_cursor();
+                self.apply_wheel_movement(direct, target);
+            }
+        }
+        before != self.wheel_applied_generation
+    }
+
+    fn apply_wheel_movement(
+        &mut self,
+        delta_y: f32,
+        target: Option<render_core::dom::NodeId>,
+    ) -> bool {
         if !delta_y.is_finite() || delta_y == 0.0 {
             return false;
         }
         let id = self.tabs.active_id();
-        let target = self.content_hover_node_at_cursor();
         let (remaining, nested_changed) =
             self.pages.get_mut(&id).map_or((delta_y, false), |page| {
                 let generation = page.page.runtime().element_scroll_generation();
@@ -7445,7 +7475,11 @@ impl BrowserApp {
         {
             self.schedule_page_render(id, viewport, false);
         }
-        self.apply_scroll_delta(remaining) || nested_changed
+        let changed = self.apply_scroll_delta(remaining) || nested_changed;
+        if changed {
+            self.wheel_applied_generation = self.wheel_applied_generation.wrapping_add(1);
+        }
+        changed
     }
 
     /// Applies one document-space scroll delta to the active tab and, when
@@ -8361,9 +8395,9 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 self.handle_address_ime_commit(&value);
             }
             WindowEvent::RedrawRequested => {
-                // Wheel events coalesce into one scroll application per frame,
-                // so the compose below paints the sum of every delta that
-                // arrived since the previous redraw.
+                // If the native end-of-turn hook has not consumed a wheel
+                // burst, this is the same exact fallback. Already-consumed
+                // input has zero delta and cannot submit a duplicate job.
                 let _ = self.flush_pending_scroll();
                 if let Err(error) = self.present() {
                     Self::report_and_exit(event_loop, "present the CPU surface", error.as_ref());
@@ -8402,6 +8436,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         // `drain_latest` drop the frame that was ready to present.
         self.poll_render_worker();
         self.poll_compositor_worker();
+        let _ = self.flush_pending_scroll_before_page_work();
         if self.has_pending_script_work() {
             self.present_before_script_work();
         }

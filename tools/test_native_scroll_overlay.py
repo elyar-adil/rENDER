@@ -350,6 +350,8 @@ def main():
                               p95_ms=ordered[math.ceil(.95*len(samples))-1]/1e6,
                               accepted_sha=digest(accepted), full_compose_sha=digest(reference),
                               identical=True, thumb_initial=min(initial_thumb), thumb_final=previous_thumb_top,
+                              samples_ms=[sample/1e6 for sample in samples],
+                              page_sha=digest(accepted.crop((0, origin, width, height))),
                               accepted_memory=accepted_memory,
                               full_reference_memory=process_memory_kib(process.pid))
                 logs = log.read_text(errors="replace")
@@ -358,6 +360,12 @@ def main():
                 else:
                     require("RENDER_FORCE_SOFTBUFFER is set" in logs, "requested softbuffer presenter was not installed")
                 if args.diagnostic:
+                    wheel_flushes=[]
+                    for line in logs.splitlines():
+                        if "render-browser wheel-flush route=" in line:
+                            fields=dict(token.split("=",1) for token in line.split() if "=" in token)
+                            wheel_flushes.append({"route":fields["route"],"queued_us":int(fields["queued_us"])})
+                    report["wheel_flushes"]=wheel_flushes
                     accepted_presents = [line for line in logs.splitlines() if "composited scroll " in line and "present_time_us=Some(" in line]
                     require(len(accepted_presents) >= len(samples), "dedicated accepted native present not proven in debug log")
                     if args.backend == "gpu":

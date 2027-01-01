@@ -56,6 +56,12 @@ pub(super) enum Completion {
         key: RawKeyInput,
         modifiers: ModifiersState,
     },
+    Wheel {
+        target: Option<NodeId>,
+        cursor: Point,
+        delta: f32,
+        queued_at: Option<Instant>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +96,7 @@ pub(crate) struct NativeInput {
     flight: Option<InFlight>,
     /// The last completed non-drag physical click in this document.
     last_click: Option<Press>,
+    pub(super) wheel_flush_route: Option<&'static str>,
 }
 
 impl NativeInput {
@@ -120,6 +127,11 @@ impl NativeInput {
 
     pub(super) fn reset_click_sequence(&mut self) {
         self.last_click = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_len(&self) -> usize {
+        self.pending.len()
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -157,6 +169,9 @@ impl BrowserApp {
     /// default action on a different document or interaction.
     pub(super) fn invalidate_native_input(&mut self) {
         self.native_input.epoch = self.native_input.epoch.wrapping_add(1);
+        // A wheel queued for the old focus/document/interaction must never
+        // scroll the replacement tab or nested element.
+        self.pending_scroll_delta = 0.0;
         if let Some(flight) = self.native_input.flight.take()
             && let Some(page) = self.pages.get_mut(&flight.work.origin.tab)
             && page.document_serial == flight.work.origin.document
@@ -174,6 +189,108 @@ impl BrowserApp {
         self.page_gesture = None;
         self.content_selecting = false;
         self.set_content_active(None);
+    }
+
+    /// Reserve one ordered queue slot without discarding a wheel or a
+    /// distinct older target. Ordinary motion may be coalesced exactly as
+    /// before; a pathological full non-motion queue applies backpressure by
+    /// completing older tracked actions first. An invalidated document is
+    /// the only reason to cancel this stale input.
+    fn make_room_for_wheel_order(&mut self, origin: Origin) -> bool {
+        let mut logged = false;
+        while self.native_input.pending.len() >= MAX_NATIVE_INPUTS {
+            if !self.native_origin_live(origin) {
+                return false;
+            }
+            if let Some(index) = self
+                .native_input
+                .pending
+                .iter()
+                .position(|work| work.phase == Phase::Motion)
+            {
+                self.native_input.pending.remove(index);
+                break;
+            }
+            if !logged {
+                eprintln!(
+                    "render-browser ordered wheel input backpressure: resolving older native actions"
+                );
+                logged = true;
+            }
+            self.pump_native_input(1);
+            if self.native_input.pending.len() >= MAX_NATIVE_INPUTS {
+                // A tracked DOM action may be behind a transport completion.
+                // This exceptional saturation path preserves all wheel input
+                // without spinning while older actions are still pending.
+                self.poll_network();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.native_origin_live(origin)
+    }
+
+    /// Capture one actual wheel event, and coalesce only contiguous samples
+    /// with the same current document and target. Do not pump a new wheel
+    /// immediately unless an extreme queue saturation requires backpressure.
+    pub(super) fn enqueue_native_wheel(&mut self, origin: Origin, cursor: Point, delta: f32) {
+        let same_cursor_target = self.native_input.pending.back().and_then(|last| {
+            if last.origin == origin
+                && let Completion::Wheel {
+                    target,
+                    cursor: previous,
+                    ..
+                } = last.completion
+                && previous.x.to_bits() == cursor.x.to_bits()
+                && previous.y.to_bits() == cursor.y.to_bits()
+            {
+                Some(target)
+            } else {
+                None
+            }
+        });
+        let target = same_cursor_target.unwrap_or_else(|| self.content_hover_node_at_cursor());
+        self.enqueue_native_wheel_target(origin, cursor, target, delta);
+    }
+
+    pub(super) fn enqueue_native_wheel_target(
+        &mut self,
+        origin: Origin,
+        cursor: Point,
+        target: Option<NodeId>,
+        delta: f32,
+    ) {
+        if let Some(last) = self.native_input.pending.back_mut()
+            && last.origin == origin
+            && let Completion::Wheel {
+                target: previous,
+                cursor: previous_cursor,
+                delta: total,
+                ..
+            } = &mut last.completion
+            && *previous == target
+            && (*total + delta).is_finite()
+        {
+            *total += delta;
+            *previous_cursor = cursor;
+            return;
+        }
+        if !self.make_room_for_wheel_order(origin) {
+            return;
+        }
+        self.native_input.pending.push_back(Work {
+            origin,
+            phase: Phase::Direct,
+            event: None,
+            mouse: None,
+            completion: Completion::Wheel {
+                target,
+                cursor,
+                delta,
+                queued_at: std::env::var_os("RENDER_WHEEL_PHASE_TRACE")
+                    .is_some()
+                    .then(Instant::now),
+            },
+        });
     }
 
     /// Snapshot input while it occurs; no native event or default action may
@@ -197,6 +314,15 @@ impl BrowserApp {
                     self.native_input.pending.remove(index);
                 } else if work.phase == Phase::Motion {
                     return;
+                } else if self
+                    .native_input
+                    .pending
+                    .iter()
+                    .any(|entry| matches!(entry.completion, Completion::Wheel { .. }))
+                {
+                    if !self.make_room_for_wheel_order(work.origin) {
+                        return;
+                    }
                 } else {
                     eprintln!(
                         "render-browser native input queue is full; canceling overflowing gesture"
@@ -426,6 +552,30 @@ impl BrowserApp {
                 self.modifiers = modifiers;
                 self.handle_keyboard_now(&key);
                 self.modifiers = old_modifiers;
+            }
+            Completion::Wheel {
+                target,
+                delta,
+                queued_at,
+                ..
+            } => {
+                if target.is_some_and(|target| !self.native_target_live(work.origin, target)) {
+                    return;
+                }
+                if let Some(queued) = queued_at {
+                    let route = self
+                        .native_input
+                        .wheel_flush_route
+                        .unwrap_or("ordered-native");
+                    eprintln!(
+                        "render-browser wheel-flush route={route} queued_us={} delta={delta}",
+                        queued.elapsed().as_micros()
+                    );
+                }
+                // Native wheel default scrolling already had no tracked DOM
+                // cancellation event. Do not mistake its event-less ordered
+                // work for a canceled pointer/key default.
+                self.apply_wheel_movement(delta, target);
             }
             Completion::None | Completion::Submit(_) => {}
         }

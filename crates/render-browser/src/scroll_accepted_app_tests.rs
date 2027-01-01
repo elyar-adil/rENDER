@@ -643,3 +643,66 @@ fn gpu_scroll_owns_worker_rgba_and_cpu_retry_materializes_only_current_pixels() 
     );
     assert!(app.pages[&tab].accepted_rgba.is_none());
 }
+
+#[test]
+fn early_native_wheel_burst_submits_one_current_worker_identity_before_redraw() {
+    let Fixture {
+        mut app,
+        tab,
+        viewport,
+        presents,
+        ..
+    } = fixture();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.cursor = Point {
+        x: 20.0,
+        y: f32::from(u16::try_from(chrome).unwrap()) + 20.0,
+    };
+    let before = app.pages[&tab].scroll.offset_y();
+    for _ in 0..4 {
+        app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -8.0,
+        )));
+    }
+    assert!((app.pages[&tab].scroll.offset_y() - before).abs() < f32::EPSILON);
+    assert!(app.flush_pending_scroll_before_page_work());
+    let identity = app.pages[&tab]
+        .expected_compositor
+        .expect("worker starts before redraw");
+    let generation = app.pages[&tab].render_generation;
+    assert!(!app.flush_pending_scroll());
+    assert_eq!(app.pages[&tab].expected_compositor, Some(identity));
+    assert_eq!(
+        app.pages[&tab].render_generation, generation,
+        "no duplicate job"
+    );
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    assert_eq!(
+        presents.lock().unwrap().len(),
+        1,
+        "one current accepted native page"
+    );
+    let page = &app.pages[&tab];
+    assert!((page.scroll.offset_y() - before - 32.0).abs() < f32::EPSILON);
+    let expected = render_core::paint::CpuRasterizer
+        .rasterize_request(
+            render_core::paint::RasterRequest::new(
+                page.paint_scene.as_ref().unwrap(),
+                page.raster_background,
+                app.fonts.as_ref(),
+            )
+            .with_images(&page.paint_images)
+            .with_viewport_origin(PhysicalPoint {
+                x: 0.0,
+                y: page.scroll.offset_y(),
+            }),
+            &render_core::paint::NoRasterCancellation,
+        )
+        .unwrap()
+        .surface;
+    assert_eq!(page.frame, surface_to_softbuffer(&expected));
+    assert_eq!(page.surface_size, viewport);
+}

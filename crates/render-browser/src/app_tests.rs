@@ -7056,6 +7056,139 @@ fn wheel_events_coalesce_until_the_next_redraw() {
     );
 }
 
+#[test]
+fn native_wheel_burst_submits_before_page_work_and_redraw_cannot_repeat_it() {
+    let (mut app, tab) = headless_app_with(
+        r"<main style='height:4000px'>scroll</main><script>
+        var phases=[];
+        document.addEventListener('scroll',()=>phases.push('document:'+scrollY));
+        window.addEventListener('scroll',()=>phases.push('window:'+scrollY));
+        </script>",
+    );
+    run_page_scripts(&mut app, tab);
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.cursor = Point {
+        x: 200.0,
+        y: f32::from(u16::try_from(chrome).unwrap()) + 20.0,
+    };
+    app.pages
+        .get_mut(&tab)
+        .unwrap()
+        .scroll
+        .update_metrics(4000.0, 560.0);
+    app.pages
+        .get_mut(&tab)
+        .unwrap()
+        .page
+        .queue_script("phases.push('work:'+scrollY)")
+        .unwrap();
+    for _ in 0..8 {
+        app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -16.0,
+        )));
+    }
+    assert!(app.pages[&tab].scroll.offset_y().abs() < f32::EPSILON);
+    assert!(app.flush_pending_scroll_before_page_work());
+    assert!((app.pages[&tab].scroll.offset_y() - 128.0).abs() < f32::EPSILON);
+    assert!(
+        !app.flush_pending_scroll(),
+        "platform redraw must not resubmit the same burst"
+    );
+    let page = app.pages.get_mut(&tab).unwrap();
+    let _ = page.run_page_turns();
+    page.page.queue_script("phases.filter(x=>x!=='work:128').join('|')+';'+phases.filter(x=>x==='work:128').length").unwrap();
+    let turn = page.page.run_one_turn_reference().unwrap().unwrap();
+    assert_eq!(
+        turn.executions[0].result.as_ref().unwrap().value,
+        render_core::js::JsValue::String("document:128|window:128;1".into())
+    );
+    // An old focus/document stream must not scroll a new interaction.
+    app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -40.0,
+    )));
+    app.invalidate_native_input();
+    assert!(!app.flush_pending_scroll_before_page_work());
+    assert!(!app.flush_pending_scroll());
+    assert!((app.pages[&tab].scroll.offset_y() - 128.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn wheel_waits_for_prior_tracked_dom_action_and_preserves_every_bounded_batch() {
+    let (mut app, tab) = headless_app_with(
+        r"<main id='a' style='height:4000px'><span id='b'>scroll</span></main><script>
+        var prior=[];
+        document.addEventListener('beforewheel',()=>prior.push('prior:'+scrollY));
+        </script>",
+    );
+    run_page_scripts(&mut app, tab);
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.cursor = Point {
+        x: 200.0,
+        y: f32::from(u16::try_from(chrome).unwrap()) + 20.0,
+    };
+    app.pages
+        .get_mut(&tab)
+        .unwrap()
+        .scroll
+        .update_metrics(4000.0, 560.0);
+    let dom = app.pages[&tab].page.document().dom();
+    let document = dom.document();
+    let a = find_id(dom, "a");
+    let b = find_id(dom, "b");
+    let origin = app.native_origin().unwrap();
+    app.enqueue_native_work(
+        Work {
+            origin,
+            phase: Phase::Direct,
+            event: Some(PageDomEvent::new(document, "beforewheel")),
+            mouse: None,
+            completion: Completion::None,
+        },
+        0,
+    );
+    assert!(
+        app.native_input.pending(),
+        "prior tracked DOM action is unresolved"
+    );
+    app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -32.0,
+    )));
+    assert!(!app.flush_pending_scroll_before_page_work());
+    assert!(
+        !app.flush_pending_scroll(),
+        "redraw cannot jump ahead of older tracked action"
+    );
+    assert!(app.pages[&tab].scroll.offset_y().abs() < f32::EPSILON);
+    // A pathological sequence exceeding the native queue's fixed limit must
+    // backpressure older work, not discard any distinct-target wheel batch.
+    for i in 0..140 {
+        app.enqueue_native_wheel_target(
+            origin,
+            app.cursor,
+            Some(if i % 2 == 0 { a } else { b }),
+            1.0,
+        );
+        assert!(app.native_input.queued_len() <= 128, "bounded wheel FIFO");
+    }
+    drain_native_test(&mut app);
+    assert!(
+        (app.pages[&tab].scroll.offset_y() - 172.0).abs() < f32::EPSILON,
+        "every queued wheel delta preserved"
+    );
+    let page = app.pages.get_mut(&tab).unwrap();
+    for _ in 0..256 {
+        if page.page.run_one_turn_reference().unwrap().is_none() {
+            break;
+        }
+    }
+    page.page.queue_script("prior.join('|')").unwrap();
+    let turn = page.page.run_one_turn_reference().unwrap().unwrap();
+    assert_eq!(
+        turn.executions[0].result.as_ref().unwrap().value,
+        render_core::js::JsValue::String("prior:0".into())
+    );
+}
+
 /// A hover change under a stationary pointer needs a new style pass, but it
 /// must not replace the retained scroll frame. The user keeps scrolling while
 /// the styled frame builds in the background.
@@ -7249,6 +7382,25 @@ fn classic_nested_wheel_consumes_remaining_inner_gutter_then_outer_then_root() {
     reason = "one actual native worker oracle follows exact nested wheel deltas, hit targets and accepted pixels"
 )]
 fn check_native_nested_wheel(classic: bool) {
+    check_native_nested_wheel_phase(classic, false, false);
+}
+
+#[test]
+fn early_native_wheel_preserves_nested_target_and_exact_accepted_frames() {
+    check_native_nested_wheel_phase(false, true, false);
+}
+
+#[test]
+fn distinct_native_wheel_targets_keep_fifo_nested_scroll_offsets() {
+    check_native_nested_wheel_phase(false, true, true);
+}
+
+#[allow(
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    reason = "same actual nested pixel and scroll oracle with early event-turn route"
+)]
+fn check_native_nested_wheel_phase(classic: bool, early: bool, distinct: bool) {
     let fonts = Arc::new(SystemFontBackend::load().unwrap());
     let worker_fonts = Arc::clone(&fonts);
     let loader = render_browser::font_faces::DocumentFontLoader::new();
@@ -7306,12 +7458,42 @@ fn check_native_nested_wheel(classic: bool) {
     let inner = find_id(app.pages[&tab].page.document().dom(), "inner");
     let outer = find_id(app.pages[&tab].page.document().dom(), "outer");
     assert_eq!(app.content_node_at_cursor(), Some(red));
+    if distinct {
+        app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0,
+            -60.0 * f64::from(scale),
+        )));
+        app.cursor.y = top + 130.0 * scale;
+        app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0,
+            -30.0 * f64::from(scale),
+        )));
+        assert!(app.flush_pending_scroll_before_page_work());
+        assert!(!app.flush_pending_scroll());
+        wait(&mut app);
+        let page = &app.pages[&tab];
+        let offsets = page.page.runtime().element_scroll_offsets();
+        assert_eq!(offsets.get(&inner), Some(&(0.0, 60.0)));
+        assert_eq!(offsets.get(&outer), Some(&(0.0, 30.0)));
+        assert_eq!(page.scroll.offset_y(), 0.0);
+        return;
+    }
     let wheel = |app: &mut BrowserApp, delta: f64| {
         app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
             0.0,
             -delta * f64::from(scale),
         )));
-        assert!(app.flush_pending_scroll());
+        if early {
+            // The native wheel happened over the inner scroller. A later
+            // pointer position before the event-turn flush cannot redirect it.
+            let cursor = app.cursor;
+            app.cursor.x = 500.0;
+            assert!(app.flush_pending_scroll_before_page_work());
+            app.cursor = cursor;
+            assert!(!app.flush_pending_scroll());
+        } else {
+            assert!(app.flush_pending_scroll());
+        }
         wait(app);
     };
     wheel(&mut app, 100.0);
