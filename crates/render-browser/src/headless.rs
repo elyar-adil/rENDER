@@ -1696,6 +1696,10 @@ impl HeadlessSession {
         if loads.is_empty() {
             return false;
         }
+        // Register each currently queued exact child graph before starting
+        // blocking headless transfers. This keeps simultaneous imports of a
+        // failed module one shared in-flight request, just like the desktop.
+        let mut fetches = Vec::new();
         for load in loads {
             if !self.page.pending_module_load_allowed(load.id) {
                 self.page
@@ -1723,6 +1727,21 @@ impl HeadlessSession {
                 self.page.drain_pending_microtasks();
                 continue;
             };
+            if load.nested_origin.is_some()
+                && self.page.reuse_child_module_graph(load.id, target.as_str())
+            {
+                self.page.drain_pending_microtasks();
+                continue;
+            }
+            fetches.push((load, target, map));
+        }
+        for (load, target, map) in fetches {
+            if !self.page.pending_module_load_allowed(load.id) {
+                self.page
+                    .reject_dynamic_import(load.id, cors::BLOCKED_MESSAGE);
+                self.page.drain_pending_microtasks();
+                continue;
+            }
             let entry_key = module_key(&target);
             match self.load_module_graph(target, map, load.nested_origin.as_deref()) {
                 Ok(graph) => {

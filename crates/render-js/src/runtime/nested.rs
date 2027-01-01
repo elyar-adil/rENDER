@@ -437,6 +437,23 @@ impl JsRuntime {
             self.frames.insert(frame, FrameState::Pending);
             self.schedule(InternalTask::LoadFrame { frame, generation });
         }
+        // A disconnected/replaced child cannot reuse old module records.
+        // Keep loading groups until the embedding rejects them (their
+        // pending promises must still settle); discard completed entries now.
+        if !self.child_module_loads.is_empty() {
+            let live_realms: BTreeSet<usize> = self
+                .frames
+                .values()
+                .filter_map(|state| match state {
+                    FrameState::Realm(realm) => Some(realm.0),
+                    _ => None,
+                })
+                .collect();
+            self.child_module_loads.retain(|key, state| {
+                live_realms.contains(&key.realm)
+                    || matches!(state, super::module::ChildModuleLoad::Loading { .. })
+            });
+        }
         if removed_loading_frame {
             self.schedule(InternalTask::FinishPageLoad);
         }

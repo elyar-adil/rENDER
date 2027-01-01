@@ -402,6 +402,8 @@ pub struct JsRuntime {
     pending_module_loads: Vec<PendingModuleLoad>,
     /// Import id -> promise/object/phase, kept until the load settles.
     pending_module_imports: BTreeMap<u64, module::PendingModuleImportState>,
+    /// Exact child realm/URL module graphs (never the shared HTTP cache).
+    child_module_loads: BTreeMap<module::ChildModuleKey, module::ChildModuleLoad>,
     /// Import id -> promise object the GC must keep alive until settle.
     pending_module_targets: BTreeMap<u64, ObjectId>,
     next_module_load_id: u64,
@@ -711,6 +713,7 @@ impl JsRuntime {
             next_fetch_id: 1,
             pending_module_loads: Vec::new(),
             pending_module_imports: BTreeMap::new(),
+            child_module_loads: BTreeMap::new(),
             pending_module_targets: BTreeMap::new(),
             next_module_load_id: 1,
             regexes: RegexTable::default(),

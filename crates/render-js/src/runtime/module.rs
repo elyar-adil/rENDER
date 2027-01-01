@@ -100,7 +100,30 @@ pub(super) struct PendingModuleImportState {
     phase: ImportPhase,
     realm: RealmId,
     nested_owner: Option<RealmId>,
+    shared_key: Option<ChildModuleKey>,
 }
+
+/// Child documents have no connected import map yet. Only reuse exact URL
+/// resolutions within the same current child realm; never treat the network
+/// HTTP cache as the module map or share an evaluated record across realms.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ChildModuleKey {
+    pub(super) realm: usize,
+    url: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ChildModuleLoad {
+    Loading { leader: u64, followers: Vec<u64> },
+    Loaded(String),
+    ParseError(JsValue),
+}
+
+// Bound this first module-map fast path independently of HTTP cache capacity.
+// Existing keys remain usable. On exhaustion new keys take the ordinary graph
+// route, with no change to the embedding's same-origin/redirect policy.
+const MAX_CHILD_MODULE_KEYS: usize = 4096;
+const MAX_CHILD_MODULE_URL_BYTES: usize = 8192;
 
 /// The status of a cyclic module record (ECMA-262 16.2.1.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,6 +562,7 @@ impl JsRuntime {
                     phase,
                     realm,
                     nested_owner,
+                    shared_key: None,
                 },
             );
             self.pending_module_targets.insert(id, object);
@@ -651,13 +675,96 @@ impl JsRuntime {
             && target_owner.is_none_or(|owner| self.nested_module_owner_allowed(dom, owner))
     }
 
+    /// Reuse a graph only after the embedding has resolved its exact URL
+    /// and verified the original child's authority. Returning false leaves
+    /// the ordinary network graph in charge of this request.
+    pub fn reuse_child_module_graph(&mut self, dom: &mut Dom, id: u64, exact_url: &str) -> bool {
+        if !self.pending_module_load_allowed(dom, id) {
+            self.reject_dynamic_import(id, "nested module import no longer has an active context");
+            return true;
+        }
+        let Some(state) = self.pending_module_imports.get(&id) else {
+            return false;
+        };
+        // ShadowRealms, workers and the root import map remain independent.
+        if state.nested_owner != Some(state.realm) || exact_url.len() > MAX_CHILD_MODULE_URL_BYTES {
+            return false;
+        }
+        let key = ChildModuleKey {
+            realm: state.realm.0,
+            url: exact_url.to_owned(),
+        };
+        match self.child_module_loads.get_mut(&key) {
+            Some(ChildModuleLoad::Loading { leader, followers }) => {
+                if *leader == id {
+                    return false;
+                }
+                if !followers.contains(&id) {
+                    followers.push(id);
+                }
+                return true;
+            }
+            Some(ChildModuleLoad::ParseError(reason)) => {
+                let reason = reason.clone();
+                self.settle_shared_module_rejection(id, &reason);
+                return true;
+            }
+            Some(ChildModuleLoad::Loaded(entry)) => {
+                let entry = entry.clone();
+                let realm = state.realm;
+                if self.with_realm(realm, |runtime| runtime.modules().contains_key(&entry)) {
+                    let _ = self.resolve_dynamic_import(dom, id, &entry, &[]);
+                    return true;
+                }
+                // A released realm/module table cannot be revived by a
+                // cached identifier.
+                self.child_module_loads.remove(&key);
+            }
+            None => {}
+        }
+        if self.child_module_loads.len() < MAX_CHILD_MODULE_KEYS
+            && let Some(state) = self.pending_module_imports.get_mut(&id)
+        {
+            state.shared_key = Some(key.clone());
+            self.child_module_loads.insert(
+                key,
+                ChildModuleLoad::Loading {
+                    leader: id,
+                    followers: Vec::new(),
+                },
+            );
+        }
+        false
+    }
+
+    fn take_child_module_group(&mut self, id: u64) -> Option<(ChildModuleKey, Vec<u64>)> {
+        let key = self.pending_module_imports.get(&id)?.shared_key.clone()?;
+        if !matches!(self.child_module_loads.get(&key),
+            Some(ChildModuleLoad::Loading { leader, .. }) if *leader == id)
+        {
+            return None;
+        }
+        match self.child_module_loads.remove(&key) {
+            Some(ChildModuleLoad::Loading { followers, .. }) => Some((key, followers)),
+            _ => unreachable!("the same request owns the loading graph"),
+        }
+    }
+
+    fn settle_shared_module_rejection(&mut self, id: u64, reason: &JsValue) {
+        let Some(state) = self.pending_module_imports.remove(&id) else {
+            return;
+        };
+        self.with_realm(state.realm, |runtime| {
+            runtime.reject_promise(state.promise, reason)
+        });
+        self.pending_module_targets.remove(&id);
+    }
+
     /// Finish one asynchronous dynamic import after its graph was fetched.
     ///
     /// Every unit is declared before linking, so a link failure rejects the
     /// import's promise exactly like a synchronous loader failure.
-    ///
     /// # Errors
-    ///
     /// Graph declaration, link and evaluation failures reject the import
     /// promise in the realm that initiated the load.
     pub fn resolve_dynamic_import(
@@ -671,10 +778,41 @@ impl JsRuntime {
             self.reject_dynamic_import(id, "nested module import no longer has an active context");
             return Ok(());
         }
+        let shared = self.take_child_module_group(id);
+        let declared = self.resolve_dynamic_import_one(dom, id, entry_key, units);
+        if let Some((key, followers)) = shared {
+            for follower in followers {
+                if self.pending_module_load_allowed(dom, follower) {
+                    // The real graph was fetched once. Each promise keeps its
+                    // own phase and still receives its own settlement.
+                    self.resolve_dynamic_import_one(dom, follower, entry_key, units);
+                } else {
+                    self.reject_dynamic_import(
+                        follower,
+                        "nested module import no longer has an active context",
+                    );
+                }
+            }
+            if declared && self.nested_module_owner_allowed(dom, RealmId(key.realm)) {
+                self.child_module_loads
+                    .insert(key, ChildModuleLoad::Loaded(entry_key.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_dynamic_import_one(
+        &mut self,
+        dom: &mut Dom,
+        id: u64,
+        entry_key: &str,
+        units: &[DynamicModuleUnit],
+    ) -> bool {
         let Some(state) = self.pending_module_imports.remove(&id) else {
-            return Ok(());
+            return false;
         };
-        self.with_realm(state.realm, |runtime| {
+        let declared = self.with_realm(state.realm, |runtime| {
+            let mut declared = false;
             let result = (|| {
                 for unit in units {
                     if !runtime.modules().contains_key(&unit.key) {
@@ -685,6 +823,7 @@ impl JsRuntime {
                         )?;
                     }
                 }
+                declared = runtime.modules().contains_key(entry_key);
                 runtime.continue_dynamic_import(
                     dom,
                     entry_key,
@@ -697,9 +836,10 @@ impl JsRuntime {
                 let reason = runtime.error_value(&error);
                 runtime.reject_promise(state.promise, &reason);
             }
+            declared
         });
         self.pending_module_targets.remove(&id);
-        Ok(())
+        declared
     }
 
     /// Reject one asynchronous dynamic import (fetch, decode or resolution
@@ -711,11 +851,37 @@ impl JsRuntime {
     /// Reject with the actual error from module parsing or linking, rather
     /// than misclassifying every failure as a network TypeError.
     pub fn reject_dynamic_import_error(&mut self, id: u64, error: JsError) {
+        let shared = self.take_child_module_group(id);
+        if let Some((key, followers)) = shared {
+            if error.kind() == crate::JsErrorKind::Syntax {
+                // A module script's parse error is its actual exception
+                // object. All imports of that same parsed module see it;
+                // transport errors instead create a fresh TypeError.
+                let reason =
+                    self.with_realm(RealmId(key.realm), |runtime| runtime.error_value(&error));
+                self.child_module_loads
+                    .insert(key, ChildModuleLoad::ParseError(reason.clone()));
+                self.settle_shared_module_rejection(id, &reason);
+                for follower in followers {
+                    self.settle_shared_module_rejection(follower, &reason);
+                }
+            } else {
+                self.reject_dynamic_import_one(id, &error);
+                for follower in followers {
+                    self.reject_dynamic_import_one(follower, &error);
+                }
+            }
+        } else {
+            self.reject_dynamic_import_one(id, &error);
+        }
+    }
+
+    fn reject_dynamic_import_one(&mut self, id: u64, error: &JsError) {
         let Some(state) = self.pending_module_imports.remove(&id) else {
             return;
         };
         self.with_realm(state.realm, |runtime| {
-            let reason = runtime.error_value(&error);
+            let reason = runtime.error_value(error);
             runtime.reject_promise(state.promise, &reason);
         });
         self.pending_module_targets.remove(&id);

@@ -5221,6 +5221,12 @@ impl BrowserApp {
                 };
                 match map.resolve(&referrer, &load.specifier) {
                     Ok(url) => {
+                        if load.nested_origin.is_some()
+                            && page.page.reuse_child_module_graph(load.id, url.as_str())
+                        {
+                            page.page.drain_pending_microtasks();
+                            continue;
+                        }
                         let mut graph = ModuleGraph::new();
                         graph.set_import_map(map);
                         graph.reject_unhandled_attributes(load.nested_origin.is_some());

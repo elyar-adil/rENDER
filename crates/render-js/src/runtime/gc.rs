@@ -687,6 +687,11 @@ impl JsRuntime {
         for target in self.pending_module_targets.values() {
             mark_object(self, &mut marked, &mut work, *target);
         }
+        for load in self.child_module_loads.values() {
+            if let super::module::ChildModuleLoad::ParseError(reason) = load {
+                mark_value(self, &mut marked, &mut work, reason);
+            }
+        }
         // A pending promise's reaction list is the only reference to the
         // `AsyncResume` callback that continues an async function. The promise
         // object itself can be unreachable after `await` while a host transfer

@@ -2360,3 +2360,64 @@ fn dynamic_module_parser_and_fetch_failures_have_distinct_error_types() {
     assert!(run.dom.contains("childDepFetch:TypeError,childDepParse:SyntaxError,childFetch:TypeError,childLink:SyntaxError,childParse:SyntaxError,childThrow:RangeError,rootDepFetch:TypeError,rootDepParse:SyntaxError,rootFetch:TypeError,rootLink:SyntaxError,rootParse:SyntaxError,rootThrow:RangeError"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
     run.finish();
 }
+
+#[test]
+fn child_module_map_shares_real_fetch_parse_and_evaluation_only_within_each_document() {
+    let main = br#"<!doctype html><pre id=result>initial</pre><script>var marks=[];function record(x){marks.push(x);document.querySelector('#result').textContent=marks.sort().join('|')}</script><iframe src='/child/a'></iframe><iframe src='/child/b'></iframe>"#;
+    let child = br#"<!doctype html><script>
+       globalThis.evals=0;let label=location.pathname.slice(-1);
+       async function check(kind){
+         let a=import('/'+kind+'.js'),b=import('/'+kind+'.js');
+         let vals=await Promise.allSettled([a,b]);let x=vals[0],y=vals[1];
+         let key=x.status==='fulfilled'?'value':'reason';
+         let z=(await Promise.allSettled([import('/'+kind+'.js')]))[0];
+         parent.record(label+':'+kind+':'+x.status+':'+(x[key]===y[key])+':'+(x[key]===z[key])+':'+(x.status==='fulfilled'?x.value.value:x.reason.name))}
+       (async()=>{for(let k of ['ok','syntax','missing','throw'])await check(k);parent.record(label+':evals:'+evals)})();
+       </script>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        let (status, mime, bytes): (&str, &str, &[u8]) = match path {
+            "/" => ("200 OK", "text/html", main),
+            "/child/a" | "/child/b" => ("200 OK", "text/html", child),
+            "/ok.js" => (
+                "200 OK",
+                "text/javascript",
+                b"globalThis.evals++;export const value=evals;",
+            ),
+            "/syntax.js" => ("200 OK", "text/javascript", b"let =;"),
+            "/throw.js" => (
+                "200 OK",
+                "text/javascript",
+                b"globalThis.evals++;throw new Error('boom');",
+            ),
+            _ => ("404 Not Found", "text/plain", b"missing"),
+        };
+        reply(stream, status, mime, "Cache-Control: no-store\r\n", bytes);
+    });
+    let run = run_server_fixture("child-exact-module-map", &server, "/", 4000);
+    let expected = "a:evals:2|a:missing:rejected:false:false:TypeError|a:ok:fulfilled:true:true:1|a:syntax:rejected:true:true:SyntaxError|a:throw:rejected:true:true:Error|b:evals:2|b:missing:rejected:false:false:TypeError|b:ok:fulfilled:true:true:1|b:syntax:rejected:true:true:SyntaxError|b:throw:rejected:true:true:Error";
+    assert!(
+        run.dom.contains(expected),
+        "{}\n{}\n{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    let paths = requests.lock().unwrap();
+    for (path, count) in [
+        ("/ok.js", 2),
+        ("/syntax.js", 2),
+        ("/throw.js", 2),
+        ("/missing.js", 4),
+    ] {
+        assert_eq!(
+            paths.iter().filter(|x| x.as_str() == path).count(),
+            count,
+            "{paths:?}"
+        );
+    }
+    drop(paths);
+    run.finish();
+}

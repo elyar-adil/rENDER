@@ -1570,6 +1570,13 @@ impl Page {
             .pending_module_load_allowed(self.document.dom_mut(), id)
     }
 
+    /// Return true when this exact active child's graph is already loading
+    /// or has a real prior result. The embedding need not fetch it again.
+    pub fn reuse_child_module_graph(&mut self, id: u64, exact_url: &str) -> bool {
+        self.runtime
+            .reuse_child_module_graph(self.document.dom_mut(), id, exact_url)
+    }
+
     /// Declare a fetched dynamic-import graph and settle its promise.
     ///
     /// # Errors
