@@ -161,7 +161,9 @@ pub(super) enum TemplatePart {
     /// source text of the same chunk, which is what a template object's `raw`
     /// property and therefore `String.raw` hand to a tag function.
     Quasi {
-        cooked: JsString,
+        // An invalid escape has no cooked value in a tagged template. The
+        // parser rejects it if the template has no tag (ECMA-262 12.9.6).
+        cooked: Option<JsString>,
         raw: String,
     },
     Expression(String),
@@ -1294,6 +1296,7 @@ impl<'src> Lexer<'src> {
         self.advance();
         let mut parts = Vec::new();
         let mut text: Vec<u16> = Vec::new();
+        let mut valid = true;
         // Byte offset where the current chunk's source text begins, so its raw
         // value can be sliced out verbatim once the chunk's end is reached.
         let mut quasi_start = self.offset;
@@ -1305,7 +1308,7 @@ impl<'src> Lexer<'src> {
             match character {
                 '`' => {
                     parts.push(TemplatePart::Quasi {
-                        cooked: JsString::from_unit_vec(text),
+                        cooked: valid.then(|| JsString::from_unit_vec(text)),
                         raw: self.template_raw_value(quasi_start, self.offset - 1),
                     });
                     return Ok(TokenKind::Template(parts.into_boxed_slice()));
@@ -1317,9 +1320,11 @@ impl<'src> Lexer<'src> {
                     let raw = self.template_raw_value(quasi_start, self.offset - 1);
                     self.advance();
                     parts.push(TemplatePart::Quasi {
-                        cooked: JsString::from_unit_vec(std::mem::take(&mut text)),
+                        cooked: valid.then(|| JsString::from_unit_vec(std::mem::take(&mut text))),
                         raw,
                     });
+                    text.clear();
+                    valid = true;
                     parts.push(TemplatePart::Expression(
                         self.template_interpolation(start)?,
                     ));
@@ -1345,17 +1350,38 @@ impl<'src> Lexer<'src> {
                         'b' => 0x08,
                         'f' => 0x0c,
                         'v' => 0x0b,
-                        'x' => self.hex_escape(2)?,
-                        'u' => self.unicode_escape()?,
-                        // Octal and non-octal decimal escapes are refused by an untagged
-                        // template in any code (ECMA-262 13.2.8.1, B.1.2).
-                        digit @ '0'..='9' => {
-                            self.legacy_syntax = true;
-                            u32::from(digit)
+                        'x' => {
+                            if let Ok(value) = self.hex_escape(2) {
+                                value
+                            } else {
+                                valid = false;
+                                continue;
+                            }
+                        }
+                        'u' => {
+                            if let Ok(value) = self.unicode_escape() {
+                                value
+                            } else {
+                                valid = false;
+                                continue;
+                            }
+                        }
+                        // NotEscapeSequence is valid raw text with an
+                        // undefined cooked value only when tagged; ordinary
+                        // untagged parsing rejects it regardless of strictness.
+                        '0'..='9' => {
+                            valid = false;
+                            continue;
                         }
                         other => u32::from(other),
                     };
                     push_code_point(&mut text, escaped);
+                }
+                '\r' => {
+                    if self.peek() == Some('\n') {
+                        self.advance();
+                    }
+                    push_code_point(&mut text, u32::from('\n'));
                 }
                 other => push_code_point(&mut text, u32::from(other)),
             }

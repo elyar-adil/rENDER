@@ -85,6 +85,8 @@ mod module;
 mod numeric_vm;
 #[cfg(test)]
 mod range_tests;
+#[cfg(test)]
+mod tagged_template_tests;
 pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
 mod named_access;
 mod nested;

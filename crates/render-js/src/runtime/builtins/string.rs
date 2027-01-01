@@ -2402,6 +2402,56 @@ mod tests {
     }
 
     #[test]
+    fn nested_new_associates_constructor_arguments_and_members() {
+        assert!(caught("new new String").starts_with("TypeError: "));
+        assert_eq!(
+            run("function A(){return function B(x){this.x=x}}; (new new A()(7)).x"),
+            "7"
+        );
+        assert_eq!(
+            run("function A(){return {B:function(x){this.x=x}}}; (new new A().B(9)).x"),
+            "9"
+        );
+        assert_eq!(
+            run(
+                "function A(){return function B(){return function C(x){this.x=x}}};(new new new A()()(3)).x"
+            ),
+            "3"
+        );
+    }
+
+    #[test]
+    fn array_conversion_and_string_exotic_deletion_are_observable() {
+        assert_eq!(
+            run("let a=[1,2];a.toString=()=> 'custom';String(a)"),
+            "custom"
+        );
+        assert_eq!(
+            run("let a=[1,2];a[Symbol.toPrimitive]=h=>h;String(a)"),
+            "string"
+        );
+        assert_eq!(run("let a=[1,2];a.valueOf=()=>7;Number(a)"), "7");
+        assert_eq!(run("let a=[1,2];a.join=()=> 'join';String(a)"), "join");
+        assert_eq!(run("let a=[];a.push(a);String(a)"), "");
+        assert_eq!(
+            run(
+                "let a=[];a.join=null;Object.prototype.toString=()=> 'edited';Array.prototype.toString.call(a)"
+            ),
+            "[object Array]"
+        );
+        assert_eq!(
+            run(
+                "let s=new String('ab'); s['01']='x'; [delete s.length,delete s[0],delete s[1],delete s[5],delete s['01'],s.length,s[0]].join('|')"
+            ),
+            "false|false|false|true|true|2|a"
+        );
+        assert!(
+            caught("(function(){'use strict'; let s=new String('ab');delete s.length})()")
+                .starts_with("TypeError: ")
+        );
+    }
+
+    #[test]
     fn boxed_string_uses_genuine_prototype_and_coercion_hooks() {
         assert_eq!(
             run("Object.prototype.toString.call(String.prototype)"),

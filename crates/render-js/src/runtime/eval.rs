@@ -710,6 +710,30 @@ impl JsRuntime {
         // top level of a script, a function or var that the global object cannot
         // take throws before any binding is created.
         if self.environment.is_empty() {
+            // Check every name before creating any binding. A lexical name
+            // can shadow a configurable global property, including a var
+            // introduced by sloppy eval, but not another lexical declaration
+            // or a restricted own global property (GlobalDeclarationInstantiation).
+            let global = self.realm.global_object();
+            for name in lexical.keys() {
+                if self.global_lexical(name)
+                    || self
+                        .realm
+                        .own_property(global, name)
+                        .is_some_and(|property| !property.configurable)
+                {
+                    return Err(JsError::syntax(
+                        format!("global binding {name:?} is already declared or restricted"),
+                        0,
+                    ));
+                }
+            }
+            if let Some(name) = vars.iter().find(|name| self.global_lexical(name)) {
+                return Err(JsError::syntax(
+                    format!("global var {name:?} conflicts with a lexical declaration"),
+                    0,
+                ));
+            }
             for &index in &functions {
                 let Some(statement) = statements.get(index) else {
                     continue;
@@ -763,7 +787,11 @@ impl JsRuntime {
                 *strict,
             )?;
             self.attach_function_source(&value, source);
-            self.initialize_declared_binding(name, value, VariableKind::Var)?;
+            if self.environment.is_empty() {
+                self.create_global_function_binding(name, value, false)?;
+            } else {
+                self.initialize_declared_binding(name, value, VariableKind::Var)?;
+            }
         }
         Ok(())
     }
@@ -2408,10 +2436,11 @@ impl JsRuntime {
                 .map_err(|error| self.locate_error(error, *offset, callee)),
             Expr::TaggedTemplate {
                 tag,
+                site,
                 quasis,
                 expressions,
                 ..
-            } => self.evaluate_tagged_template(dom, tag, quasis, expressions),
+            } => self.evaluate_tagged_template(dom, tag, site, quasis, expressions),
             Expr::Sequence(expressions) => {
                 let mut value = JsValue::Undefined;
                 for expression in expressions {
@@ -3911,20 +3940,6 @@ impl JsRuntime {
         }
     }
 
-    fn join_array_elements(&mut self, dom: &mut Dom, array: ObjectId) -> Result<JsString, JsError> {
-        // Joined on code units, so a lone surrogate element survives the join.
-        let mut units: Vec<u16> = Vec::new();
-        for (index, value) in self.array_elements_for(dom, array)?.into_iter().enumerate() {
-            if index > 0 {
-                units.push(u16::from(b','));
-            }
-            if !matches!(value, JsValue::Null | JsValue::Undefined) {
-                units.extend_from_slice(self.to_string_value(dom, &value)?.units());
-            }
-        }
-        Ok(JsString::from_unit_vec(units))
-    }
-
     pub(super) fn to_primitive_with_hint(
         &mut self,
         dom: &mut Dom,
@@ -3934,21 +3949,10 @@ impl JsRuntime {
         let JsValue::Object(object) = value else {
             return Ok(value);
         };
-        // String, Number, BigInt and Boolean wrappers take the ordinary path
-        // (ECMA-262 7.1.1.1 OrdinaryToPrimitive), so a user `valueOf` or
-        // `toString` on the wrapper is consulted, as the spec requires.
-        if let Some(ObjectHost::Array) = self.realm.host(object) {
-            // An array already being joined further up the stack is a
-            // cycle and contributes nothing (ECMA-262 leaves this to the
-            // host; every engine returns the empty string).
-            if self.arrays_joining.contains(&object) {
-                return Ok(JsValue::String((String::new()).into()));
-            }
-            self.arrays_joining.push(object);
-            let text = self.join_array_elements(dom, object);
-            self.arrays_joining.pop();
-            return Ok(JsValue::String(text?));
-        }
+        // Arrays are ordinary for ToPrimitive too. Their own or inherited
+        // @@toPrimitive, valueOf, toString, and join hooks remain observable.
+        // Cycle detection belongs to the actual Array.prototype.join call,
+        // not a shortcut that would skip a user-defined conversion method.
         // An exotic `Symbol.toPrimitive` method gets first refusal, called
         // with the coercion hint; a primitive result short-circuits. The method
         // is read with [[Get]]: an accessor is run as its getter, with the object
@@ -4024,7 +4028,8 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         tag: &Expr,
-        quasis: &[(JsString, String)],
+        site: &std::sync::Arc<()>,
+        quasis: &[(Option<JsString>, String)],
         expressions: &[Expr],
     ) -> Result<JsValue, JsError> {
         // §13.3.11: the tag is resolved first, then the template object is
@@ -4038,7 +4043,7 @@ impl JsRuntime {
                     self.transient_roots.push(*object);
                 }
             }
-            let template = self.create_template_object(quasis)?;
+            let template = self.get_template_object(dom, site, quasis)?;
             self.transient_roots.push(template);
             let mut values = Vec::with_capacity(expressions.len() + 1);
             values.push(JsValue::Object(template));
@@ -4435,25 +4440,44 @@ impl JsRuntime {
         }
     }
 
-    /// ECMA-262 13.3.6 `GetTemplateObject`: a template object is an array
-    /// exotic object whose indices are the cooked strings and whose `raw`
-    /// property holds the unprocessed texts. The indices are ordinary data
-    /// properties; only `raw` is non-enumerable, so a tag function can walk the
-    /// strings with `for`/`map` exactly as it walks a real array.
-    fn create_template_object(
+    /// ECMA-262 `GetTemplateObject`: a realm memoizes one frozen array for
+    /// each parsed template literal, never for the textual value or tag
+    /// function. The raw array is frozen too. A fresh site allocates only
+    /// twice; repeated execution does no element allocation or freezing.
+    fn get_template_object(
         &mut self,
-        quasis: &[(JsString, String)],
+        dom: &mut Dom,
+        site: &std::sync::Arc<()>,
+        quasis: &[(Option<JsString>, String)],
     ) -> Result<ObjectId, JsError> {
-        self.ensure_heap_capacity(2)?;
-        let mut cooked = Vec::with_capacity(quasis.len());
-        let mut raw = Vec::with_capacity(quasis.len());
-        for (cooked_value, raw_value) in quasis {
-            cooked.push(JsValue::String(cooked_value.clone()));
-            raw.push(JsValue::String(JsString::from(raw_value.as_str())));
+        if let Some(template) = self.realm.template_object(site) {
+            return Ok(template);
         }
-        let raw_object = self.create_array_from_values(&raw)?;
-        let template = self.create_array_from_values(&cooked)?;
-        let _ = self.realm.define_property(
+        self.ensure_heap_capacity(2)?;
+        let raw_object = self.realm.create_array();
+        self.transient_roots.push(raw_object);
+        self.realm.store_array_elements(
+            raw_object,
+            quasis
+                .iter()
+                .map(|(_, raw)| Some(JsValue::String(JsString::from(raw.as_str())))),
+        );
+        let template = self.realm.create_array();
+        self.transient_roots.push(template);
+        self.realm.store_array_elements(
+            template,
+            quasis.iter().map(|(cooked, _)| {
+                Some(
+                    cooked
+                        .as_ref()
+                        .map_or(JsValue::Undefined, |text| JsValue::String(text.clone())),
+                )
+            }),
+        );
+        // These are fresh ordinary arrays, so no user-visible hooks can
+        // interpose while defining their own properties or freezing them.
+        self.set_integrity_level(dom, raw_object, true)?;
+        let defined = self.realm.define_property(
             template,
             "raw",
             PropertyDescriptor {
@@ -4465,6 +4489,9 @@ impl JsRuntime {
                 configurable: false,
             },
         );
+        debug_assert!(defined, "fresh template receives its raw property");
+        self.set_integrity_level(dom, template, true)?;
+        self.realm.cache_template_object(site, template);
         Ok(template)
     }
 
@@ -5313,14 +5340,17 @@ impl JsRuntime {
         let name = &*key;
         let mutable = !kind.is_immutable();
         if self.environment.is_empty() {
-            if let Some(existing) = self.global_bindings().get(name) {
-                if kind == VariableKind::Var && existing.kind == VariableKind::Var {
-                    return Ok(());
+            match self.global_bindings().get(name) {
+                Some(GlobalBinding::Var) if kind == VariableKind::Var => return Ok(()),
+                Some(GlobalBinding::Lexical(_)) => {
+                    return Err(JsError::syntax(
+                        format!("global binding {name:?} is already declared"),
+                        0,
+                    ));
                 }
-                return Err(JsError::syntax(
-                    format!("global binding {name:?} is already declared"),
-                    0,
-                ));
+                // A configurable object-record binding may now also be
+                // shadowed by a declarative one; the property stays intact.
+                _ => {}
             }
             // Global `var` declarations are allowed to coexist with an
             // existing Window property. The declaration itself must not
@@ -5328,7 +5358,7 @@ impl JsRuntime {
             let global = self.realm.global_object();
             let existing_window_property =
                 kind == VariableKind::Var && self.realm.own_property(global, name).is_some();
-            if kind == VariableKind::Var {
+            let binding = if kind == VariableKind::Var {
                 // CreateGlobalVarBinding(name, false) (ECMA-262 9.1.1.4.17): a
                 // script's `var` is a non-configurable global property.
                 if !existing_window_property
@@ -5349,19 +5379,16 @@ impl JsRuntime {
                         "global property {name:?} cannot be defined"
                     )));
                 }
-            } else if !self.realm.set_global(name, value) {
-                return Err(JsError::type_error(format!(
-                    "global property {name:?} is not writable"
-                )));
-            }
-            self.global_bindings_mut().insert(
-                name.to_owned(),
-                GlobalBinding {
+                GlobalBinding::Var
+            } else {
+                GlobalBinding::Lexical(Binding {
+                    value,
                     mutable,
                     initialized,
                     kind,
-                },
-            );
+                })
+            };
+            self.global_bindings_mut().insert(name.to_owned(), binding);
             return Ok(());
         }
         let target_index = if kind == VariableKind::Var {
@@ -5493,13 +5520,17 @@ impl JsRuntime {
             }
         }
         if let Some(binding) = self.global_bindings_mut().get_mut(name) {
-            if binding.initialized && kind != VariableKind::Var {
-                return Err(JsError::syntax(
-                    format!("global binding {name:?} is already initialized"),
-                    0,
-                ));
+            if let GlobalBinding::Lexical(binding) = binding {
+                if binding.initialized {
+                    return Err(JsError::syntax(
+                        format!("global binding {name:?} is already initialized"),
+                        0,
+                    ));
+                }
+                binding.value = value;
+                binding.initialized = true;
+                return Ok(());
             }
-            binding.initialized = true;
             if self.realm.set_global(name, value) {
                 if kind == VariableKind::Var && name == "onload" {
                     self.window_load_idl_changed(self.current_realm())?;
@@ -5667,21 +5698,23 @@ impl JsRuntime {
     }
 
     fn read_global_binding(&mut self, dom: &mut Dom, name: &str) -> Result<JsValue, JsError> {
-        if let Some(binding) = self.global_bindings().get(name) {
-            if !binding.initialized {
-                return Err(JsError::reference(format!(
-                    "cannot access {name} before initialization"
-                )));
+        match self.global_bindings().get(name) {
+            Some(GlobalBinding::Lexical(binding)) => {
+                if !binding.initialized {
+                    return Err(JsError::reference(format!(
+                        "cannot access {name} before initialization"
+                    )));
+                }
+                return Ok(binding.value.clone());
             }
-            // A `var` lives as an ordinary data property of the global object.
-            // Reading the property map directly avoids the generic [[Get]]
-            // machinery (namespace, string and proxy checks) for every global
-            // identifier in a loop.
-            if binding.kind == VariableKind::Var
-                && let Some(value) = self.realm.own_data_value(self.realm.global_object(), name)
-            {
-                return Ok(value);
+            Some(GlobalBinding::Var) => {
+                // A `var` lives as an ordinary data property of the global
+                // object. Retain the data-property fast path for global reads.
+                if let Some(value) = self.realm.own_data_value(self.realm.global_object(), name) {
+                    return Ok(value);
+                }
             }
+            None => {}
         }
         if name == "devicePixelRatio" {
             return Ok(JsValue::Number(self.device_pixel_ratio));
@@ -5893,7 +5926,7 @@ impl JsRuntime {
         name: &str,
         value: JsValue,
     ) -> Result<(), JsError> {
-        if let Some(binding) = self.global_bindings().get(name) {
+        if let Some(GlobalBinding::Lexical(binding)) = self.global_bindings_mut().get_mut(name) {
             if !binding.initialized {
                 return Err(JsError::reference(format!(
                     "cannot access {name} before initialization"
@@ -5904,6 +5937,8 @@ impl JsRuntime {
                     "assignment to constant binding {name:?}"
                 )));
             }
+            binding.value = value;
+            return Ok(());
         }
         // An unresolvable reference in strict code throws (PutValue, ECMA-262
         // 6.2.5.6); sloppy code creates the global. A named property of the
@@ -5923,13 +5958,7 @@ impl JsRuntime {
         }
         // A failed [[Set]] throws only in strict code (PutValue, ECMA-262 6.2.5.6).
         let set = self.realm.set_global(name, value);
-        if set
-            && name == "onload"
-            && self
-                .global_bindings()
-                .get(name)
-                .is_none_or(|binding| binding.kind == VariableKind::Var)
-        {
+        if set && name == "onload" {
             self.window_load_idl_changed(self.current_realm())?;
         }
         if set || !self.code_is_strict() {

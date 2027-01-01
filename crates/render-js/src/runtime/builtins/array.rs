@@ -388,13 +388,13 @@ impl JsRuntime {
         &mut self,
         values: &[JsValue],
     ) -> Result<ObjectId, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let array = self.realm.create_array();
         if u32::try_from(values.len()).is_err() {
             return Err(JsError::resource(
                 "array result exceeds the supported u32 range",
             ));
         }
+        self.ensure_heap_capacity_with_values(1, values)?;
+        let array = self.realm.create_array();
         self.realm
             .store_array_elements(array, values.iter().cloned().map(Some));
         Ok(array)
@@ -847,16 +847,10 @@ impl JsRuntime {
         {
             return self.call_with_this(dom, join, &[], JsValue::Object(receiver));
         }
-        let object_prototype = self.realm.object_prototype();
-        let to_string = self.get_member(dom, object_prototype, "toString")?;
-        match to_string {
-            JsValue::Object(function) => {
-                self.call_with_this(dom, function, &[], JsValue::Object(receiver))
-            }
-            _ => Err(JsError::type_error(
-                "Object.prototype.toString is not callable",
-            )),
-        }
+        // The fallback is the intrinsic %Object.prototype.toString%, not
+        // a fresh lookup of its replaceable public property.
+        self.object_to_string_tag(dom, &JsValue::Object(receiver))
+            .map(|value| JsValue::String(value.into()))
     }
 
     /// `Array.prototype.toLocaleString` (§23.1.3.32).

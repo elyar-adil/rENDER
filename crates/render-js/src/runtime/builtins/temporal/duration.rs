@@ -2,7 +2,9 @@
 //! rounding and totals, and the class's constructor, statics and methods.
 
 use super::format::{Precision, duration_text};
-use super::iso::{IsoDate, NANOS_PER_DAY, add_iso_date, difference_iso_date, epoch_days};
+use super::iso::{
+    IsoDate, NANOS_PER_DAY, add_iso_date, date_from_epoch_days, difference_iso_date, epoch_days,
+};
 use super::options::DifferenceSettings;
 use super::parse::{Component, ParsedDuration, parse_duration};
 use super::rounding::{RoundingMode, Unit, increment_is_valid, round_to_increment};
@@ -910,29 +912,48 @@ impl JsRuntime {
             let unit_nanos = unit.nanos().unwrap_or(7 * NANOS_PER_DAY);
             return Ok(ratio(destination_nanos - origin, unit_nanos));
         }
-        let step = sign as i64;
-        let (whole, start, end) = if unit == Unit::Year {
-            (
-                years,
-                [years as i64, 0, 0, 0],
-                [(years + i128::from(step)) as i64, 0, 0, 0],
-            )
-        } else {
-            (
-                years * 12 + months,
-                [years as i64, months as i64, 0, 0],
-                [years as i64, (months + i128::from(step)) as i64, 0, 0],
-            )
-        };
-        let start = add_iso_date(relative, start[0], start[1], start[2], start[3], true);
-        let end = add_iso_date(relative, end[0], end[1], end[2], end[3], true);
-        let (Some(start), Some(end)) = (start, end) else {
+        // Count the calendar units in the actual interval, not the supplied
+        // duration fields: P548D and P1Y183D have the same endpoint here.
+        // Whole time days also contribute, even if the input contains no dates.
+        let target_day = destination_nanos.div_euclid(NANOS_PER_DAY);
+        if !(-100_000_001..=100_000_000).contains(&target_day) {
             return Err(self.range_error(OUT_OF_RANGE));
+        }
+        let target_date = date_from_epoch_days(
+            i64::try_from(target_day).map_err(|_| self.range_error(OUT_OF_RANGE))?,
+        );
+        let (whole_years, whole_months, _, _) = difference_iso_date(relative, target_date, unit);
+        let step = i64::from(sign as i8);
+        let mut whole = if unit == Unit::Year {
+            whole_years
+        } else {
+            whole_months
         };
-        let start_nanos = i128::from(epoch_days(start)) * NANOS_PER_DAY;
-        let end_nanos = i128::from(epoch_days(end)) * NANOS_PER_DAY;
-        let fraction = ratio(destination_nanos - start_nanos, end_nanos - start_nanos);
-        Ok(whole as f64 + f64::from(sign as i8) * fraction)
+        let anchor = |count: i64| {
+            let (years, months) = if unit == Unit::Year {
+                (count, 0)
+            } else {
+                (0, count)
+            };
+            add_iso_date(relative, years, months, 0, 0, true)
+                .map(|date| i128::from(epoch_days(date)) * NANOS_PER_DAY)
+        };
+        let mut start = anchor(whole).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        if i128::from(step) * (start - destination_nanos) > 0 {
+            whole -= step;
+            start = anchor(whole).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        }
+        if start == destination_nanos {
+            return Ok(whole as f64);
+        }
+        let end = anchor(whole + step).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        let span = (end - start).abs();
+        // Combine the integral and fractional calendar units before converting
+        // to Number, avoiding double rounding and preserving exact half ties.
+        Ok(ratio(
+            i128::from(whole) * span + (destination_nanos - start),
+            span,
+        ))
     }
 
     /// `CompareDurations`: -1, 0 or 1. Durations with calendar fields are

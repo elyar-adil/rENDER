@@ -1494,6 +1494,7 @@ impl Compiler {
             }
             Expr::TaggedTemplate {
                 tag,
+                site,
                 quasis,
                 expressions,
                 offset,
@@ -1502,6 +1503,7 @@ impl Compiler {
                 let expressions = self.explode_list(expressions)?;
                 Ok(Expr::TaggedTemplate {
                     tag: Box::new(tag),
+                    site: site.clone(),
                     quasis: quasis.clone(),
                     expressions,
                     offset: *offset,
