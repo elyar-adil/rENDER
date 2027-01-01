@@ -141,7 +141,7 @@ use render_core::navigation::HistoryEntry;
 
 use render_core::import_map::ImportMapMiss;
 use render_core::js::{DynamicModuleUnit, HistoryRequest, PendingFetch};
-use render_core::js::{JsValue, RuntimeLimits};
+use render_core::js::{JsError, JsValue, RuntimeLimits};
 use render_core::layout::PhysicalPoint;
 use render_core::module_graph::{ModuleGraph, module_key};
 use render_core::page::PageDomEvent;
@@ -3371,7 +3371,14 @@ impl BrowserApp {
             request,
             page.page.runtime().is_pending_video_fetch(request.id),
             |outgoing| self.cookies.decorate_request(outgoing),
-        );
+        )
+        .and_then(|transfer| {
+            if page.page.runtime().is_pending_nested_fetch(request.id) {
+                transfer.restrict_nested()
+            } else {
+                Ok(transfer)
+            }
+        });
         let transfer = transfer.map(
             |cors::Transfer {
                  policy,
@@ -3555,7 +3562,7 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
-        self.install_document(id, source, loading, None, Vec::new(), false);
+        self.install_document(id, source, loading, None, Vec::new(), None);
     }
 
     fn install_document(
@@ -3565,7 +3572,7 @@ impl BrowserApp {
         loading: bool,
         stream: Option<Arc<NavigationStream>>,
         preview_keys: Vec<ImageResourceKey>,
-        network_document: bool,
+        network_document: Option<bool>,
     ) {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
@@ -3589,8 +3596,11 @@ impl BrowserApp {
             let (document, early) = stream.map(|s| s.finish()).unwrap_or_default();
             verified_stream = document.is_some();
             page.set_parsed_source(source, document);
+            page.page
+                .runtime_mut()
+                .set_nested_network_allowed(network_document.unwrap_or(false));
             page.favicon.reset(
-                network_document
+                network_document.is_some()
                     && loading
                     && matches!(
                         page.navigation.committed().target.history_url().scheme(),
@@ -4522,7 +4532,14 @@ impl BrowserApp {
                 if response.status.is_success() && self.pages.contains_key(&id) {
                     self.activity.record(&final_url);
                 }
-                self.install_document(id, source, true, stream, preview_keys, true);
+                self.install_document(
+                    id,
+                    source,
+                    true,
+                    stream,
+                    preview_keys,
+                    Some(cors::allows_nested_network(&response)),
+                );
             }
             Err(message) => self.install_source(
                 id,
@@ -5274,6 +5291,12 @@ impl BrowserApp {
                 continue;
             }
             for load in page.page.take_pending_module_loads() {
+                if !page.page.pending_module_load_allowed(load.id) {
+                    page.page
+                        .reject_dynamic_import(load.id, cors::BLOCKED_MESSAGE);
+                    page.page.drain_pending_microtasks();
+                    continue;
+                }
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!(
                         "render-browser dynamic import request id={} specifier={:?} referrer={}",
@@ -5282,12 +5305,34 @@ impl BrowserApp {
                 }
                 let referrer = Url::parse(&load.referrer)
                     .unwrap_or_else(|_| page.navigation.committed().target.history_url());
-                match page.module_import_map.resolve(&referrer, &load.specifier) {
+                let map = if load.nested_origin.is_some() {
+                    render_core::import_map::ImportMap::default()
+                } else {
+                    page.module_import_map.clone()
+                };
+                match map.resolve(&referrer, &load.specifier) {
                     Ok(url) => {
                         let mut graph = ModuleGraph::new();
-                        graph.set_import_map(page.module_import_map.clone());
-                        let request = FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT);
-                        new_states.push((*tab, load.id, module_key(&url), graph, vec![request]));
+                        graph.set_import_map(map);
+                        graph.reject_unhandled_attributes(load.nested_origin.is_some());
+                        let request = cors::restrict_nested_module_request(
+                            FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT),
+                            load.nested_origin.as_deref(),
+                        );
+                        match request {
+                            Ok(request) => new_states.push((
+                                *tab,
+                                load.id,
+                                module_key(&url),
+                                graph,
+                                load.nested_origin,
+                                vec![request],
+                            )),
+                            Err(error) => {
+                                page.page.reject_dynamic_import(load.id, error);
+                                page.page.drain_pending_microtasks();
+                            }
+                        }
                     }
                     Err(ImportMapMiss::Blocked) => page.page.reject_dynamic_import(
                         load.id,
@@ -5305,7 +5350,15 @@ impl BrowserApp {
                     ),
                 }
             }
+            let mut stale = Vec::new();
             for pending in &mut page.pending_dynamic_imports {
+                if !page.page.pending_module_load_allowed(pending.request_id) {
+                    if let Some(handle) = pending.handle.take() {
+                        handle.cancel();
+                    }
+                    stale.push(pending.request_id);
+                    continue;
+                }
                 let Some(handle) = pending.handle.as_mut() else {
                     continue;
                 };
@@ -5321,14 +5374,32 @@ impl BrowserApp {
                     }
                 }
             }
+            if !stale.is_empty() {
+                page.pending_dynamic_imports
+                    .retain(|pending| !stale.contains(&pending.request_id));
+                for id in stale {
+                    page.page.reject_dynamic_import(id, cors::BLOCKED_MESSAGE);
+                }
+                page.page.drain_pending_microtasks();
+            }
         }
-        for (tab, request_id, entry_key, graph, requests) in new_states {
+        for (tab, request_id, entry_key, graph, nested_origin, requests) in new_states {
+            let Some(page) = self.pages.get_mut(&tab) else {
+                continue;
+            };
+            if !page.page.pending_module_load_allowed(request_id) {
+                page.page
+                    .reject_dynamic_import(request_id, cors::BLOCKED_MESSAGE);
+                page.page.drain_pending_microtasks();
+                continue;
+            }
             let handle = self.submit_cached_batch(requests.clone());
             if let Some(page) = self.pages.get_mut(&tab) {
                 page.pending_dynamic_imports.push(PendingDynamicImport {
                     request_id,
                     entry_key,
                     graph,
+                    nested_origin,
                     handle: Some(handle),
                     requests,
                     since: Instant::now(),
@@ -5360,6 +5431,15 @@ impl BrowserApp {
                         "module server returned HTTP status {}",
                         response.status.as_u16()
                     )),
+                    Ok(response)
+                        if !cors::nested_module_response_permitted(
+                            request,
+                            &response,
+                            pending.nested_origin.as_deref(),
+                        ) =>
+                    {
+                        Err(cors::BLOCKED_MESSAGE.to_owned())
+                    }
                     Ok(response) => Ok((
                         response.final_url,
                         String::from_utf8_lossy(&response.body).into_owned(),
@@ -5369,36 +5449,59 @@ impl BrowserApp {
                 pending.graph.complete(&request.url, outcome, &limits);
             }
             let dependencies = pending.graph.take_pending();
-            if dependencies.is_empty() {
-                let graph_diagnostics = pending.graph.take_diagnostics();
+            let mut requests = Vec::with_capacity(dependencies.len());
+            for url in dependencies {
+                match cors::restrict_nested_module_request(
+                    FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT),
+                    pending.nested_origin.as_deref(),
+                ) {
+                    Ok(request) => requests.push(request),
+                    Err(error) => pending.graph.complete(&url, Err(error), &limits),
+                }
+            }
+            if requests.is_empty() {
+                let graph_failures = pending.graph.take_failures();
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!(
-                        "render-browser dynamic import graph complete id={request_id} diagnostics={graph_diagnostics:?}"
+                        "render-browser dynamic import graph complete id={request_id} diagnostics={graph_failures:?}"
                     );
                 }
                 let entry_key = pending.entry_key.clone();
-                let units = pending.graph.entry(&entry_key).map(|entry| {
-                    entry
-                        .units
-                        .into_iter()
-                        .map(|unit| DynamicModuleUnit {
-                            key: unit.key,
-                            compiled: unit.compiled,
-                            resolutions: unit.resolutions,
-                        })
-                        .collect::<Vec<_>>()
-                });
+                let units = if !graph_failures.is_empty() {
+                    // Never link a rejected dependency against a previously
+                    // loaded module record, even if its key is already cached.
+                    None
+                } else {
+                    pending.graph.entry(&entry_key).map(|entry| {
+                        entry
+                            .units
+                            .into_iter()
+                            .map(|unit| DynamicModuleUnit {
+                                key: unit.key,
+                                compiled: unit.compiled,
+                                resolutions: unit.resolutions,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                };
                 page.pending_dynamic_imports.remove(index);
-                declarations.push((tab, request_id, entry_key, units, graph_diagnostics));
+                declarations.push((tab, request_id, entry_key, units, graph_failures));
             } else {
-                let requests = dependencies
-                    .into_iter()
-                    .map(|url| FetchRequest::get(url).with_accept(SCRIPT_ACCEPT))
-                    .collect::<Vec<_>>();
                 next_rounds.push((tab, request_id, requests));
             }
         }
         for (tab, request_id, requests) in next_rounds {
+            let Some(page) = self.pages.get_mut(&tab) else {
+                continue;
+            };
+            if !page.page.pending_module_load_allowed(request_id) {
+                page.pending_dynamic_imports
+                    .retain(|pending| pending.request_id != request_id);
+                page.page
+                    .reject_dynamic_import(request_id, cors::BLOCKED_MESSAGE);
+                page.page.drain_pending_microtasks();
+                continue;
+            }
             let handle = self.submit_cached_batch(requests.clone());
             let Some(page) = self.pages.get_mut(&tab) else {
                 handle.cancel();
@@ -5415,7 +5518,7 @@ impl BrowserApp {
                 handle.cancel();
             }
         }
-        for (tab, request_id, entry_key, units, diagnostics) in declarations {
+        for (tab, request_id, entry_key, units, failures) in declarations {
             let Some(page) = self.pages.get_mut(&tab) else {
                 continue;
             };
@@ -5425,16 +5528,20 @@ impl BrowserApp {
                     .resolve_dynamic_import(request_id, &entry_key, &units)
                 {
                     eprintln!("render-browser dynamic import declaration failed: {error}");
-                    page.page
-                        .reject_dynamic_import(request_id, error.to_string());
+                    page.page.reject_dynamic_import_error(request_id, &error);
                 }
             } else {
-                let message = diagnostics
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| "module graph could not be fetched".to_owned());
-                eprintln!("render-browser dynamic import failed: {message}");
-                page.page.reject_dynamic_import(request_id, message);
+                let error = failures.into_iter().next().map_or_else(
+                    || JsError::type_error("module graph could not be fetched"),
+                    |failure| {
+                        eprintln!(
+                            "render-browser dynamic import failed: {}",
+                            failure.diagnostic
+                        );
+                        failure.error
+                    },
+                );
+                page.page.reject_dynamic_import_error(request_id, &error);
             }
             // Settlement queues promise reactions inside the runtime, outside
             // a page turn. Move them into the event loop so the next pump runs

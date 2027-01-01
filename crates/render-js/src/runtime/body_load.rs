@@ -32,10 +32,24 @@ fn is_html_element(dom: &Dom, node: NodeId, name: &str) -> bool {
     )
 }
 
+/// Resource load handlers supported by the parser event path. Iframe load
+/// occurs in the embedding document and is subject to the same content
+/// handler policy as ordinary parser scripts.
+pub(super) fn resource_content_handler_target(dom: &Dom, node: NodeId, event_type: &str) -> bool {
+    (matches!(event_type, "load" | "error") && is_html_element(dom, node, "script"))
+        || (event_type == "load" && is_html_element(dom, node, "iframe"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BodyLoadContent {
     node: NodeId,
     source: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ScriptHandlerContent {
+    source: Option<String>,
+    active_content: bool,
 }
 
 impl JsRuntime {
@@ -95,8 +109,12 @@ impl JsRuntime {
     /// Compile a `FunctionBody` without executing it. A raw attribute is not a
     /// script; a closing brace must not escape the wrapper and run top-level
     /// code during installation.
-    fn compile_body_load(&mut self, body: &str) -> Result<JsValue, JsError> {
-        let wrapper = format!("(function onload(event) {{\n{body}\n}})");
+    pub(super) fn compile_content_handler(
+        &mut self,
+        name: &str,
+        body: &str,
+    ) -> Result<JsValue, JsError> {
+        let wrapper = format!("(function {name}(event) {{\n{body}\n}})");
         let script = CompiledScript::compile(&wrapper, &self.limits)?;
         let [
             Statement::Expression(Expr::Function {
@@ -110,10 +128,13 @@ impl JsRuntime {
             }),
         ] = script.statements.as_slice()
         else {
-            return Err(JsError::syntax("invalid body onload function", 0));
+            return Err(JsError::syntax("invalid event handler function", 0));
         };
         if source.start != 1 || source.end != wrapper.len() - 1 {
-            return Err(JsError::syntax("invalid body onload function boundary", 0));
+            return Err(JsError::syntax(
+                "invalid event handler function boundary",
+                0,
+            ));
         }
         // The handler belongs to its Window realm, not to a script function
         // that happens to call setAttribute.
@@ -130,6 +151,112 @@ impl JsRuntime {
         result
     }
 
+    /// Synchronize a supported resource element's native event content handler.
+    /// Its raw markup is lazily compiled in the owning realm. An unchanged
+    /// attribute never overwrites a later IDL assignment (including null).
+    /// Other HTML element/form-scoped handlers remain a separate gap.
+    pub(super) fn sync_script_content_handler(
+        &mut self,
+        dom: &Dom,
+        node: NodeId,
+        event_type: &str,
+    ) -> Result<(), JsError> {
+        if !resource_content_handler_target(dom, node, event_type) {
+            return Ok(());
+        }
+        let attr = if event_type == "load" {
+            "onload"
+        } else {
+            "onerror"
+        };
+        let source = dom.attribute(node, attr).ok().flatten();
+        // An ordinary script without markup needs no extra retained state,
+        // policy scan or allocation. An IDL handler alone already works.
+        if source.is_none()
+            && !self
+                .script_handler_contents
+                .get(&node)
+                .is_some_and(|contents| contents.contains_key(event_type))
+        {
+            return Ok(());
+        }
+        let permitted = self.script_content_handler_permitted(dom);
+        let previous = self
+            .script_handler_contents
+            .get(&node)
+            .and_then(|contents| contents.get(event_type));
+        if previous.is_some_and(|previous| previous.source.as_deref() == source) {
+            if !permitted && previous.is_some_and(|previous| previous.active_content) {
+                if let Some(handlers) = self.event_handlers.get_mut(&node) {
+                    handlers.remove(event_type);
+                }
+                if let Some(content) = self
+                    .script_handler_contents
+                    .get_mut(&node)
+                    .and_then(|contents| contents.get_mut(event_type))
+                {
+                    content.active_content = false;
+                }
+            }
+            return Ok(());
+        }
+        let source = source.map(str::to_owned);
+        let realm = self.realm_of_node(dom, node);
+        let handler = if let Some(source) = &source
+            && permitted
+        {
+            match self.with_realm(realm, |runtime| {
+                runtime.compile_content_handler(attr, source)
+            }) {
+                Ok(JsValue::Object(callback)) => Some(callback),
+                Ok(_) => None,
+                Err(error) if error.kind() == JsErrorKind::ResourceLimit => return Err(error),
+                Err(error) => {
+                    if self.console_messages.len() >= MAX_BUFFERED_CONSOLE_MESSAGES {
+                        self.console_messages.remove(0);
+                    }
+                    self.console_messages
+                        .push(crate::runtime::types::ConsoleMessage {
+                            level: crate::runtime::types::ConsoleLevel::Error,
+                            text: format!("Invalid script {attr}: {}", error.message()),
+                        });
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.script_handler_contents
+            .entry(node)
+            .or_default()
+            .insert(
+                event_type.to_owned(),
+                ScriptHandlerContent {
+                    source,
+                    active_content: handler.is_some(),
+                },
+            );
+        if let Some(callback) = handler {
+            self.event_handlers
+                .entry(node)
+                .or_default()
+                .insert(event_type.to_owned(), callback);
+        } else if let Some(handlers) = self.event_handlers.get_mut(&node) {
+            handlers.remove(event_type);
+        }
+        Ok(())
+    }
+
+    pub(super) fn script_content_handler_idl_changed(&mut self, node: NodeId, event_type: &str) {
+        if let Some(content) = self
+            .script_handler_contents
+            .get_mut(&node)
+            .and_then(|contents| contents.get_mut(event_type))
+        {
+            content.active_content = false;
+        }
+    }
+
     fn apply_body_load_content(
         &mut self,
         realm: RealmId,
@@ -141,7 +268,9 @@ impl JsRuntime {
             return self.window_load_idl_changed(realm);
         };
         self.activate_window_load_slot(realm)?;
-        let handler = match self.with_realm(realm, |runtime| runtime.compile_body_load(source)) {
+        let handler = match self.with_realm(realm, |runtime| {
+            runtime.compile_content_handler("onload", source)
+        }) {
             Ok(handler) => handler,
             Err(error) if error.kind() == JsErrorKind::ResourceLimit => return Err(error),
             Err(error) => {

@@ -309,6 +309,51 @@ fn follows_redirects_and_reports_final_url() {
 }
 
 #[test]
+fn per_request_redirect_denial_does_not_reconfigure_the_transport() {
+    let (base, server) = spawn_server(1, |request| {
+        assert_eq!(request_path(&request), "/start");
+        WireResponse {
+            status: "302 Found",
+            headers: vec![("Location".into(), "/never".into())],
+            body: Vec::new(),
+            delay: Duration::ZERO,
+            body_chunk_delay: Duration::ZERO,
+        }
+    });
+    let transport = transport(|_| {});
+    let start = base.join("start").unwrap();
+    let denied = transport
+        .fetch(
+            &FetchRequest::get(start).without_redirects(),
+            &CancelToken::default(),
+        )
+        .expect_err("redirect must not issue a subsequent request");
+    assert_eq!(denied, FetchError::RedirectLimitExceeded { limit: 0 });
+    server.join().expect("initial server exits");
+
+    let (base, server) = spawn_server(2, |request| match request_path(&request) {
+        "/start" => WireResponse {
+            status: "302 Found",
+            headers: vec![("Location".into(), "/final".into())],
+            body: Vec::new(),
+            delay: Duration::ZERO,
+            body_chunk_delay: Duration::ZERO,
+        },
+        "/final" => WireResponse::ok("followed"),
+        path => panic!("unexpected {path}"),
+    });
+    // The same shared pool still follows redirects for ordinary requests.
+    let ordinary = transport
+        .fetch(
+            &FetchRequest::get(base.join("start").unwrap()),
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(ordinary.body, b"followed");
+    server.join().expect("ordinary server exits");
+}
+
+#[test]
 fn cookies_set_by_redirect_hops_apply_to_subsequent_hops() {
     let seen_final = Arc::new(Mutex::new(String::new()));
     let captured = Arc::clone(&seen_final);

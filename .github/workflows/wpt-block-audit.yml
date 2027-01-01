@@ -72,7 +72,8 @@ jobs:
           python3 tools/wpt/test_full_audit.py
           python3 tools/wpt/test_browser_reftest.py
           python3 tools/wpt/test_browser_testharness.py
-          python3 tools/wpt/full-audit.py index --browser-profile --browser-harness-profile --fetch --manifest audit/MANIFEST.json --out audit/plan.jsonl
+          python3 tools/wpt/test_browser_test262.py
+          python3 tools/wpt/full-audit.py index --browser-profile --browser-harness-profile --browser-test262-profile --fetch --manifest audit/MANIFEST.json --out audit/plan.jsonl
           sha256sum audit/MANIFEST.json audit/plan.jsonl > audit/inventory.sha256
       - name: Build real adapters
         run: |
@@ -129,6 +130,7 @@ jobs:
           git -C wpt-checkout diff --quiet HEAD --
           printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
           RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_test262.py
       - name: Execute and preserve checkpoint 0
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         uses: ./.github/actions/wpt-checkpoint

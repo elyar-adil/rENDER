@@ -167,6 +167,8 @@ impl JsRuntime {
             base: url.clone(),
             origin,
             frame: None,
+            module_scope_owner: self.nested_module_owner(owner),
+            ready_state: crate::DocumentReadyState::Complete,
         });
         self.with_realm(realm, |runtime| {
             runtime.run_self_hosted(dom, INTRINSICS_PRELUDE_SOURCE)

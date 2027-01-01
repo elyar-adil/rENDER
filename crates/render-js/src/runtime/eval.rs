@@ -4362,6 +4362,16 @@ impl JsRuntime {
         arguments: &[Expr],
         strict: bool,
     ) -> Result<JsValue, JsError> {
+        if let Some(phase) = crate::parser::import_call_phase(callee) {
+            // import() is syntax, not an ordinary call: it works in every
+            // ECMAScript realm, even without browser globals, and a mutable
+            // property named "import" cannot replace the host import hook.
+            let mut values = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                self.evaluate_argument(dom, argument, &mut values)?;
+            }
+            return self.dynamic_import(dom, &values, phase);
+        }
         let (callee_value, receiver) = self.call_reference(dom, callee)?;
         // The callee is often a freshly allocated function expression and the
         // receiver can be a temporary object literal; both are reachable only
@@ -6571,7 +6581,7 @@ impl JsRuntime {
                 }
                 "readyState" => {
                     return Ok(JsValue::String(
-                        (self.ready_state.as_str().to_owned()).into(),
+                        self.ready_state_of_document(document).as_str().into(),
                     ));
                 }
                 "compatMode" => {
@@ -6590,9 +6600,14 @@ impl JsRuntime {
                 "cookie" => {
                     return Ok(JsValue::String((self.js_cookie_jar_serialize()).into()));
                 }
-                // The embedding window is the realm's global object.
+                // The document identifies its own browsing context, even
+                // when a different window accesses this property.
                 "defaultView" | "parentWindow" => {
-                    return Ok(JsValue::Object(self.realm.global_object()));
+                    return Ok(self
+                        .realm_of_document(document)
+                        .map_or(JsValue::Null, |realm| {
+                            JsValue::Object(self.realm.global_of(realm))
+                        }));
                 }
                 // HTML §6.6.2: the focused area's element, or `body` when the
                 // viewport is the focused area.
@@ -6846,6 +6861,7 @@ impl JsRuntime {
                 }
                 property if property.starts_with("on") && property.len() > 2 => {
                     let event_type = property[2..].to_ascii_lowercase();
+                    self.sync_script_content_handler(dom, node, &event_type)?;
                     return Ok(self
                         .event_handlers
                         .get(&node)
@@ -7779,6 +7795,16 @@ impl JsRuntime {
                 }
                 if property.starts_with("on") && property.len() > 2 {
                     let event_type = property[2..].to_ascii_lowercase();
+                    if super::body_load::resource_content_handler_target(dom, node, &event_type) {
+                        let value_root = match &value {
+                            JsValue::Object(value) => *value,
+                            _ => object,
+                        };
+                        self.with_transient_roots(&[object, value_root], |runtime| {
+                            runtime.sync_script_content_handler(dom, node, &event_type)
+                        })?;
+                    }
+                    self.script_content_handler_idl_changed(node, &event_type);
                     match value {
                         JsValue::Null | JsValue::Undefined => {
                             if let Some(handlers) = self.event_handlers.get_mut(&node) {

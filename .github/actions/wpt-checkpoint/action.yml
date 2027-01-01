@@ -38,7 +38,7 @@ runs:
         block=()
         if [ "$WPT_BLOCK" != all ]; then block=(--block "$WPT_BLOCK"); fi
         printf 'Official WPT block=%s shard=%s/%s\n' "$WPT_BLOCK" "$shard" "$WPT_SHARDS"
-        python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_GROUP-$WPT_PART.jsonl" --commit "$GITHUB_SHA" --shards "$WPT_SHARDS" --shard "$shard" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
+        python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_GROUP-$WPT_PART.jsonl" --commit "$GITHUB_SHA" --shards "$WPT_SHARDS" --shard "$shard" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --browser-test262 audit/wpt-browser-reftest --harness audit/wpt-manifest-case
     - name: Upload this checkpoint before the next one
       if: always()
       uses: actions/upload-artifact@v4

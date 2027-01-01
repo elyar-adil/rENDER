@@ -639,7 +639,9 @@ impl JsRuntime {
                 | super::nested::InternalTask::WorkerPageMessage { data, .. } => data,
                 super::nested::InternalTask::WorkerLoad { .. }
                 | super::nested::InternalTask::LoadFrame { .. }
-                | super::nested::InternalTask::FrameLoad { .. } => continue,
+                | super::nested::InternalTask::FrameLoad { .. }
+                | super::nested::InternalTask::FrameScripts { .. }
+                | super::nested::InternalTask::FinishPageLoad => continue,
             };
             if let JsValue::Object(object) = data {
                 mark_object(self, &mut marked, &mut work, *object);

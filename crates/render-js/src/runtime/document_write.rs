@@ -330,7 +330,9 @@ impl JsRuntime {
             // `open()` leaves an empty whole-document session behind, so this
             // sees it before the readiness check can misroute the write.
             None if whole_document_open => WriteStream::WholeDocument,
-            None if self.ready_state == DocumentReadyState::Loading => WriteStream::BodyTail,
+            None if self.document_ready_state() == DocumentReadyState::Loading => {
+                WriteStream::BodyTail
+            }
             None => WriteStream::WholeDocument,
         };
         let index = match self
@@ -401,9 +403,11 @@ impl JsRuntime {
         for node in wiped {
             self.event_listeners.remove(&node);
             self.event_handlers.remove(&node);
+            self.script_handler_contents.remove(&node);
         }
         self.event_listeners.remove(&document);
         self.event_handlers.remove(&document);
+        self.script_handler_contents.remove(&document);
         for realm in 0..self.window_event_handlers.len() {
             self.window_event_handlers[realm].clear();
             self.body_load_content[realm] = None;
