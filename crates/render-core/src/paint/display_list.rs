@@ -2525,7 +2525,11 @@ impl<'a> Builder<'a> {
         // A preserved tab is a nonprinting shift; layout gives it a separate
         // fragment with the real tab-stop width instead of shaping a fallback
         // glyph. Keep its source text for selection and DOM geometry.
-        let shape_text = if text.text == "\t" { "" } else { &text.text };
+        let shape_text = if matches!(text.text.as_str(), "\t" | "\u{200b}") {
+            ""
+        } else {
+            &text.text
+        };
         let run = self.shaper.shape_spaced(
             shape_text,
             &text.font.request(),

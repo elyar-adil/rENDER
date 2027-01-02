@@ -328,7 +328,10 @@ impl InlineAtom<'_> {
         matches!(
             self.whitespace,
             InlineWhitespace::Collapse | InlineWhitespace::PreLine | InlineWhitespace::PreWrap
-        ) && (character == ' ' || character == '\t' || other_space_separator(character))
+        ) && (character == ' '
+            || character == '\t'
+            || character == '\u{200b}'
+            || other_space_separator(character))
     }
 
     fn removable_ogham(self, character: char) -> bool {
@@ -343,7 +346,9 @@ fn break_spaces_after(atoms: &[InlineAtom<'_>], at: usize) -> bool {
         && atoms[at - 1].whitespace == InlineWhitespace::BreakSpaces
         && atoms[at - 1].atomic.is_none()
         && !atoms[at - 1].forced_break
-        && matches!(atoms[at - 1].character, ' ' | '\t')
+        && (matches!(atoms[at - 1].character, ' ' | '\t')
+            || (other_space_separator(atoms[at - 1].character)
+                && !matches!(atoms[at - 1].character, '\u{2007}' | '\u{202f}')))
 }
 
 fn inline_source_characters(
@@ -1370,7 +1375,7 @@ impl<'a> Solver<'a> {
                 } else {
                     self.measure_inline_character(atom.character, atom.style)
                 };
-                let extra = if preserved_tab {
+                let extra = if preserved_tab || atom.character == '\u{200b}' {
                     0.0
                 } else {
                     spacing_before(
@@ -2338,6 +2343,9 @@ impl<'a> Solver<'a> {
     }
 
     pub(super) fn measure_inline_character(&self, character: char, style: TextStyle<'_>) -> f32 {
+        if character == '\u{200b}' {
+            return 0.0;
+        }
         let key = super::InlineAdvanceKey::new(character, style);
         if let Some(advance) = self.inline_advances.borrow().get(&key) {
             return *advance;
@@ -2379,6 +2387,9 @@ impl<'a> Solver<'a> {
         atomic: bool,
         previous: Option<&PreviousUnit<'a>>,
     ) -> (f32, f32) {
+        if character == '\u{200b}' {
+            return (0.0, 0.0);
+        }
         let advance = self.measure_inline_character(character, style.style);
         let spacing = spacing_before(character, style, advance, atomic, previous);
         ((advance + spacing).max(0.0), spacing)
@@ -2888,18 +2899,17 @@ impl<'a> Solver<'a> {
             });
             return false;
         }
-        if node.source.is_some_and(|source| {
-            matches!(
-                self.dom.node(source).map(Node::kind),
-                Some(NodeKind::Element(data)) if data.local_name == "br"
-            )
-        }) {
+        let forced_break = self.is_forced_break(node_id);
+        if forced_break || self.is_soft_break(node_id) {
             atoms.push(InlineAtom {
                 formatting_node: node_id,
                 source: node.source,
-                character: '\n',
-                whitespace: InlineWhitespace::Collapse,
-                forced_break: true,
+                character: if forced_break { '\n' } else { '\u{200b}' },
+                whitespace: InlineWhitespace::from_style(
+                    node.style_source
+                        .and_then(|source| self.styles.get(&source)),
+                ),
+                forced_break,
                 break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
@@ -3851,13 +3861,17 @@ impl<'a> Solver<'a> {
             }
             return;
         }
-        if self.is_forced_break(node_id) {
+        let forced_break = self.is_forced_break(node_id);
+        if forced_break || self.is_soft_break(node_id) {
             atoms.push(InlineAtom {
                 formatting_node: node_id,
                 source: node.source,
-                character: '\n',
-                whitespace: InlineWhitespace::Collapse,
-                forced_break: true,
+                character: if forced_break { '\n' } else { '\u{200b}' },
+                whitespace: InlineWhitespace::from_style(
+                    node.style_source
+                        .and_then(|source| self.styles.get(&source)),
+                ),
+                forced_break,
                 break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
@@ -4091,6 +4105,18 @@ impl<'a> Solver<'a> {
 
     /// A `<br>` forces a line break, which every inline intrinsic-width
     /// measurement has to account for.
+    fn is_soft_break(&self, node_id: FormattingNodeId) -> bool {
+        self.formatting
+            .get(node_id)
+            .and_then(|node| node.source)
+            .is_some_and(|source| {
+                matches!(
+                    self.dom.node(source).map(Node::kind),
+                    Some(NodeKind::Element(data)) if data.local_name == "wbr"
+                )
+            })
+    }
+
     pub(super) fn is_forced_break(&self, node_id: FormattingNodeId) -> bool {
         self.formatting
             .get(node_id)
@@ -4221,8 +4247,9 @@ impl<'a> Solver<'a> {
         let typography = inline_typography(&atom);
         let removable_ogham = atom.removable_ogham(character);
         let can_hang = atom.can_hang(character);
-        let preserved_tab = character == '\t' && atom.whitespace.preserves_spaces();
-        if preserved_tab {
+        let nonprinting =
+            (character == '\t' && atom.whitespace.preserves_spaces()) || character == '\u{200b}';
+        if nonprinting {
             self.flush_text_run(run, fragments, line_items);
         }
         if run.as_ref().is_some_and(|run| {
@@ -4265,7 +4292,7 @@ impl<'a> Solver<'a> {
         }
         text_run.text.push(character);
         text_run.width += width;
-        if preserved_tab {
+        if nonprinting {
             self.flush_text_run(run, fragments, line_items);
         }
     }
@@ -4279,8 +4306,16 @@ impl<'a> Solver<'a> {
         let Some(run) = run.take() else {
             return;
         };
+        // Tabs and explicit zero-width breaks do not select a fallback
+        // glyph or change the line's font metrics. Their real advance was
+        // resolved during layout and their original source remains intact.
+        let metrics_text = if matches!(run.text.as_str(), "\t" | "\u{200b}") {
+            " "
+        } else {
+            &run.text
+        };
         let metrics = self.text_measurer.measure_spaced(
-            &run.text,
+            metrics_text,
             run.typography.style,
             run.typography.spacing,
         );

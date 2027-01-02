@@ -1162,3 +1162,29 @@ fn preserved_tabs_advance_to_next_tab_stop_and_retain_their_source() {
         );
     }
 }
+
+#[test]
+fn wbr_creates_a_zero_advance_optional_line_break() {
+    let (_, _, layout) = pipeline(
+        "<div id=d>AA<wbr>BB</div>",
+        &format!("{RESET} #d{{font:16px/20px monospace;width:20px}}"),
+        400.0,
+    );
+    let runs = text_runs(&layout);
+    assert_eq!(runs.first().unwrap().0, "AA");
+    assert_eq!(runs.last().unwrap().0, "BB");
+    assert!(
+        runs.last().unwrap().1.origin.y > runs.first().unwrap().1.origin.y,
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs.iter()
+            .find(|(t, _)| t == "\u{200b}")
+            .unwrap()
+            .1
+            .size
+            .width
+            .to_bits(),
+        0.0_f32.to_bits()
+    );
+}
