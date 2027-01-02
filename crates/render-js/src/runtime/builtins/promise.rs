@@ -811,6 +811,82 @@ impl JsRuntime {
         self.invoke_then(dom, promise, &[JsValue::Object(thunk)])
     }
 
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]`: obtain and invoke
+    /// the optional return method exactly once, then await its result.
+    /// All abrupt completions reject the already-created intrinsic promise.
+    pub(in crate::runtime) fn async_iterator_dispose(
+        &mut self,
+        dom: &mut Dom,
+        receiver: &JsValue,
+    ) -> Result<JsValue, JsError> {
+        let (index, object) = self.create_promise_record()?;
+        self.with_transient_roots(&[object], |runtime| {
+            let result = (|| {
+                let target = runtime.to_object(receiver)?;
+                let method = runtime.get_property_from(
+                    dom,
+                    target,
+                    &PropertyName::String("return".into()),
+                    receiver.clone(),
+                )?;
+                let method = match method {
+                    JsValue::Null | JsValue::Undefined => {
+                        runtime.resolve_promise(index, &JsValue::Undefined);
+                        return Ok(());
+                    }
+                    JsValue::Object(method) if Self::is_callable_object(method, &runtime.realm) => {
+                        method
+                    }
+                    _ => return Err(JsError::type_error("return is not a function")),
+                };
+                let returned = runtime.call_with_this(dom, method, &[], receiver.clone())?;
+                // The return may have allocated a fresh promise/thenable that
+                // is reachable only here while PromiseResolve calls user code.
+                let pins = match &returned {
+                    JsValue::Object(result) => vec![*result],
+                    _ => Vec::new(),
+                };
+                let wrapper = runtime.with_transient_roots(&pins, |runtime| {
+                    runtime.promise_resolve_with_constructor(
+                        dom,
+                        runtime.realm.promise_constructor(),
+                        &returned,
+                    )
+                })?;
+                let JsValue::Object(wrapper) = wrapper else {
+                    return Err(JsError::type_error(
+                        "intrinsic PromiseResolve returned non-object",
+                    ));
+                };
+                let Some(ObjectHost::Promise(wrapper_index)) = runtime.realm.host(wrapper) else {
+                    return Err(JsError::type_error(
+                        "intrinsic PromiseResolve returned non-promise",
+                    ));
+                };
+                // PerformPromiseThen directly on the intrinsic wrapper. Do
+                // not read its user-overridable .then or species property.
+                runtime.with_transient_roots(&[wrapper], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    let unwrap = runtime.realm.native_object(NativeFunction::GlobalNoop);
+                    runtime.perform_then(
+                        wrapper_index,
+                        Some(unwrap),
+                        None,
+                        Some(PromiseCapability::Record {
+                            promise: index,
+                            object,
+                        }),
+                    )
+                })
+            })();
+            if let Err(error) = result {
+                let reason = runtime.error_to_thrown_value(&error)?;
+                runtime.reject_promise(index, &reason);
+            }
+            Ok(JsValue::Object(object))
+        })
+    }
+
     /// `PromiseResolve(C, value)` (ECMA-262 27.2.4.7.1).
     fn promise_resolve_with_constructor(
         &mut self,

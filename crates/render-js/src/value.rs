@@ -1695,6 +1695,8 @@ pub(crate) enum NativeFunction {
     /// `%IteratorPrototype%[@@dispose]` (explicit resource management): calls the
     /// iterator's `return` method, if it has one.
     IteratorPrototypeDispose,
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]` returns an intrinsic promise.
+    AsyncIteratorPrototypeDispose,
     GeneratorNext,
     GeneratorReturn,
     GeneratorThrow,
@@ -8566,6 +8568,29 @@ impl Realm {
         );
     }
 
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]` (explicit resource management).
+    fn install_async_iterator_dispose(
+        objects: &mut ObjectSlots,
+        async_iterator: ObjectId,
+        function_prototype: ObjectId,
+    ) {
+        let dispose = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(function_prototype),
+            host: ObjectHost::NativeFunction(NativeFunction::AsyncIteratorPrototypeDispose),
+            properties: Self::function_metadata("[Symbol.asyncDispose]", 0.0),
+            ..JsObject::default()
+        });
+        let dispose_symbol = JsSymbol::well_known("@@asyncDispose");
+        objects[async_iterator.0].symbols.insert(
+            dispose_symbol.id(),
+            (
+                dispose_symbol,
+                PropertyDescriptor::builtin(JsValue::Object(dispose)),
+            ),
+        );
+    }
+
     /// `%AsyncIteratorPrototype%` with `[Symbol.asyncIterator]`, and its
     /// descendants `%AsyncGeneratorPrototype%` (ECMA-262 27.6.1) and
     /// `%AsyncFromSyncIteratorPrototype%` (27.1.4). Returns those two.
@@ -8593,6 +8618,8 @@ impl Realm {
                 PropertyDescriptor::builtin(JsValue::Object(self_iterator)),
             ),
         );
+
+        Self::install_async_iterator_dispose(objects, async_iterator, function_prototype);
 
         let generator = ObjectId(objects.len());
         objects.push(JsObject {

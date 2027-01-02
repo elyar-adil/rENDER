@@ -312,3 +312,57 @@ fn constructor_prototypes_follow_new_target_and_its_original_realm() {
         "true"
     );
 }
+
+#[test]
+fn proxy_exotic_call_and_construct_keep_the_callers_realm_before_the_trap() {
+    let (mut dom, mut runtime) = page();
+    let other = runtime.create_realm(&mut dom);
+    let global = runtime.realm.global_of(other);
+    runtime
+        .realm
+        .set_global("other", crate::JsValue::Object(global));
+    run_in(
+        &mut dom,
+        &mut runtime,
+        other,
+        r"
+        globalThis.p = new Proxy(function(){}, {
+            apply(t, receiver, args) { return [args, []]; },
+            construct(t, args, n) { return [args, []]; }
+        });
+        globalThis.rev = Proxy.revocable(function(){}, {});
+        rev.revoke();
+        globalThis.bad = new Proxy(function(){}, {apply: 1, construct(){return 1;}});
+        globalThis.foreignThrow = new Proxy(function(){}, {
+            apply(){throw new TypeError('trap');},
+            construct(){throw new TypeError('trap');}
+        });
+        globalThis.bound = p.bind(null);
+        globalThis.forward = new Proxy(function(){ return []; }, {});
+    ",
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+            var a=other.p(1), b=new other.p(2), c=other.bound(3), d=new other.bound(4);
+            var checks=[a[0].constructor===Array, a[1].constructor===other.Array,
+                b[0].constructor===Array,b[1].constructor===other.Array,
+                c[0].constructor===Array,c[1].constructor===other.Array,
+                d[0].constructor===Array,d[1].constructor===other.Array,
+                a[0][0]===1,b[0][0]===2,c[0][0]===3,d[0][0]===4,
+                other.forward().constructor===other.Array];
+            for(var f of [()=>other.rev.proxy(),()=>new other.rev.proxy(),
+                           ()=>other.bad(),()=>new other.bad()]) {
+                try {f();checks.push(false);}catch(e){checks.push(e.constructor===TypeError);}
+            }
+            for(var f of [()=>other.foreignThrow(),()=>new other.foreignThrow()]) {
+                try {f();checks.push(false);}catch(e){checks.push(e.constructor===other.TypeError);}
+            }
+            [checks.length, checks.every(Boolean)].join()
+        "
+        ),
+        "19,true"
+    );
+}

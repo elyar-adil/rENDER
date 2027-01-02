@@ -319,3 +319,62 @@ fn async_use_prefers_async_dispose_and_falls_back_to_dispose() {
         "TypeError,TypeError,TypeError,ok"
     );
 }
+
+#[test]
+fn async_iterator_dispose_is_the_intrinsic_generic_method() {
+    assert_eq!(
+        ok(
+            "async function* gen(){}; var p=Object.getPrototypeOf(Object.getPrototypeOf(gen.prototype)); var d=Object.getOwnPropertyDescriptor(p, Symbol.asyncDispose); [d.value.name,d.value.length,d.writable,d.enumerable,d.configurable,d.value.call({}) instanceof Promise].join('|')"
+        ),
+        "[Symbol.asyncDispose]|0|true|false|true|true"
+    );
+    assert_eq!(
+        run(r#"async function* gen(){}
+        var p=Object.getPrototypeOf(Object.getPrototypeOf(gen.prototype));
+        var d=p[Symbol.asyncDispose];
+        var source={get return(){log.push("get"); return function(){log.push(this===source,arguments.length);return {then(resolve){log.push("then");resolve(7);}};};}};
+        var q=d.call(source); log.push(q instanceof Promise,"after");
+        q.then(v=>log.push(v===undefined));"#),
+        "get,true,0,true,after,then,true"
+    );
+}
+
+#[test]
+fn async_iterator_dispose_rejects_abrupt_get_call_and_promise_resolution() {
+    assert_eq!(
+        run(r#"async function* gen(){}
+        var d=Object.getPrototypeOf(Object.getPrototypeOf(gen.prototype))[Symbol.asyncDispose];
+        var reason={}; var p=Promise.resolve(1);
+        Object.defineProperty(p,"constructor",{get(){throw reason;}});
+        var inputs=[{get return(){throw reason;}},{return(){throw reason;}},{return(){return p;}},null,{return:1},{return(){return Promise.reject(reason);}}];
+        for(let o of inputs) {
+            try { d.call(o).then(()=>log.push("wrong"), e=>log.push(e===reason?"same":e.name)); }
+            catch(e){log.push("synchronous");}
+        }
+        log.push("after");"#),
+        "after,same,same,same,TypeError,TypeError,same"
+    );
+}
+
+#[test]
+fn async_iterator_dispose_uses_perform_then_and_preserves_primitive_receiver() {
+    assert_eq!(
+        run(r#"async function* gen(){}
+        var d=Object.getPrototypeOf(Object.getPrototypeOf(gen.prototype))[Symbol.asyncDispose];
+        var result=Promise.resolve(7);
+        Object.defineProperty(result,"then",{get(){throw new Error("must not read then");}});
+        Object.defineProperty(Number.prototype,"return",{configurable:true,get:function(){"use strict";log.push(this===7);return function(){"use strict";log.push(this===7);return result;};}});
+        d.call(7).then(v=>log.push(v===undefined),e=>log.push(e.message));
+        log.push("after");"#),
+        "true,true,after,true"
+    );
+    assert_eq!(
+        run(
+            r#"async function* gen(){try {yield 1;} finally {log.push("closed");}}
+        var iter=gen();
+        async function main(){await iter.next();let v=await iter[Symbol.asyncDispose]();log.push(v===undefined,(await iter.next()).done);}
+        main();"#
+        ),
+        "closed,true,true"
+    );
+}

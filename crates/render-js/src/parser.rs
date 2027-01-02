@@ -6,7 +6,7 @@
     clippy::unused_self
 )]
 
-use super::lexer::{TemplatePart, Token, TokenKind, Tokens, tokenize};
+use super::lexer::{TemplatePart, Token, TokenKind, Tokens};
 use super::{JsError, JsErrorKind, RuntimeLimits};
 use crate::JsValue;
 use crate::annex_b;
@@ -4630,7 +4630,7 @@ impl<'src> Parser<'src> {
     /// captured so it can be parsed as an ordinary expression.
     fn template_expression(&mut self, source: &str, offset: usize) -> Result<Expr, JsError> {
         let limits = RuntimeLimits::default();
-        let tokens = tokenize(source, &limits)?;
+        let tokens = super::lexer::tokenize_fragment(source, &limits, self.module.is_some())?;
         // The substitution's own text is the source its functions are sliced from.
         let mut parser = Parser::new(Arc::from(source), tokens, &limits);
         // The substitution is part of the enclosing function, class and module,

@@ -267,7 +267,7 @@ pub(super) fn tokenize<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
 ) -> Result<Tokens<'src>, JsError> {
-    tokenize_source(source, limits, false)
+    tokenize_source(source, limits, false, true)
 }
 
 /// Tokenize module code. In a module `await` is always the operator
@@ -276,13 +276,24 @@ pub(super) fn tokenize_module<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
 ) -> Result<Tokens<'src>, JsError> {
-    tokenize_source(source, limits, true)
+    tokenize_source(source, limits, true, true)
+}
+
+/// A template substitution is a fragment of the existing source, not an
+/// independent Script or Module. Its first character is not at source start.
+pub(super) fn tokenize_fragment<'src>(
+    source: &'src str,
+    limits: &RuntimeLimits,
+    module_code: bool,
+) -> Result<Tokens<'src>, JsError> {
+    tokenize_source(source, limits, module_code, false)
 }
 
 fn tokenize_source<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
     module_code: bool,
+    initial_goal: bool,
 ) -> Result<Tokens<'src>, JsError> {
     if source.len() > limits.max_source_bytes {
         return Err(JsError::new(
@@ -307,6 +318,7 @@ fn tokenize_source<'src>(
         escaped_name: false,
         legacy_syntax: false,
         module_code,
+        initial_goal,
     }
     .run()
 }
@@ -337,6 +349,9 @@ struct Lexer<'src> {
     legacy_syntax: bool,
     /// Whether the source is module code, where `await` is a reserved operator.
     module_code: bool,
+    /// Only an actual Script/Module begins in `InputElementHashbangOrRegExp`.
+    /// Template substitutions are part of their enclosing source text.
+    initial_goal: bool,
 }
 
 /// Match parentheses in one pass. The last match matters only when the
@@ -365,6 +380,13 @@ fn is_js_line_terminator(character: char) -> bool {
 impl<'src> Lexer<'src> {
     #[allow(clippy::too_many_lines)]
     fn run(mut self) -> Result<Tokens<'src>, JsError> {
+        // ECMA-262 HashbangComment is only recognized in the initial
+        // Script/Module lexical goal, at the literal beginning of the source.
+        // Keep the original offsets and let normal trivia scan the
+        // LineTerminator, just as with a single-line comment.
+        if self.initial_goal && self.source.starts_with("#!") {
+            self.line_comment();
+        }
         while let Some((kind, start)) = self.next_token()? {
             self.push(kind, start)?;
         }
@@ -454,6 +476,12 @@ impl<'src> Lexer<'src> {
                     TokenKind::PlusEqual
                 }
                 '+' => self.single(TokenKind::Plus),
+                '-' if (self.newline || (self.initial_goal && self.tokens.len == 0))
+                    && self.source[start..].starts_with("-->") =>
+                {
+                    self.html_comment(start, 3)?;
+                    continue;
+                }
                 '-' if self.peek_second() == Some('-') => {
                     self.advance();
                     self.advance();
@@ -495,6 +523,10 @@ impl<'src> Lexer<'src> {
                 '%' => self.single(TokenKind::Percent),
                 '=' => self.equals(),
                 '!' => self.bang(),
+                '<' if self.source[start..].starts_with("<!--") => {
+                    self.html_comment(start, 4)?;
+                    continue;
+                }
                 '<' => self.less(),
                 '>' => self.greater(),
                 '&' if self.peek_second() == Some('&') => {
@@ -1412,6 +1444,7 @@ impl<'src> Lexer<'src> {
         let outer_newline = std::mem::take(&mut self.newline);
         let outer_escaped = std::mem::take(&mut self.escaped_name);
         let outer_legacy = std::mem::take(&mut self.legacy_syntax);
+        let outer_initial_goal = std::mem::take(&mut self.initial_goal);
         let mut depth = 0_u32;
         let result = loop {
             match self.next_token() {
@@ -1451,6 +1484,7 @@ impl<'src> Lexer<'src> {
         self.newline = outer_newline;
         self.escaped_name = outer_escaped;
         self.legacy_syntax = outer_legacy;
+        self.initial_goal = outer_initial_goal;
         result
     }
 
@@ -1459,6 +1493,27 @@ impl<'src> Lexer<'src> {
     fn line_comment(&mut self) {
         self.advance();
         self.advance();
+        self.line_comment_tail();
+    }
+
+    /// Annex B.1.3: an HTML open comment is allowed anywhere in a Script;
+    /// a close comment is only allowed before any token on a source line
+    /// (including after a multi-line comment that contains a terminator).
+    /// These are never comments in Module source.
+    fn html_comment(&mut self, start: usize, prefix_length: usize) -> Result<(), JsError> {
+        if self.module_code {
+            return Err(JsError::syntax(
+                "HTML-like comment is not allowed in module source",
+                start,
+            ));
+        }
+        // The matched prefixes consist exclusively of ASCII bytes.
+        self.offset += prefix_length;
+        self.line_comment_tail();
+        Ok(())
+    }
+
+    fn line_comment_tail(&mut self) {
         while self
             .peek()
             .is_some_and(|value| !is_js_line_terminator(value))
@@ -1725,6 +1780,92 @@ mod tests {
         let huge = format!("0x{}", "f".repeat(500));
         let tokens = tokenize(&huge, &RuntimeLimits::default()).expect("large hex literal");
         assert_eq!(tokens[0].kind, TokenKind::Number(f64::INFINITY));
+    }
+
+    #[test]
+    fn hashbang_is_initial_trivia_only_and_preserves_source_offsets() {
+        let limits = RuntimeLimits::default();
+        let comment = "#! /usr/bin/env js 🚀";
+        for terminator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            let source = format!("{comment}{terminator}let x=1;");
+            let script = tokenize(&source, &limits).unwrap();
+            let module = super::tokenize_module(&source, &limits).unwrap();
+            for tokens in [&script, &module] {
+                assert_eq!(tokens[0].kind, TokenKind::Let);
+                assert_eq!(tokens[0].offset, comment.len() + terminator.len());
+                assert!(tokens[0].after_newline);
+            }
+        }
+        let tokens = tokenize(comment, &limits).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Eof);
+        for source in [
+            " #!bad",
+            "\u{feff}#!bad",
+            "\n#!bad",
+            "// trivia\n#!bad",
+            "/* trivia */#!bad",
+            "#!first\n#!second",
+            "function f(){\n#!bad\n}",
+            "`${#!bad}`",
+        ] {
+            assert!(tokenize(source, &limits).is_err(), "{source}");
+            assert!(super::tokenize_module(source, &limits).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn annex_b_html_comments_follow_the_script_lexical_goal_and_line_start() {
+        let limits = RuntimeLimits::default();
+        for source in [
+            "<!-- ignore\nlet x=1;",
+            "   /**/ -->ignore\nlet x=1;",
+            "/*\n*/ /**/ -->ignore\nlet x=1;",
+            "0/*\r*/-->ignore\nlet x=1;",
+            "0\u{2028}-->ignore\nlet x=1;",
+            "0\u{2029}-->ignore\nlet x=1;",
+            "0;<!--ignore\nlet x=1;",
+        ] {
+            let script = tokenize(source, &limits).unwrap();
+            assert!(script.iter().any(|token| token.kind == TokenKind::Let));
+            assert!(
+                !script
+                    .iter()
+                    .any(|token| matches!(&token.kind,TokenKind::Identifier(n) if n=="ignore"))
+            );
+            assert!(super::tokenize_module(source, &limits).is_err(), "{source}");
+        }
+        for source in ["a-->b", "a /**/ -->b"] {
+            for tokens in [
+                tokenize(source, &limits).unwrap(),
+                super::tokenize_module(source, &limits).unwrap(),
+            ] {
+                assert_eq!(tokens[1].kind, TokenKind::MinusMinus);
+                assert_eq!(tokens[2].kind, TokenKind::Greater);
+            }
+        }
+        let tokens = super::tokenize_fragment("-->x", &limits, false).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::MinusMinus);
+        let tokens = super::tokenize_fragment("\n-->x\n1", &limits, false).unwrap();
+        // A real line break inside the fragment does enable a close comment.
+        assert_eq!(tokens[0].kind, TokenKind::Number(1.0));
+        assert!(super::tokenize_fragment("#!ignored\n1", &limits, false).is_err());
+        // Exercise parser re-lexing without inventing a fresh source goal.
+        for source in ["`${\n-->ignored\n1}`", "`${<!--ignored\n1}`"] {
+            assert!(
+                crate::CompiledScript::compile(source, &limits).is_ok(),
+                "{source}"
+            );
+            assert!(
+                crate::CompiledScript::compile_module(source, &limits).is_err(),
+                "{source}"
+            );
+        }
+        for source in ["`${-->ignored\n1}`", "`${#!ignored\n1}`"] {
+            assert!(
+                crate::CompiledScript::compile(source, &limits).is_err(),
+                "{source}"
+            );
+        }
     }
 
     #[test]

@@ -8017,13 +8017,34 @@ impl JsRuntime {
         result
     }
 
+    /// Ordinary and built-in functions enter their own realm when creating
+    /// their execution context. Proxy and bound-function exotic internal
+    /// methods do not create one: their checks and argument-array creation
+    /// use the current caller realm, and the actual trap or target enters
+    /// its realm through the ordinary call/construct path.
+    fn call_execution_realm(&self, function: ObjectId) -> crate::RealmId {
+        let target = self.realm.object_realm(function);
+        let current = self.realm.current_realm();
+        // No extra host lookup on the overwhelmingly common same-realm call.
+        if target != current
+            && matches!(
+                self.realm.host_ref(function),
+                Some(ObjectHost::Proxy { .. } | ObjectHost::BoundCallable { .. })
+            )
+        {
+            current
+        } else {
+            target
+        }
+    }
+
     fn construct_in_realm(
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let target_realm = self.realm.object_realm(constructor);
+        let target_realm = self.call_execution_realm(constructor);
         if target_realm == self.realm.current_realm() {
             return self.construct_in_current_realm(dom, constructor, arguments);
         }
@@ -8593,7 +8614,7 @@ impl JsRuntime {
         // executing native. A nested explicit wrapper or user callback must
         // never see that outer receiver as its own this value.
         let previous_primitive = self.primitive_receiver.take();
-        let target_realm = self.realm.object_realm(callee);
+        let target_realm = self.call_execution_realm(callee);
         // The realm the call is made from. A native that acts for its caller, such
         // as `postMessage`, reads it from `caller_realms`, because the callee's
         // realm is current while it runs.
@@ -9082,6 +9103,11 @@ impl JsRuntime {
                 }
                 Some(ObjectHost::NativeFunction(NativeFunction::IteratorPrototypeIterator)) => {
                     Ok(receiver.clone())
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::AsyncIteratorPrototypeDispose)) => {
+                    // GetMethod observes the original receiver. Even a nullish
+                    // receiver must return a rejected promise, not throw here.
+                    self.async_iterator_dispose(dom, &receiver)
                 }
                 Some(ObjectHost::NativeFunction(function)) => match &receiver {
                     JsValue::Object(object) => self.call_native(dom, function, *object, arguments),

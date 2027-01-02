@@ -837,6 +837,9 @@ impl JsRuntime {
             NativeFunction::AsyncFromSyncThrow => {
                 self.async_from_sync_method(dom, receiver, AsyncFromSyncMethod::Throw, arguments)
             }
+            NativeFunction::AsyncIteratorPrototypeDispose => {
+                self.async_iterator_dispose(dom, &JsValue::Object(receiver))
+            }
             NativeFunction::IteratorConstructor
             | NativeFunction::IteratorFrom
             | NativeFunction::IteratorPrototypeIterator
