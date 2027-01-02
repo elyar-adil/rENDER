@@ -72,12 +72,19 @@ pub(super) fn plain_inline_style(style: &ComputedStyle) -> bool {
             .is_none_or(|value| value.css_text().trim() == "horizontal-tb")
 }
 
-fn plain_text(text: &str) -> bool {
+fn plain_text(text: &str, collapses_breaks: bool) -> bool {
     if !text.is_empty() && super::inline_boundary::collapsible(text) {
         return true;
     }
-    !text.trim().is_empty()
+    text.chars()
+        .any(|character| !super::inline_boundary::collapsible_character(character))
         && !text.chars().any(|character| {
+            // A collapsed source newline is not a paragraph break in the
+            // line solver's final visual geometry. Preserved line breaks
+            // and directional controls still require their boundary units.
+            if collapses_breaks && matches!(character, '\r' | '\n') {
+                return false;
+            }
             matches!(
                 bidi_class(character),
                 BidiClass::AL
@@ -149,7 +156,15 @@ impl Solver<'_> {
                     parent[id.as_u32() as usize]
                         .and_then(|id| self.formatting.get(id))
                         .is_some_and(|parent| matches!(parent.kind, FormattingNodeKind::Inline))
-                        && plain_text(text)
+                        && plain_text(
+                            text,
+                            node.style_source
+                                .and_then(|source| self.styles.get(&source))
+                                .and_then(|style| style.get("white-space"))
+                                .is_none_or(|value| {
+                                    matches!(value.css_text().trim(), "normal" | "nowrap")
+                                }),
+                        )
                 }
                 FormattingNodeKind::Inline => {
                     node.source.is_some()
@@ -301,6 +316,93 @@ mod tests {
     use render_css::selector::MatchContext;
     use render_css::stylesheet::parse_stylesheet;
     use render_html::parse_document;
+
+    #[test]
+    fn collapsed_source_newlines_and_noncollapsible_unicode_spaces_have_actual_inline_geometry() {
+        let parsed = parse_document(
+            "<!doctype html><div><span id=wrapped>AA\nBB</span></div><div><span id=reference>AA BB</span></div><div><span id=nbsp>A&nbsp;&nbsp;B</span></div><div><span id=spaces>A  B</span></div><div><span id=wide>A&#x3000;&#x3000;B</span></div><div style='width:8px'><span id=glued>A&nbsp;B</span></div><div><span id=gluedref>A&nbsp;B</span></div><div><span id=only>&nbsp;</span></div>",
+        );
+        let sheet = parse_stylesheet(
+            "html,body,div{display:block;margin:0;padding:0;font-size:16px;line-height:24px}span{display:inline}",
+        );
+        let styles = compute_document_styles(
+            &parsed.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let formatting = build_formatting_tree(&parsed.dom, &styles, &FormattingLimits::default());
+        let output = layout_formatting_tree(
+            &parsed.dom,
+            &formatting,
+            &styles,
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 320.0,
+                    height: 240.0,
+                },
+                ..LayoutOptions::default()
+            },
+            &SimpleTextMeasurer,
+        );
+        let geometry = |id: &str| {
+            let node = super::super::tests::find(&parsed.dom, id);
+            let segments = output
+                .fragments
+                .reachable_fragments()
+                .flat_map(|anchor| output.fragments.inline_boxes(anchor.id).iter())
+                .filter(|segment| segment.source == node)
+                .map(|segment| segment.rect)
+                .collect::<Vec<_>>();
+            assert!(!segments.is_empty(), "missing actual inline geometry: {id}");
+            let left = segments
+                .iter()
+                .map(|r| r.origin.x)
+                .reduce(f32::min)
+                .unwrap();
+            let right = segments.iter().map(|r| r.right()).reduce(f32::max).unwrap();
+            let top = segments
+                .iter()
+                .map(|r| r.origin.y)
+                .reduce(f32::min)
+                .unwrap();
+            let bottom = segments
+                .iter()
+                .map(|r| r.bottom())
+                .reduce(f32::max)
+                .unwrap();
+            (right - left, bottom - top)
+        };
+        assert_eq!(
+            geometry("#wrapped").0.to_bits(),
+            geometry("#reference").0.to_bits()
+        );
+        assert!(geometry("#wrapped").0 > 0.0);
+        assert!(geometry("#nbsp").0 > geometry("#spaces").0);
+        assert!(geometry("#wide").0 > geometry("#spaces").0);
+        assert!(
+            geometry("#glued").0 > 8.0,
+            "NBSP prevents a normal wrapping opportunity"
+        );
+        assert_eq!(
+            geometry("#glued").0.to_bits(),
+            geometry("#gluedref").0.to_bits(),
+            "same unbreakable content overflows rather than wrapping"
+        );
+        assert_eq!(
+            geometry("#glued").1.to_bits(),
+            geometry("#gluedref").1.to_bits(),
+            "one actual line"
+        );
+        assert!(
+            geometry("#only").0 > 0.0,
+            "a single nonbreaking space is not an empty box"
+        );
+    }
 
     #[test]
     fn actual_finalized_text_runs_publish_plain_inline_segments_in_content_order() {

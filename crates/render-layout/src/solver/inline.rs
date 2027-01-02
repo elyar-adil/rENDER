@@ -1,6 +1,6 @@
 //! Deterministic reference layout for block and inline formatting contexts.
 
-use super::inline_boundary::{BoundaryCandidate, BoundaryTracker};
+use super::inline_boundary::{BoundaryCandidate, BoundaryTracker, collapsible_character};
 use crate::font::{
     FontRequest, FontStyle, computed_font_style, computed_font_synthesis, computed_font_weight,
 };
@@ -241,7 +241,7 @@ pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
         if next.forced_break
             || next.atomic.is_some()
             || previous.atomic.is_some()
-            || next.character.is_whitespace()
+            || collapsible_character(next.character)
             || next.break_before == InlineBreak::Normal
         {
             break;
@@ -727,7 +727,7 @@ impl<'a> Solver<'a> {
             && !container_style.is_some_and(super::inline_geometry::clips_or_reorders_line);
         if atoms.is_empty()
             || atoms.iter().all(|atom| {
-                atom.atomic.is_none() && !atom.forced_break && atom.character.is_whitespace()
+                atom.atomic.is_none() && !atom.forced_break && collapsible_character(atom.character)
             })
         {
             // Invisible line boxes still own a real zero-height cursor. No
@@ -769,7 +769,7 @@ impl<'a> Solver<'a> {
         // an auto-height ancestor would otherwise absorb.
         let has_in_flow_line_content = atoms.iter().any(|atom| match atom.atomic {
             Some(node) => !self.is_out_of_flow(node),
-            None => atom.forced_break || !atom.character.is_whitespace(),
+            None => atom.forced_break || !collapsible_character(atom.character),
         });
         let ends_with_forced_break = atoms
             .iter()
@@ -777,7 +777,7 @@ impl<'a> Solver<'a> {
             // An out-of-flow placeholder after the break is not line content,
             // so it must not hide the forced break that ended the last line.
             .filter(|atom| !atom.atomic.is_some_and(|node| self.is_out_of_flow(node)))
-            .find(|atom| atom.forced_break || !atom.character.is_whitespace())
+            .find(|atom| atom.forced_break || !collapsible_character(atom.character))
             .is_some_and(|atom| atom.forced_break);
 
         let mut text = self.inline_text_context(source, containing.size.width);
@@ -1074,7 +1074,7 @@ impl<'a> Solver<'a> {
                 cursor += 1;
                 continue;
             }
-            if atom.character.is_whitespace() {
+            if collapsible_character(atom.character) {
                 if pending_space.is_some() {
                     boundaries.ambiguous_pending(line_index);
                 }
@@ -2058,7 +2058,7 @@ impl<'a> Solver<'a> {
             let mut pending_space = false;
             let mut has_content = false;
             for character in text.chars() {
-                if character.is_whitespace() {
+                if collapsible_character(character) {
                     pending_space |= has_content;
                     continue;
                 }
@@ -2088,7 +2088,7 @@ impl<'a> Solver<'a> {
         let mut has_content = false;
         let mut previous: Option<PreviousUnit<'a>> = None;
         for character in text.chars() {
-            if character.is_whitespace() {
+            if collapsible_character(character) {
                 pending_space |= has_content;
                 continue;
             }
@@ -3542,7 +3542,7 @@ impl<'a> Solver<'a> {
         while trimmed > start
             && (atoms[trimmed - 1].forced_break
                 || (atoms[trimmed - 1].atomic.is_none()
-                    && atoms[trimmed - 1].character.is_whitespace()))
+                    && collapsible_character(atoms[trimmed - 1].character)))
         {
             trimmed -= 1;
         }
@@ -3626,7 +3626,7 @@ impl<'a> Solver<'a> {
                 has_content = true;
                 continue;
             }
-            if atom.character.is_whitespace() {
+            if collapsible_character(atom.character) {
                 if has_content {
                     pending_space = Some(atom);
                 }

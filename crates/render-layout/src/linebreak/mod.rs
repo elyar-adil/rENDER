@@ -1209,6 +1209,12 @@ pub fn widest_unbreakable_run(
     widest
 }
 
+/// CSS document whitespace, not the broader Unicode White_Space property.
+/// Nonbreaking and ideographic spaces are not collapsible.
+pub(crate) const fn collapsible_character(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\r' | '\n' | '\u{000c}')
+}
+
 /// The width of `characters[start..end]` with its hanging white space removed.
 fn measure_run(
     characters: &[char],
@@ -1217,7 +1223,7 @@ fn measure_run(
     measure: &mut impl FnMut(&str) -> f32,
 ) -> f32 {
     let mut trimmed = end;
-    while trimmed > start && characters[trimmed - 1].is_whitespace() {
+    while trimmed > start && collapsible_character(characters[trimmed - 1]) {
         trimmed -= 1;
     }
     if trimmed == start {

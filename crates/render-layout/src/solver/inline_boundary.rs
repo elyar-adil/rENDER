@@ -124,9 +124,10 @@ impl BoundaryTracker {
 
 /// Only CSS-collapsible whitespace for this restricted stage, not NBSP or
 /// arbitrary Unicode whitespace. Preserved preformatted spaces are real runs.
+pub(super) use crate::linebreak::collapsible_character;
+
 pub(super) fn collapsible(text: &str) -> bool {
-    text.chars()
-        .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000c}'))
+    text.chars().all(collapsible_character)
 }
 
 impl Solver<'_> {
