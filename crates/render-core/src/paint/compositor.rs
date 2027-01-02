@@ -727,12 +727,17 @@ impl CompositorCache {
     fn fractional_sticky_opacity(&self, viewport_origin: PhysicalPoint) -> bool {
         self.layers.iter().any(|layer| {
             layer.sticky_opacity
-                && layer.sticky.is_some_and(|constraint| {
-                    let delta =
-                        sticky_displacement(&constraint, PhysicalPoint::default(), viewport_origin);
-                    (delta.x - viewport_origin.x).fract() != 0.0
-                        || (delta.y - viewport_origin.y).fract() != 0.0
-                })
+                && (viewport_origin.x.fract() != 0.0
+                    || viewport_origin.y.fract() != 0.0
+                    || layer.sticky.is_some_and(|constraint| {
+                        let delta = sticky_displacement(
+                            &constraint,
+                            PhysicalPoint::default(),
+                            viewport_origin,
+                        );
+                        (delta.x - viewport_origin.x).fract() != 0.0
+                            || (delta.y - viewport_origin.y).fract() != 0.0
+                    }))
         })
     }
 
