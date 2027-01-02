@@ -376,6 +376,7 @@ class Driver:
             if self.evidence_key == "crashtest_evidence":
                 evidence.update(final_url=info.get("final_url"),
                     load_and_paint_checkpoint=info.get("crashtest_load_and_paint_checkpoint"),
+                    completed_script_tasks=info.get("crashtest_completed_script_tasks"),
                     original_document_request=any(
                         normalized_url(e["path"])[:2] == normalized_url(target)[:2]
                         for e in good_requests if isinstance(e.get("path"),str)))

@@ -62,7 +62,11 @@ def valid_checkpoint(original, evidence):
         and page.get("original_document_request") is True
         and page.get("dom_elements", 0) > 0 and page.get("requests", 0) > 0
         and page.get("bad_requests") == [] and page.get("exit_status") == 0
-        and type(queued) is int and queued >= 0 and page.get("scripts_executed") == queued
+        and type(queued) is int and queued >= 0
+        and type(page.get("completed_script_tasks")) is int
+        and page["completed_script_tasks"] == queued
+        and type(page.get("scripts_executed")) is int
+        and 0 <= page["scripts_executed"] <= queued
         and all(page.get(k) == 0 for k in ("css_errors", "scripts_failed", "scripts_threw",
                                           "images_failed", "font_failures"))
         and ev.get("waiting") is False

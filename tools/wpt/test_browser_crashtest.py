@@ -32,7 +32,8 @@ class CrashAudit(unittest.TestCase):
         p=dict(final_url="http://127.0.0.1:4000/a-crash.html",pixel_sha256="a"*64,
             ready_state="complete",timed_out=False,load_and_paint_checkpoint=True,
             original_document_request=True,dom_elements=3,requests=1,bad_requests=[],
-            exit_status=0,scripts_queued=1,scripts_executed=1,scripts_failed=0,scripts_threw=0,
+            exit_status=0,scripts_queued=1,scripts_executed=0,completed_script_tasks=1,
+            scripts_failed=0,scripts_threw=0,
             css_errors=0,images_failed=0,font_failures=0,
             crashtest_evidence=dict(waiting=False,rendered_event_dispatched=True,
                 diagnostics=0,document_errors=0,blocked_file_fonts=0))
@@ -40,7 +41,7 @@ class CrashAudit(unittest.TestCase):
         crash.validate_pass(candidate,evidence)
         for key,value in [
             ("load_and_paint_checkpoint",False),("original_document_request",False),
-            ("scripts_executed",0),("exit_status",101),("timed_out",True),
+            ("completed_script_tasks",0),("completed_script_tasks",None),("scripts_executed",2),("exit_status",101),("timed_out",True),
             ("final_url","http://127.0.0.1:4000/not-the-original.html"),
         ]:
             with self.subTest(key=key),self.assertRaises(ValueError):
@@ -63,6 +64,11 @@ class ActualCrash(unittest.TestCase):
               document.getElementById('box').style.backgroundColor='lime';
               document.documentElement.classList.remove('test-wait');
             });</script></body></html>""")
+            (root/"external.js").write_text("document.getElementById('box').style.backgroundColor='lime';")
+            (root/"mixed-crash.html").write_text("""<!doctype html><html><body style="margin:0">
+            <div id="box" style="width:40px;height:40px;background:red"></div>
+            <script>document.getElementById('box').style.width='50px';</script>
+            <script src="external.js"></script></body></html>""")
             (root/"stuck-crash.html").write_text("<!doctype html><html class=test-wait><body>waiting</body></html>")
             (root/"error-crash.html").write_text("<!doctype html><html><body><script>throw new Error('not complete')</script></body></html>")
             with browser.server(root) as host:
@@ -75,6 +81,15 @@ class ActualCrash(unittest.TestCase):
                 self.assertTrue(checkpoint["crashtest_evidence"]["rendered_event_dispatched"])
                 self.assertTrue(checkpoint["load_and_paint_checkpoint"])
                 self.assertEqual(image.getpixel((10,10)),(0,255,0))
+                self.assertEqual(checkpoint["completed_script_tasks"],1)
+                self.assertEqual(checkpoint["scripts_executed"],0)
+                self.assertEqual(driver.case(row("paint-crash.html"),3)["outcome"],"pass")
+                status,image,checkpoint=driver.capture("/mixed-crash.html",3)
+                self.assertEqual(status,"ok",checkpoint)
+                self.assertEqual(checkpoint["completed_script_tasks"],2)
+                self.assertEqual(checkpoint["scripts_executed"],1)
+                self.assertEqual(image.getpixel((45,10)),(0,255,0))
+                self.assertEqual(driver.case(row("mixed-crash.html"),3)["outcome"],"pass")
                 self.assertEqual(driver.case(row("stuck-crash.html"),1)["outcome"],"timeout")
                 self.assertNotEqual(driver.case(row("error-crash.html"),3)["outcome"],"pass")
 

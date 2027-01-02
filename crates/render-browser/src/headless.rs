@@ -221,6 +221,8 @@ pub struct ReftestEvidence {
     pub harness: bool,
     pub crashtest: bool,
     pub load_and_paint_checkpoint: bool,
+    /// Counts genuine completed prepared script tasks, including inline scripts.
+    pub completed_script_tasks: usize,
     pub rendered_event_dispatched: bool,
     pub waiting: bool,
     pub diagnostics: usize,
@@ -330,8 +332,8 @@ impl HeadlessReport {
             if evidence.crashtest {
                 let _ = write!(
                     json,
-                    ",\"crashtest_load_and_paint_checkpoint\":{}",
-                    evidence.load_and_paint_checkpoint
+                    ",\"crashtest_load_and_paint_checkpoint\":{},\"crashtest_completed_script_tasks\":{}",
+                    evidence.load_and_paint_checkpoint, evidence.completed_script_tasks
                 );
             }
         }
@@ -517,6 +519,7 @@ struct HeadlessSession {
     css_warnings: usize,
     scripts_queued: usize,
     scripts_executed: usize,
+    completed_script_tasks: usize,
     script_load_errors: usize,
     script_runtime_errors: usize,
     images_loaded: usize,
@@ -690,6 +693,7 @@ impl HeadlessSession {
             css_warnings: 0,
             scripts_queued: 0,
             scripts_executed: 0,
+            completed_script_tasks: 0,
             script_load_errors: 0,
             script_runtime_errors: 0,
             images_loaded: 0,
@@ -857,6 +861,7 @@ impl HeadlessSession {
                 harness: self.options.wpt_harness_report.is_some(),
                 crashtest: self.options.wpt_crashtest,
                 load_and_paint_checkpoint,
+                completed_script_tasks: self.completed_script_tasks,
                 rendered_event_dispatched: self.reftest_rendered_event_dispatched,
                 waiting: self.audit_waiting(),
                 diagnostics: d.document.len()
@@ -1565,6 +1570,9 @@ impl HeadlessSession {
             return None;
         };
         let origin = self.script_origins.remove(id)?;
+        // The legacy scripts_executed field counts external loads. Track all
+        // completed prepared script tasks independently for audit evidence.
+        self.completed_script_tasks = self.completed_script_tasks.saturating_add(1);
         if origin.2.is_some() {
             self.scripts_executed = self.scripts_executed.saturating_add(1);
             let _ = self
