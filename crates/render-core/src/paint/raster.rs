@@ -5354,19 +5354,23 @@ fn paint_independent_rows(
     paint(rows, first)
 }
 
-/// An opaque axis-aligned gradient in a rectangular clip is separable.
-/// Evaluate the original floating-point formula once per column or row,
-/// then write the very same colors without a per-pixel blend or clip test.
-/// Clip reduction uses the same pixel-cell convention as `pixel_coverage`.
-#[allow(clippy::too_many_arguments)]
-fn paint_opaque_axis_gradient(
+/// Rectangular gradient coverage can be reduced once to an exact cell
+/// rectangle. Axis gradients evaluate their original floating-point color
+/// only once per column or row, including translucent and repeating stops.
+/// Diagonal gradients reuse the exact projected horizontal terms. Complex
+/// clips still use the sampled reference path.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn paint_rect_linear_gradient(
     surface: &mut Surface,
     gradient: &LinearGradient,
-    (mut left, mut right, mut top, mut bottom): (u32, u32, u32, u32),
+    (mut left, mut right, top, bottom): (u32, u32, u32, u32),
     clip: Option<RectCellClip>,
     (start, direction_x, direction_y, length_squared): (PhysicalPoint, f32, f32, f32),
     control: Option<&dyn RasterControl>,
 ) -> bool {
+    if left >= right || top >= bottom {
+        return true;
+    }
     if let Some(clip) = clip {
         while left < right && pixel_cell(left) < clip.left {
             left += 1;
@@ -5374,15 +5378,18 @@ fn paint_opaque_axis_gradient(
         while left < right && pixel_cell(right - 1) >= clip.right {
             right -= 1;
         }
-        while top < bottom && pixel_cell(top) < clip.top {
-            top += 1;
-        }
-        while top < bottom && pixel_cell(bottom - 1) >= clip.bottom {
-            bottom -= 1;
-        }
     }
-    if left >= right || top >= bottom {
-        return true;
+    // Do not trim the original row iteration: a cancellation token must
+    // observe the same row boundaries, including rows with zero coverage.
+    // This also preserves partial output for cancellation/probe clients.
+    let covered = |y| {
+        clip.is_none_or(|clip| {
+            let cell = pixel_cell(y);
+            cell >= clip.top && cell < clip.bottom
+        })
+    };
+    if left >= right {
+        return (top..bottom).all(|_| !control.is_some_and(RasterControl::is_cancelled));
     }
     let stride = usize::try_from(surface.width).expect("surface width fits usize");
     let range = usize::try_from(left).expect("column fits usize")
@@ -5396,23 +5403,124 @@ fn paint_opaque_axis_gradient(
         gradient_color_at(&gradient.stops, progress, gradient.repeating)
     };
     let rows = &mut surface.pixels[first * stride..last * stride];
+    let opaque = gradient
+        .stops
+        .iter()
+        .all(|stop| stop.color.alpha == u8::MAX);
+    let parallel = last - first >= 64
+        && range.len().saturating_mul(last - first) >= 262_144
+        && control.is_some_and(RasterControl::allow_parallel_rows);
     if direction_y == 0.0 {
         let colors = (left..right).map(|x| color(x, top)).collect::<Vec<_>>();
-        for row in rows.chunks_exact_mut(stride) {
-            if control.is_some_and(RasterControl::is_cancelled) {
-                return false;
+        if opaque {
+            for (y, row) in (top..bottom).zip(rows.chunks_exact_mut(stride)) {
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    return false;
+                }
+                if covered(y) {
+                    row[range.clone()].copy_from_slice(&colors);
+                }
             }
-            row[range.clone()].copy_from_slice(&colors);
+            return true;
         }
-    } else {
-        for (y, row) in (top..bottom).zip(rows.chunks_exact_mut(stride)) {
-            if control.is_some_and(RasterControl::is_cancelled) {
-                return false;
+        let alpha = colors
+            .iter()
+            .copied()
+            .map(FullCoverageAlpha::new)
+            .collect::<Vec<_>>();
+        return paint_independent_rows(rows, stride, first, parallel, |rows, first| {
+            for (y, row) in (first..).zip(rows.chunks_exact_mut(stride)) {
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    return false;
+                }
+                if !covered(u32::try_from(y).expect("row fits u32")) {
+                    continue;
+                }
+                for (pixel, alpha) in row[range.clone()].iter_mut().zip(&alpha) {
+                    *pixel = if pixel.alpha == u8::MAX {
+                        alpha.over_opaque(*pixel)
+                    } else {
+                        blend(*pixel, alpha.source, 1.0)
+                    };
+                }
             }
-            row[range.clone()].fill(color(left, y));
-        }
+            true
+        });
     }
-    true
+    if direction_x == 0.0 {
+        if opaque {
+            for (y, row) in (top..bottom).zip(rows.chunks_exact_mut(stride)) {
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    return false;
+                }
+                if covered(y) {
+                    row[range.clone()].fill(color(left, y));
+                }
+            }
+            return true;
+        }
+        return paint_independent_rows(rows, stride, first, parallel, |rows, first| {
+            for (y, row) in (first..).zip(rows.chunks_exact_mut(stride)) {
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    return false;
+                }
+                let y = u32::try_from(y).expect("row fits u32");
+                if !covered(y) {
+                    continue;
+                }
+                let color = color(left, y);
+                if color.alpha == u8::MAX {
+                    row[range.clone()].fill(color);
+                } else {
+                    FullCoverageAlpha::new(color).paint_row(&mut row[range.clone()]);
+                }
+            }
+            true
+        });
+    }
+
+    // Keep the same two multiplications and the same addition/division as
+    // the scalar gradient; never accumulate a rounded per-pixel increment.
+    let columns = (left..right)
+        .map(|x| (u32_to_f32(x) + 0.5 - start.x) * direction_x)
+        .collect::<Vec<_>>();
+    paint_independent_rows(rows, stride, first, parallel, |rows, first| {
+        for (y, row) in (first..).zip(rows.chunks_exact_mut(stride)) {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            let y = u32::try_from(y).expect("row fits u32");
+            if !covered(y) {
+                continue;
+            }
+            let dy = (u32_to_f32(y) + 0.5 - start.y) * direction_y;
+            let dst = &mut row[range.clone()];
+            let evaluate = |dx| {
+                gradient_color_at(
+                    &gradient.stops,
+                    (dx + dy) / length_squared,
+                    gradient.repeating,
+                )
+            };
+            if opaque {
+                for (pixel, &dx) in dst.iter_mut().zip(&columns) {
+                    *pixel = evaluate(dx);
+                }
+            } else {
+                for (pixel, &dx) in dst.iter_mut().zip(&columns) {
+                    let src = evaluate(dx);
+                    *pixel = if src.alpha == u8::MAX {
+                        src
+                    } else if pixel.alpha == u8::MAX {
+                        FullCoverageAlpha::new(src).over_opaque(*pixel)
+                    } else {
+                        blend(*pixel, src, 1.0)
+                    };
+                }
+            }
+        }
+        true
+    })
 }
 
 fn paint_linear_gradient(
@@ -5445,17 +5553,12 @@ fn paint_linear_gradient(
                 .iter()
                 .all(|edge| edge.is_finite())
         }))
-        && (direction_x == 0.0 || direction_y == 0.0)
         && length_squared.is_finite()
         && start.x.is_finite()
         && start.y.is_finite()
         && !gradient.stops.is_empty()
-        && gradient
-            .stops
-            .iter()
-            .all(|stop| stop.color.alpha == u8::MAX)
     {
-        return paint_opaque_axis_gradient(
+        return paint_rect_linear_gradient(
             surface,
             gradient,
             (left, right, top, bottom),
@@ -9644,6 +9747,77 @@ mod tests {
                             ));
                             assert_eq!(actual.pixels(), before_cancelled.pixels());
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rectangular_translucent_and_diagonal_gradients_match_scalar_sources() {
+        let directions = [
+            PhysicalPoint { x: 56.75, y: 0.0 },
+            PhysicalPoint { x: 0.0, y: 47.25 },
+            PhysicalPoint { x: 49.75, y: 39.5 },
+            PhysicalPoint { x: -51.0, y: 43.25 },
+        ];
+        for direction in directions {
+            for repeating in [false, true] {
+                for alpha in [255, 127, 0] {
+                    for backdrop in [
+                        Color::WHITE,
+                        Color::rgba(19, 33, 67, 127),
+                        Color::rgba(23, 17, 189, 0),
+                    ] {
+                        let gradient = LinearGradient {
+                            rect: PhysicalRect::new(1.25, 0.75, 77.5, 67.25),
+                            start: PhysicalPoint { x: 1.25, y: 3.25 },
+                            end: PhysicalPoint {
+                                x: 1.25 + direction.x,
+                                y: 3.25 + direction.y,
+                            },
+                            stops: vec![
+                                GradientStop {
+                                    offset: 0.125,
+                                    color: Color::rgba(11, 22, 200, alpha),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Color::rgba(255, 1, 88, 255),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Color::rgba(71, 255, 31, alpha),
+                                },
+                                GradientStop {
+                                    offset: 0.875,
+                                    color: Color::rgba(255, 81, 33, alpha),
+                                },
+                            ],
+                            repeating,
+                        };
+                        let mut actual = Surface::new(80, 70, backdrop);
+                        let mut reference = actual.clone();
+                        let offset = PhysicalPoint { x: -0.25, y: 0.5 };
+                        let clip = ClipRegion::rect(PhysicalRect::new(3.5, 4.25, 72.5, 53.75));
+                        assert!(reference_axis_gradient(
+                            &mut reference,
+                            &gradient,
+                            offset,
+                            Some(&clip)
+                        ));
+                        assert!(super::paint_linear_gradient(
+                            &mut actual,
+                            &gradient,
+                            offset,
+                            Some(&clip),
+                            None
+                        ));
+                        assert_eq!(
+                            actual.pixels(),
+                            reference.pixels(),
+                            "direction={direction:?} repeat={repeating} alpha={alpha} backdrop={backdrop:?}"
+                        );
                     }
                 }
             }
