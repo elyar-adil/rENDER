@@ -65,6 +65,9 @@ class PackagingChecks(unittest.TestCase):
             relative_notice = destination / "third-party-notices" / "cldr-relative-time-48" / "LICENSE"
             self.assertEqual(relative_notice.read_bytes(), (ROOT /
                 "crates/render-js/src/runtime/builtins/intl/relative_time_data.LICENSE").read_bytes())
+            emoji_notice = destination / "third-party-notices" / "unicode-emoji-17.0" / "LICENSE"
+            self.assertEqual(emoji_notice.read_bytes(), (ROOT /
+                "crates/render-js/src/regex/emoji_string_data.LICENSE").read_bytes())
 
     def test_outer_window_corner_mask_checks_real_alpha(self):
         with tempfile.TemporaryDirectory() as folder:
