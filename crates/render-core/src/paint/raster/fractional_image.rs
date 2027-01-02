@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::{
     ClipRegion, Color, DecodedImage, PhysicalRect, PremultipliedColor, RasterControl, RectCellClip,
-    Surface, blend, floor_to_u32, i64_to_f32, pixel_coverage, premultiplied, u32_to_f32,
-    unpremultiplied,
+    Surface, blend, floor_to_u32, i64_to_f32, paint_cached_image_rows, pixel_coverage,
+    premultiplied, u32_to_f32, unpremultiplied,
 };
 
 /// Bound actual retained derivative pixels plus key-axis words, separately
@@ -403,28 +403,16 @@ fn paint_derivative(
     rect_clip: Option<RectCellClip>,
     control: Option<&dyn RasterControl>,
 ) -> bool {
-    for y in visible.top..visible.bottom {
-        if control.is_some_and(RasterControl::is_cancelled) {
-            return false;
-        }
-        let source_y = (i64::from(y) - grid.top) as usize;
-        let source_x = (i64::from(visible.left) - grid.left) as usize;
-        let start = source_y * derivative.width as usize + source_x;
-        let source_row = &derivative.pixels[start..start + visible.width() as usize];
-        let start = y as usize * surface.width as usize + visible.left as usize;
-        let destination_row = &mut surface.pixels[start..start + visible.width() as usize];
-        for ((x, destination), &sample) in (visible.left..visible.right)
-            .zip(destination_row)
-            .zip(source_row)
-        {
-            let coverage = pixel_coverage(clip, rect_clip, x, y);
-            if coverage <= 0.0 {
-                continue;
-            }
-            *destination = blend(*destination, sample, coverage);
-        }
-    }
-    true
+    paint_cached_image_rows(
+        surface,
+        derivative,
+        grid.left,
+        grid.top,
+        (visible.left, visible.right, visible.top, visible.bottom),
+        clip,
+        rect_clip,
+        control,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

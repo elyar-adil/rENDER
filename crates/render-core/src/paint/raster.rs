@@ -25,6 +25,8 @@ use super::display_list::{
 use super::scene::{PaintDamage, PaintScene, PaintTile, RetainedFrame};
 use super::sticky::sticky_displacement;
 
+#[cfg(test)]
+mod cached_image_rows_tests;
 mod fractional_image;
 
 /// A scaled copy of one decoded image at one destination size.
@@ -6225,6 +6227,166 @@ fn paint_glyph(
     true
 }
 
+/// Full-coverage row span for a cached image. The integer cell rule differs
+/// from the glyph and composite centre tests, so the rect-only edges use
+/// exactly the same `pixel_cell` predicate as `pixel_coverage`.
+#[derive(Clone, Copy)]
+struct CachedImageClip {
+    full: PixelBounds,
+    rect_only: bool,
+}
+
+impl CachedImageClip {
+    fn new(
+        bounds: PixelBounds,
+        clip: Option<&ClipRegion>,
+        rect_clip: Option<RectCellClip>,
+    ) -> Self {
+        let (mut left, mut right, mut top, mut bottom) = bounds;
+        if clip.is_none() {
+            return Self {
+                full: bounds,
+                rect_only: true,
+            };
+        }
+        if let Some(rect) = rect_clip {
+            while left < right && pixel_cell(left) < rect.left {
+                left += 1;
+            }
+            while left < right && pixel_cell(right - 1) >= rect.right {
+                right -= 1;
+            }
+            while top < bottom && pixel_cell(top) < rect.top {
+                top += 1;
+            }
+            while top < bottom && pixel_cell(bottom - 1) >= rect.bottom {
+                bottom -= 1;
+            }
+            return Self {
+                full: (left, right, top, bottom),
+                rect_only: true,
+            };
+        }
+        if let Some(interior) = GradientClipInterior::new(clip, rect_clip) {
+            while left < right && !interior.covers_x(left) {
+                left += 1;
+            }
+            while left < right && !interior.covers_x(right - 1) {
+                right -= 1;
+            }
+            while top < bottom && !interior.covers_y(top) {
+                top += 1;
+            }
+            while top < bottom && !interior.covers_y(bottom - 1) {
+                bottom -= 1;
+            }
+            return Self {
+                full: (left, right, top, bottom),
+                rect_only: false,
+            };
+        }
+        Self {
+            full: (left, left, top, top),
+            rect_only: false,
+        }
+    }
+}
+
+/// A cached image is commonly an opaque photograph/video frame. Copy its
+/// row directly; for opaque backdrops use the already verified exact layer
+/// source-over path. Keep the original blend for nonopaque destinations,
+/// including hidden RGB on fully transparent pixels.
+fn blend_cached_image_row(destination: &mut [Color], source: &[Color]) {
+    if source.iter().all(|pixel| pixel.alpha == u8::MAX) {
+        destination.copy_from_slice(source);
+    } else if destination.iter().all(|pixel| pixel.alpha == u8::MAX) {
+        blend_translated_row(destination, source, 1.0);
+    } else {
+        for (dest, &sample) in destination.iter_mut().zip(source) {
+            *dest = blend(*dest, sample, 1.0);
+        }
+    }
+}
+
+/// Replay an immutable integer or fractional-grid derivative on its exact
+/// destination coordinates. The reference loop's per-row cancellation and
+/// source bounds are retained. Only proven full-coverage pixels are batched.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the unchanged raster inputs are forwarded from both image caches"
+)]
+fn paint_cached_image_rows(
+    destination: &mut Surface,
+    source: &Surface,
+    origin_x: i64,
+    origin_y: i64,
+    bounds: PixelBounds,
+    clip: Option<&ClipRegion>,
+    rect_clip: Option<RectCellClip>,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    let (left, right, top, bottom) = bounds;
+    let left = i64::from(left)
+        .max(origin_x)
+        .min(i64::from(destination.width));
+    let right = i64::from(right)
+        .min(origin_x.saturating_add(i64::from(source.width)))
+        .min(i64::from(destination.width));
+    let left = u32::try_from(left.max(0)).expect("bounded surface column");
+    let right = u32::try_from(right.max(0)).expect("bounded surface column");
+    let plan = CachedImageClip::new((left, right, top, bottom), clip, rect_clip);
+    let (fast_left, fast_right, fast_top, fast_bottom) = plan.full;
+    for y in top..bottom {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return false;
+        }
+        if right <= left || y >= destination.height {
+            continue;
+        }
+        let Some(source_y) = i64::from(y)
+            .checked_sub(origin_y)
+            .and_then(|y| u32::try_from(y).ok())
+        else {
+            continue;
+        };
+        if source_y >= source.height {
+            continue;
+        }
+        let Some(source_x) = i64::from(left)
+            .checked_sub(origin_x)
+            .and_then(|x| u32::try_from(x).ok())
+        else {
+            continue;
+        };
+        let count = (right - left) as usize;
+        let start = source_y as usize * source.width as usize + source_x as usize;
+        let src = &source.pixels[start..start + count];
+        let start = y as usize * destination.width as usize + left as usize;
+        let dst = &mut destination.pixels[start..start + count];
+        let interior = y >= fast_top && y < fast_bottom && fast_left < fast_right;
+        let (begin, end) = if interior {
+            ((fast_left - left) as usize, (fast_right - left) as usize)
+        } else {
+            (0, 0)
+        };
+        if interior {
+            blend_cached_image_row(&mut dst[begin..end], &src[begin..end]);
+        }
+        if !plan.rect_only {
+            for (start, end) in [(0, begin), (end, count)] {
+                for index in start..end {
+                    let x = left + u32::try_from(index).expect("bounded surface column");
+                    let coverage = pixel_coverage(clip, rect_clip, x, y);
+                    if coverage > 0.0 {
+                        dst[index] = blend(dst[index], src[index], coverage);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -6263,38 +6425,16 @@ fn paint_image(
         let width = destination.size.width as u32;
         let height = destination.size.height as u32;
         if let Some(cached) = scaled_image_surface(image, source, width, height) {
-            let origin_x = destination.origin.x as i64;
-            let origin_y = destination.origin.y as i64;
-            for y in top..bottom {
-                if control.is_some_and(RasterControl::is_cancelled) {
-                    return false;
-                }
-                let Some(source_y) = i64::from(y).checked_sub(origin_y) else {
-                    continue;
-                };
-                if source_y < 0 || source_y >= i64::from(height) {
-                    continue;
-                }
-                for x in left..right {
-                    let coverage = pixel_coverage(clip, rect_clip, x, y);
-                    if coverage <= 0.0 {
-                        continue;
-                    }
-                    let Some(source_x) = i64::from(x).checked_sub(origin_x) else {
-                        continue;
-                    };
-                    if source_x < 0 || source_x >= i64::from(width) {
-                        continue;
-                    }
-                    if let (Some(color), Some(index)) = (
-                        cached.pixel(source_x as u32, source_y as u32),
-                        surface.index(x, y),
-                    ) {
-                        surface.pixels[index] = blend(surface.pixels[index], color, coverage);
-                    }
-                }
-            }
-            return true;
+            return paint_cached_image_rows(
+                surface,
+                &cached,
+                destination.origin.x as i64,
+                destination.origin.y as i64,
+                (left, right, top, bottom),
+                clip,
+                rect_clip,
+                control,
+            );
         }
     } else if let Some(result) = fractional_image::try_paint(
         surface,
