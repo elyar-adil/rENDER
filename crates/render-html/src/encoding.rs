@@ -71,6 +71,8 @@ pub enum HtmlDecodeDiagnosticCode {
     EncodingAdjustedForHtml,
     MalformedMetaDeclaration,
     DecodingErrorReplaced,
+    /// The tentative fallback was replaced by an actual late parser meta.
+    LateMetaEncodingChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +151,116 @@ pub fn decode_html_bytes(
         source: decision.source,
         diagnostics,
     })
+}
+
+/// Decode a *complete HTML document* including a tentative-encoding change
+/// requested by a real parser-created late meta element (HTML parsing §13.2.3).
+/// The byte prescan remains the first 1024 bytes; it must not stall streaming
+/// or treat an arbitrary string as markup. A fallback is tentative, so the
+/// canonical source may be re-decoded before script execution or publication.
+/// BOM, a valid transport charset and the first valid early declaration retain
+/// their existing precedence. This is not the decoder for plain text or an
+/// incomplete network prefix.
+///
+/// # Errors
+/// The same input/output bounds and fallback validation as `decode_html_bytes`.
+pub fn decode_html_document_bytes(
+    input: &[u8],
+    options: &HtmlDecodeOptions,
+) -> Result<DecodedHtml, HtmlDecodeError> {
+    let mut decoded = decode_html_bytes(input, options)?;
+    if decoded.source != HtmlEncodingSource::Fallback || !has_late_meta_candidate(input) {
+        return Ok(decoded);
+    }
+    // Only a rare tentative document with possible late markup needs the
+    // side-effect-free first parse. Inspect real attached meta nodes, not
+    // comments, script strings, template contents or foreign elements.
+    let mut selected = None;
+    let diagnostics = &mut decoded.diagnostics;
+    super::tree_builder::inspect_document_meta(&decoded.text, |dom, node| {
+        let attr = |name| dom.attribute(node, name).ok().flatten();
+        let mut choose = |label: &str| {
+            resolve_declared_encoding(
+                label,
+                EncodingDeclarationSource::Meta,
+                None,
+                true,
+                diagnostics,
+            )
+        };
+        selected = attr("charset").and_then(&mut choose).or_else(|| {
+            let pragma =
+                attr("http-equiv").is_some_and(|value| value.eq_ignore_ascii_case("content-type"));
+            if !pragma {
+                return None;
+            }
+            match extract_charset_from_content(attr("content")?) {
+                ContentCharset::Label(label) => choose(&label),
+                ContentCharset::Missing | ContentCharset::Malformed => None,
+            }
+        });
+        selected.is_some()
+    });
+    let Some(encoding) = selected else {
+        return Ok(decoded);
+    };
+    decoded.source = HtmlEncodingSource::Meta;
+    if std::ptr::eq(decoded.encoding, encoding) {
+        return Ok(decoded);
+    }
+    // Discard diagnostics from the discarded tentative text conversion; the
+    // decoding-error verdict must describe the actual authoritative source.
+    decoded
+        .diagnostics
+        .retain(|diagnostic| diagnostic.code != HtmlDecodeDiagnosticCode::DecodingErrorReplaced);
+    let (text, had_errors) = decode_with_limit(encoding, input, options.limits.max_output_bytes)?;
+    decoded.text = text;
+    decoded.encoding = encoding;
+    decoded.diagnostics.push(HtmlDecodeDiagnostic {
+        code: HtmlDecodeDiagnosticCode::LateMetaEncodingChange,
+        declaration_source: Some(EncodingDeclarationSource::Meta),
+        byte_offset: None,
+        label: Some(encoding.name().to_owned()),
+    });
+    if had_errors {
+        decoded.diagnostics.push(HtmlDecodeDiagnostic {
+            code: HtmlDecodeDiagnosticCode::DecodingErrorReplaced,
+            declaration_source: None,
+            byte_offset: None,
+            label: Some(encoding.name().to_owned()),
+        });
+    }
+    Ok(decoded)
+}
+
+/// A cheap byte preflight only, never a declaration decision. Include tag
+/// starts straddling the prescan boundary. ASCII markup is invariant across
+/// the supported fallback encodings; the real parser filters false positives.
+fn has_late_meta_candidate(input: &[u8]) -> bool {
+    let mut suffix = input
+        .get(META_PRESCAN_BYTES.saturating_sub(5)..)
+        .unwrap_or_default();
+    while let Some(offset) = suffix.iter().position(|byte| *byte == b'<') {
+        if is_meta_tag_start(suffix, offset) {
+            // Every real encoding declaration has one of these ASCII
+            // attribute names. Avoid a speculative tree build for ordinary
+            // late description/social metadata. This is only a necessary
+            // condition: the real parser still decides whether it is markup.
+            let end = skip_non_meta_markup(suffix, offset);
+            let tag = &suffix[offset..end];
+            if tag
+                .windows(7)
+                .any(|value| value.eq_ignore_ascii_case(b"charset"))
+                || tag
+                    .windows(10)
+                    .any(|value| value.eq_ignore_ascii_case(b"http-equiv"))
+            {
+                return true;
+            }
+        }
+        suffix = &suffix[offset + 1..];
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -833,6 +945,83 @@ mod tests {
         bytes.extend_from_slice(b"<meta charset=utf-8>");
         let decoded = decode_html_bytes(&bytes, &HtmlDecodeOptions::default()).unwrap();
         assert_eq!(decoded.source, HtmlEncodingSource::Fallback);
+    }
+
+    #[test]
+    fn complete_document_restarts_tentative_encoding_at_real_late_meta() {
+        use super::decode_html_document_bytes;
+        let prefix = format!("<!doctype html><head><!--{}-->", "x".repeat(1400));
+        let late = format!("{prefix}<meta charset=utf-8></head><body>春夏秋冬天地山河");
+        let options = HtmlDecodeOptions::default();
+        let tentative = decode_html_bytes(late.as_bytes(), &options).unwrap();
+        assert_eq!(tentative.source, HtmlEncodingSource::Fallback);
+        assert!(!tentative.text.ends_with("春夏秋冬天地山河"));
+        let canonical = decode_html_document_bytes(late.as_bytes(), &options).unwrap();
+        assert_eq!(canonical.source, HtmlEncodingSource::Meta);
+        assert_eq!(canonical.encoding_name(), "UTF-8");
+        assert_eq!(canonical.text, late);
+        assert!(
+            canonical
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code
+                    == HtmlDecodeDiagnosticCode::LateMetaEncodingChange)
+        );
+
+        // Conflicting transport is certain, BOM overrides it, and an early
+        // actual declaration still wins over a subsequent late declaration.
+        let transport = HtmlDecodeOptions {
+            transport_encoding_label: Some("windows-1252".to_owned()),
+            ..options.clone()
+        };
+        let certain = decode_html_document_bytes(late.as_bytes(), &transport).unwrap();
+        assert_eq!(certain.source, HtmlEncodingSource::Transport);
+        assert_eq!(certain.text, tentative.text);
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend_from_slice(late.as_bytes());
+        let certain = decode_html_document_bytes(&bom, &transport).unwrap();
+        assert_eq!(certain.source, HtmlEncodingSource::Bom);
+        assert_eq!(certain.text, late);
+        let early = format!("<meta charset=windows-1252>{late}");
+        let certain = decode_html_document_bytes(early.as_bytes(), &options).unwrap();
+        assert_eq!(certain.encoding_name(), "windows-1252");
+        assert!(
+            !certain
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code
+                    == HtmlDecodeDiagnosticCode::LateMetaEncodingChange)
+        );
+    }
+
+    #[test]
+    fn late_meta_restart_uses_actual_parser_nodes_not_inert_markup() {
+        use super::decode_html_document_bytes;
+        let prefix = format!("<!doctype html><head><!--{}-->", "x".repeat(1400));
+        let options = HtmlDecodeOptions::default();
+        for fake in [
+            "<!--<meta charset=utf-8>-->",
+            "<script>const fake = '<meta charset=utf-8>';</script>",
+            "<style>p::before{content:'<meta charset=utf-8>'}</style>",
+            "<noscript><meta charset=utf-8></noscript>",
+            "<template><meta charset=utf-8></template>",
+            "<title>&lt;meta charset=utf-8&gt;</title>",
+            "</head><svg><![CDATA[<meta charset=utf-8>]]></svg>",
+        ] {
+            let mut bytes = format!("{prefix}{fake}<p>price ").into_bytes();
+            bytes.push(0x80);
+            let decoded = decode_html_document_bytes(&bytes, &options).unwrap();
+            assert_eq!(decoded.source, HtmlEncodingSource::Fallback, "{fake}");
+            assert!(decoded.text.ends_with("price €"));
+        }
+        // Pragma recognition is the same parsed declaration rule, with
+        // unsupported labels skipped in source order before the valid meta.
+        let late = format!(
+            "{prefix}<!--<meta charset=gbk>--><meta charset=invalid-unknown><meta content='text/html; charset=utf-8' http-equiv='Content-Type'><p>中文"
+        );
+        let decoded = decode_html_document_bytes(late.as_bytes(), &options).unwrap();
+        assert_eq!(decoded.source, HtmlEncodingSource::Meta);
+        assert_eq!(decoded.text, late);
     }
 
     #[test]

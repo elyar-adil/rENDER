@@ -8,7 +8,7 @@ use render_browser::settings::ProxyUiState;
 use render_browser::settings::SETTINGS_TITLE;
 use render_browser::settings::settings_html;
 use render_core::html::HtmlDecodeOptions;
-use render_core::html::decode_html_bytes;
+use render_core::html::{decode_html_bytes, decode_html_document_bytes};
 use render_net::FetchResponse;
 use render_net::Url;
 use std::env;
@@ -148,7 +148,7 @@ pub(super) fn source_from_local_file(path: PathBuf) -> Result<PageSource, Box<dy
     }
     let path = fs::canonicalize(path)?;
     let bytes = fs::read(&path)?;
-    let html = decode_html_bytes(&bytes, &HtmlDecodeOptions::default())?.text;
+    let html = decode_html_document_bytes(&bytes, &HtmlDecodeOptions::default())?.text;
     let title = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -226,7 +226,12 @@ pub(super) fn source_from_network_response(response: &FetchResponse) -> Result<P
         return Err(format!("The server returned HTTP status {status}."));
     }
 
-    let decoded = decode_html_bytes(
+    let decode = if media_type == Some("text/plain") {
+        decode_html_bytes
+    } else {
+        decode_html_document_bytes
+    };
+    let decoded = decode(
         &response.body,
         &HtmlDecodeOptions {
             transport_encoding_label: response

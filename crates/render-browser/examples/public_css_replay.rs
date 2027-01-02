@@ -11,7 +11,7 @@ use render_browser::headless::write_surface_png;
 use render_browser::resources::{apply_stylesheet_batch, plan_external_style_sheets};
 use render_core::document::{Document, DocumentBackends, DocumentLimits, DocumentRenderOptions};
 use render_core::dom::{Dom, NodeId, NodeKind};
-use render_core::html::{HtmlDecodeOptions, decode_html_bytes};
+use render_core::html::{HtmlDecodeOptions, decode_html_document_bytes};
 use render_core::layout::{FragmentKind, LayoutOptions, PhysicalPoint, PhysicalSize};
 use render_net::{ContentType, FetchError, FetchResponse, HttpStatus, Url};
 
@@ -194,7 +194,7 @@ fn run() -> Result<(), String> {
     }
     let transport_encoding_label = (!charset.is_empty()).then(|| (*charset).to_owned());
     let bytes = bounded_file(root, "document.html", DOCUMENT_LIMIT)?;
-    let decoded = decode_html_bytes(
+    let decoded = decode_html_document_bytes(
         &bytes,
         &HtmlDecodeOptions {
             transport_encoding_label,

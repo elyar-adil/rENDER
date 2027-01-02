@@ -7634,6 +7634,96 @@ fn first_paint_overlap_frame(early: bool) -> Vec<u32> {
 }
 
 #[test]
+fn late_meta_navigation_decodes_text_and_applies_resources_once() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let (mut app, tab, _render_started) = first_paint_app();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/late", server.local_addr().unwrap())).unwrap();
+    let (finished, stop) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/late"));
+        let prefix = format!(
+            "<!doctype html><head><link rel=stylesheet href=/style><script defer src=/code></script><!--{}-->",
+            "x".repeat(1400)
+        );
+        let tail = "<!--春--><script defer src='/中文.js'></script><meta charset=utf-8><title>Loading</title></head><body><p id=target>春夏秋冬天地山河</p>";
+        write!(doc, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prefix}", prefix.len() + tail.len()).unwrap();
+        // Keep the document incomplete until actual ASCII CSS and script
+        // transfers have arrived. No Unicode URL can be discovered yet.
+        let mut doc = Some(doc);
+        server.set_nonblocking(true).unwrap();
+        let mut seen = Vec::new();
+        let mut seen_favicon = false;
+        let start = Instant::now();
+        loop {
+            if stop.try_recv().is_ok() {
+                assert!(doc.is_none(), "document tail was never released");
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "received {seen:?}"
+            );
+            let Ok((mut socket, _)) = server.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            socket.set_nonblocking(false).unwrap();
+            let request = read_http_request(&mut socket);
+            let path = request.request_line.split_whitespace().nth(1).unwrap();
+            // The native browser also requests its independent favicon
+            // fallback. Count it separately and reject any duplicate.
+            if path == "/favicon.ico" {
+                assert!(!seen_favicon, "duplicate favicon request");
+                seen_favicon = true;
+                write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                continue;
+            }
+            assert!(
+                !seen.iter().any(|item| item == path),
+                "duplicate resource {path}"
+            );
+            seen.push(path.to_owned());
+            let (mime, body): (_, &[u8]) = match path {
+                "/style" => ("text/css", b"#target{color:green}"),
+                "/code" => ("text/javascript", b"window.__runs=(window.__runs||0)+1;"),
+                "/%E4%B8%AD%E6%96%87.js" => ("text/javascript", b"window.__second=(window.__second||0)+1;document.title='Ran:'+window.__runs+':'+window.__second+':'+document.getElementById('target').textContent;"),
+                _ => panic!("unexpected resource {path}"),
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            socket.write_all(body).unwrap();
+            drop(socket);
+            if doc.is_some()
+                && seen.iter().any(|path| path == "/style")
+                && seen.iter().any(|path| path == "/code")
+            {
+                assert_eq!(seen.len(), 2, "unexpected resource before document EOF");
+                let mut stream = doc.take().unwrap();
+                stream.write_all(tail.as_bytes()).unwrap();
+            }
+        }
+        seen
+    });
+    app.start_network_navigation(tab, url);
+    wait_first_paint(&mut app, tab, "Ran:1:1:春夏秋冬天地山河");
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_sheets.len(), 1);
+    assert_eq!(page.script_load_errors, 0);
+    assert_eq!(page.script_runtime_errors, 0);
+    assert_eq!(app.stylesheet_errors, 0);
+    finished.send(()).unwrap();
+    let mut seen = peer.join().unwrap();
+    seen.sort();
+    assert_eq!(seen, ["/%E4%B8%AD%E6%96%87.js", "/code", "/style"]);
+}
+
+#[test]
 fn streaming_prepares_css_script_and_image_before_document_eof() {
     const PNG: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
