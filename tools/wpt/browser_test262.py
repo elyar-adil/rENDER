@@ -66,7 +66,10 @@ def metadata(kind, source, url, data):
                 return None, "unsupported Test262 script metadata"
             for item in directives:
                 if (not isinstance(item,list) or len(item)!=2 or item[0]!="script" or
-                    not isinstance(item[1],str) or not item[1].startswith("/resources/test262/") or
+                    not isinstance(item[1],str) or
+                    not (item[1].startswith("/resources/test262/") or
+                         item[1] in ("/third_party/test262/harness/assert.js",
+                                     "/third_party/test262/harness/sta.js")) or
                     not item[1].endswith(".js") or browser.safe_path(item[1])!=item[1][1:]):
                     return None, "unsupported Test262 script metadata"
                 helpers.append(item[1])
@@ -229,7 +232,19 @@ def completed_source(row,evidence):
     includes=meta.get("includes")
     if not isinstance(includes,list) or any(not isinstance(x,str) for x in includes):
         return False
-    required=set(REQUIRED_HARNESS)|{"/third_party/test262/harness/"+x for x in includes}|set(p["helpers"])|{p["script"]}
+    # The pinned WPT manifest projects Test262's includes into
+    # /resources/test262/ (except assert.js and sta.js). The original
+    # Test262WindowTestBaseHandler instead serves every include from
+    # /third_party/test262/harness/. Cross-check the manifest projection
+    # against exact source frontmatter, then demand the actual native
+    # requests and successful pre-source execution at the handler's URL.
+    # This is not a substitution or ignored helper.
+    manifest_helpers=[
+        ("/third_party/test262/harness/" if x in ("assert.js","sta.js")
+         else "/resources/test262/")+x for x in includes]
+    if p.get("helpers") != manifest_helpers:
+        return False
+    required=set(REQUIRED_HARNESS)|{"/third_party/test262/harness/"+x for x in includes}|{p["script"]}
     if meta["async_test"]: required.add("/third_party/test262/harness/doneprintHandle.js")
     wrappers=evidence.get("wrappers",[])
     expected={row["url"]:p["outer"],p["child"]: (
