@@ -126,6 +126,8 @@ struct CompositedLayer {
     /// A sticky scope's displacement is resolved from the current scroll
     /// offset at composite time; the source bands stay fixed.
     sticky: Option<StickyConstraint>,
+    /// New opacity flattening is pixel-exact only on the integer grid.
+    sticky_opacity: bool,
     /// A top-level `filter`, applied once to the whole effect surface before
     /// it is composited.
     filter: Option<FilterEffect>,
@@ -377,7 +379,9 @@ impl CompositorCache {
                     let Some(end) = matching_sticky_pop(items, index) else {
                         compositor_refuse!("sticky scope has no matching pop");
                     };
-                    let Some(bounds) = sticky_inner_slice_bounds(&items[index + 1..end]) else {
+                    let Some((bounds, sticky_opacity)) =
+                        sticky_inner_slice_bounds(&items[index + 1..end])
+                    else {
                         compositor_refuse!(
                             "sticky scope contains state that needs complete-raster coordinates"
                         );
@@ -405,6 +409,7 @@ impl CompositorCache {
                         opacity: 1.0,
                         space: PaintCoordinateSpace::Document,
                         sticky: Some(**constraint),
+                        sticky_opacity,
                         filter: None,
                         mask: None,
                         clips: active_clips.clone(),
@@ -599,6 +604,7 @@ impl CompositorCache {
                         opacity: context.opacity.clamp(0.0, 1.0),
                         space,
                         sticky: None,
+                        sticky_opacity: false,
                         filter: context.filter.clone(),
                         mask: context.mask.clone(),
                         clips: inherited,
@@ -716,6 +722,55 @@ impl CompositorCache {
             .stats
     }
 
+    /// A cached opacity group has already been sampled on the device grid.
+    /// Fractional effective sticky translation requires per-item geometry.
+    fn fractional_sticky_opacity(&self, viewport_origin: PhysicalPoint) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.sticky_opacity
+                && layer.sticky.is_some_and(|constraint| {
+                    let delta =
+                        sticky_displacement(&constraint, PhysicalPoint::default(), viewport_origin);
+                    (delta.x - viewport_origin.x).fract() != 0.0
+                        || (delta.y - viewport_origin.y).fract() != 0.0
+                })
+        })
+    }
+
+    fn rasterize_unaligned_sticky(
+        &self,
+        viewport_origin: PhysicalPoint,
+        glyphs: &dyn GlyphMaskProvider,
+        images: Option<&ImageResources>,
+        control: Option<&dyn RasterControl>,
+    ) -> CpuRasterOutput {
+        match control {
+            Some(control) => CpuRasterizer
+                .rasterize_viewport_cancellable(
+                    &self.display_list,
+                    self.background,
+                    glyphs,
+                    viewport_origin,
+                    images,
+                    control,
+                )
+                .unwrap_or_else(|_| CpuRasterOutput {
+                    surface: Surface::new(
+                        ceil_to_u32(self.viewport.width),
+                        ceil_to_u32(self.viewport.height),
+                        self.background,
+                    ),
+                    diagnostics: Vec::new(),
+                }),
+            None => CpuRasterizer.rasterize_viewport_with_images(
+                &self.display_list,
+                self.background,
+                glyphs,
+                viewport_origin,
+                images,
+            ),
+        }
+    }
+
     /// Composites the scene at `viewport_origin`, reusing every cached band.
     ///
     /// `viewport_origin` is the document-space scroll offset, so a scroll by
@@ -730,6 +785,9 @@ impl CompositorCache {
     ) -> CpuRasterOutput {
         let width = ceil_to_u32(self.viewport.width);
         let height = ceil_to_u32(self.viewport.height);
+        if self.fractional_sticky_opacity(viewport_origin) {
+            return self.rasterize_unaligned_sticky(viewport_origin, glyphs, images, control);
+        }
         let mut output = Surface::new(width, height, self.background);
         let mut diagnostics = Vec::new();
         let mut last_frame_bands = 0_u32;
@@ -1552,13 +1610,16 @@ fn matching_pop(items: &[DisplayItem], push: usize) -> Option<usize> {
 /// reference rasterizer's offset stack, not an offscreen layer. Fold the
 /// same translation into the bounds of their cached sticky-local pixels;
 /// the outer sticky displacement remains independently scroll-dependent.
-/// Refuse real filtering, opacity, fractional translations, viewport
-/// content and separately sticky children, whose sampling differs.
+/// An identity opacity scope may be flattened only when an integral opaque
+/// rectangle establishes a backdrop for *all* paint in the sticky slice.
+/// Refuse filtering, fractional translations, viewport content and separately
+/// sticky children, whose sampling differs.
 #[allow(clippy::float_cmp)]
-fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
+fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<(PhysicalRect, bool)> {
     let mut offsets = Vec::new();
     let mut offset = PhysicalPoint::default();
     let mut bounds: Option<PhysicalRect> = None;
+    let mut proof = StickyOpacityProof::for_items(items);
     for item in items {
         if item.coordinate_space != PaintCoordinateSpace::Document {
             if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
@@ -1574,7 +1635,9 @@ fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
                     || !y.is_finite()
                     || x.fract() != 0.0
                     || y.fract() != 0.0
-                    || context.opacity != 1.0
+                    || !context.opacity.is_finite()
+                    || !(0.0..=1.0).contains(&context.opacity)
+                    || (context.opacity != 1.0 && !context.transform.is_identity())
                     || context.blend_mode != BlendMode::Normal
                     || context.filter.is_some()
                     || context.mask.is_some()
@@ -1592,7 +1655,9 @@ fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
                     }
                     return None;
                 }
-                offsets.push(offset);
+                let opacity_group = context.opacity != 1.0;
+                proof.enter(opacity_group);
+                offsets.push((offset, opacity_group));
                 offset.x += x;
                 offset.y += y;
                 if !offset.x.is_finite() || !offset.y.is_finite() {
@@ -1601,7 +1666,9 @@ fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
                 continue;
             }
             DisplayCommand::PopStackingContext => {
-                offset = offsets.pop()?;
+                let (previous, opacity_group) = offsets.pop()?;
+                offset = previous;
+                proof.exit(opacity_group);
                 continue;
             }
             DisplayCommand::PushSticky(_) | DisplayCommand::PopSticky => {
@@ -1616,7 +1683,11 @@ fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
                 }
                 return None;
             }
-            _ => {}
+            DisplayCommand::PushClip(shape) => proof.push_clip(*shape, offset),
+            DisplayCommand::PopClip => {
+                proof.clips.pop()?;
+            }
+            _ => proof.note_paint(item, offset),
         }
         let mut rect = item.bounds;
         if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
@@ -1639,10 +1710,118 @@ fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
             PhysicalRect::new(left, top, right - left, bottom - top)
         }));
     }
-    if !offsets.is_empty() {
+    if !offsets.is_empty() || !proof.clips.is_empty() || !proof.accepts() {
         return None;
     }
-    bounds
+    bounds.map(|bounds| (bounds, proof.needs_proof))
+}
+
+/// Proof that flattening a nested pure-opacity group into one retained
+/// sticky-local surface cannot introduce a second translucent blend over
+/// the page. All visible output must be bounded by an opaque backdrop in
+/// the same slice. An unsupported clip or translucent backdrop stays on
+/// the original complete-raster path.
+#[derive(Default)]
+struct StickyOpacityProof {
+    clips: Vec<Option<PhysicalRect>>,
+    opacity_depth: usize,
+    needs_proof: bool,
+    paint_bounds: Option<PhysicalRect>,
+    opaque_rects: Vec<PhysicalRect>,
+}
+
+impl StickyOpacityProof {
+    fn for_items(items: &[DisplayItem]) -> Self {
+        Self {
+            needs_proof: items.iter().any(|item| {
+                matches!(&item.command,
+                DisplayCommand::PushStackingContext(context) if context.opacity.to_bits() != 1.0_f32.to_bits())
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn enter(&mut self, opacity: bool) {
+        if opacity {
+            self.opacity_depth += 1;
+            self.needs_proof = true;
+        }
+    }
+
+    fn exit(&mut self, opacity: bool) {
+        if opacity {
+            self.opacity_depth -= 1;
+        }
+    }
+
+    fn push_clip(&mut self, shape: ClipShape, offset: PhysicalPoint) {
+        self.clips.push(match shape {
+            ClipShape::Rect(rect) => {
+                let rect = shifted_rect(rect, offset);
+                rect_is_pixel_aligned(rect).then_some(rect)
+            }
+            _ => None,
+        });
+    }
+
+    fn note_paint(&mut self, item: &DisplayItem, offset: PhysicalPoint) {
+        if !self.needs_proof {
+            return;
+        }
+        let rect = shifted_rect(item.bounds, offset);
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            return;
+        }
+        self.paint_bounds = Some(self.paint_bounds.map_or(rect, |previous| {
+            let left = previous.origin.x.min(rect.origin.x);
+            let top = previous.origin.y.min(rect.origin.y);
+            PhysicalRect::new(
+                left,
+                top,
+                previous.right().max(rect.right()) - left,
+                previous.bottom().max(rect.bottom()) - top,
+            )
+        }));
+        if self.opacity_depth != 0 {
+            return;
+        }
+        let DisplayCommand::SolidRect { rect, color } = &item.command else {
+            return;
+        };
+        let mut rect = shifted_rect(*rect, offset);
+        if color.alpha != u8::MAX || !rect_is_pixel_aligned(rect) {
+            return;
+        }
+        for clip in &self.clips {
+            let Some(clip) = clip else { return };
+            let Some(intersection) = intersect_rect(rect, *clip) else {
+                return;
+            };
+            rect = intersection;
+        }
+        self.opaque_rects.push(rect);
+    }
+
+    fn accepts(&self) -> bool {
+        if !self.needs_proof {
+            return true;
+        }
+        let Some(bounds) = self.paint_bounds else {
+            return false;
+        };
+        self.opaque_rects.iter().any(|rect| {
+            rect.origin.x <= bounds.origin.x
+                && rect.origin.y <= bounds.origin.y
+                && rect.right() >= bounds.right()
+                && rect.bottom() >= bounds.bottom()
+        })
+    }
+}
+
+fn shifted_rect(mut rect: PhysicalRect, offset: PhysicalPoint) -> PhysicalRect {
+    rect.origin.x += offset.x;
+    rect.origin.y += offset.y;
+    rect
 }
 
 fn matching_sticky_pop(items: &[DisplayItem], push: usize) -> Option<usize> {
@@ -3272,10 +3451,23 @@ mod tests {
         );
         items[4].command =
             DisplayCommand::PushStackingContext(context(Transform2D::default(), 0.5));
+        let with_backdrop = Arc::new(list(viewport, items.clone()));
+        let cache = CompositorCache::from_display_list(Arc::clone(&with_backdrop), Color::WHITE)
+            .expect("opaque sticky backdrop proves safe identity opacity flattening");
+        for y in [0.0, 0.5, 9.0, 9.25, 10.0, 42.0, 42.5, 97.0, 188.0, 0.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &with_backdrop,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "nested opacity over opaque sticky backdrop",
+            );
+        }
+        items[3].command = rect(0.0, 10.0, 80.0, 20.0, Color::rgba(255, 0, 0, 128));
         assert!(
             CompositorCache::from_display_list(Arc::new(list(viewport, items)), Color::WHITE)
                 .is_none(),
-            "a genuine nested offscreen opacity scope is still refused"
+            "nested opacity without an opaque sticky backdrop remains refused"
         );
     }
 
