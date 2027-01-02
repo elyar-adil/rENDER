@@ -35,6 +35,7 @@ use std::fmt;
 use std::sync::Arc;
 
 mod emoji_string_data;
+mod simple_casefold_data;
 
 use crate::utf16::JsString;
 
@@ -964,32 +965,29 @@ fn is_word(value: u32, flags: Flags) -> bool {
 /// The canonical form that case-insensitive matching compares: the single
 /// uppercase mapping without `u`, and simple case folding with `u`.
 fn canonicalize(value: u32, unicode: bool) -> u32 {
+    if unicode {
+        // ASCII uses the same common fold without a table lookup. The
+        // remaining mappings are the complete UCD C/S data, not the host's
+        // upper/lower conversion (which can expand or differ from folding).
+        if value < 128 {
+            return if (u32::from(b'A')..=u32::from(b'Z')).contains(&value) {
+                value + 32
+            } else {
+                value
+            };
+        }
+        let table = simple_casefold_data::FOLDS;
+        return table
+            .binary_search_by_key(&value, |entry| entry.0)
+            .map_or(value, |index| table[index].1);
+    }
     let Some(character) = char::from_u32(value) else {
         return value;
     };
-    if unicode {
-        return simple_case_fold(character);
-    }
     match single_char(character.to_uppercase()) {
         Some(upper) if upper <= 0xffff && !(value >= 128 && upper < 128) => upper,
         _ => value,
     }
-}
-
-/// Simple case folding (Unicode CaseFolding.txt statuses C and S), from the
-/// single-character uppercase and lowercase mappings: a letter folds to the
-/// lowercase of its uppercase, so `ſ` folds to `s` and `µ` to `μ`. The one
-/// lowercase letter whose uppercase is an ASCII letter yet which has no folding
-/// is dotless `ı` (U+0131), so it folds to itself. A mapping to several
-/// characters, such as `ß` to `SS`, leaves the character unchanged.
-fn simple_case_fold(character: char) -> u32 {
-    if character == '\u{131}' {
-        return u32::from(character);
-    }
-    let upper = single_char(character.to_uppercase())
-        .and_then(char::from_u32)
-        .unwrap_or(character);
-    single_char(upper.to_lowercase()).unwrap_or(u32::from(character))
 }
 
 /// The character itself and its single-character case mappings: the values a
@@ -1022,11 +1020,24 @@ fn class_contains(items: &[ClassItem], value: u32, flags: Flags) -> bool {
     // no case variant of `k`. Other items are tested through the input's case
     // variants.
     let canonical = canonicalize(value, flags.unicode);
-    let variants = case_variants(value);
+    let ordinary_variants = if flags.unicode {
+        [value; 3]
+    } else {
+        case_variants(value)
+    };
+    let single = [canonical];
+    let variants = if flags.unicode {
+        let table = simple_casefold_data::EQUIVALENTS;
+        table
+            .binary_search_by_key(&canonical, |entry| entry.0)
+            .map_or(single.as_slice(), |index| table[index].1)
+    } else {
+        ordinary_variants.as_slice()
+    };
     items.iter().any(|item| match item {
         ClassItem::Char(member) => canonicalize(*member, flags.unicode) == canonical,
-        _ => variants.into_iter().any(|candidate| {
-            canonicalize(candidate, flags.unicode) == canonical
+        _ => variants.iter().copied().any(|candidate| {
+            (flags.unicode || canonicalize(candidate, false) == canonical)
                 && item_matches(item, candidate, flags)
         }),
     })
@@ -3128,6 +3139,19 @@ mod tests {
             matches(r"^\p{Emoji_Keycap_Sequence}$", "v", "#\u{fe0f}\u{20e3}"),
             Some((0, 3))
         );
+    }
+
+    #[test]
+    fn unicode_simple_case_folding_uses_inverse_equivalence_classes() {
+        assert_eq!(matches(r"^[Σ]$", "iu", "ς"), Some((0, 1)));
+        assert_eq!(matches(r"^[Σ-Σ]$", "iu", "σ"), Some((0, 1)));
+        assert_eq!(matches(r"^[σ-σ]$", "iu", "ς"), Some((0, 1)));
+        assert_eq!(matches(r"^[ß]$", "iu", "ẞ"), Some((0, 1)));
+        assert_eq!(matches(r"^ß$", "iu", "ss"), None);
+        assert_eq!(matches(r"^i$", "iu", "ı"), None);
+        assert_eq!(matches(r"^[Α-Ω]$", "iu", "ς"), Some((0, 1)));
+        // Simple folds that would be missed by full uppercase/lowercase expansion.
+        assert_eq!(matches(r"^[ΐ]$", "iu", "\u{1fd3}"), Some((0, 1)));
     }
 
     #[test]

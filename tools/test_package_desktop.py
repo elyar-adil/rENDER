@@ -68,6 +68,9 @@ class PackagingChecks(unittest.TestCase):
             emoji_notice = destination / "third-party-notices" / "unicode-emoji-17.0" / "LICENSE"
             self.assertEqual(emoji_notice.read_bytes(), (ROOT /
                 "crates/render-js/src/regex/emoji_string_data.LICENSE").read_bytes())
+            casefold_notice = destination / "third-party-notices" / "unicode-casefold-17.0" / "LICENSE"
+            self.assertEqual(casefold_notice.read_bytes(), (ROOT /
+                "crates/render-js/src/regex/simple_casefold_data.LICENSE").read_bytes())
 
     def test_outer_window_corner_mask_checks_real_alpha(self):
         with tempfile.TemporaryDirectory() as folder:

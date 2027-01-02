@@ -14126,6 +14126,10 @@ impl RealmRecord {
         self.date_prototype
     }
 
+    pub(crate) const fn regexp_intrinsic_prototype(&self) -> ObjectId {
+        self.regexp_prototype
+    }
+
     pub(crate) const fn iterator_intrinsic_prototype(&self) -> ObjectId {
         self.iterator_prototype
     }

@@ -101,6 +101,10 @@ def collect_notices(destination, metadata):
     emoji_data.mkdir()
     shutil.copy2(ROOT / "crates/render-js/src/regex/emoji_string_data.LICENSE",
                  emoji_data / "LICENSE")
+    casefold_data = notices / "unicode-casefold-17.0"
+    casefold_data.mkdir()
+    shutil.copy2(ROOT / "crates/render-js/src/regex/simple_casefold_data.LICENSE",
+                 casefold_data / "LICENSE")
     data = json.loads(metadata.read_text(encoding="utf-8"))
     by_id = {pkg["id"]: pkg for pkg in data["packages"]}
     # Only packages reachable from the browser target's normal dependency graph.

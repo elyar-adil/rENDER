@@ -24,8 +24,8 @@ use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::types::RegexRecord;
 use crate::utf16;
 use crate::utf16::JsString;
-use crate::value::ObjectHost;
 use crate::value::{NativeFunction, RegExpAccessor, RegExpStaticProperty};
+use crate::value::{ObjectHost, RealmRecord};
 use render_dom::Dom;
 
 impl JsRuntime {
@@ -179,16 +179,14 @@ impl JsRuntime {
             (false, Some(JsValue::Object(target))) => *target,
             _ => active,
         };
-        let prototype = match self.get_member(dom, new_target, "prototype")? {
-            JsValue::Object(prototype) => Some(prototype),
-            _ => match self.realm.get_property(active, "prototype") {
-                Some(JsValue::Object(prototype)) => Some(prototype),
-                _ => None,
-            },
-        };
+        let prototype = self.get_constructor_prototype(
+            dom,
+            new_target,
+            RealmRecord::regexp_intrinsic_prototype,
+        )?;
         // A custom newTarget prototype getter can return a fresh object that
         // only this frame holds. The conversions and allocation may now GC.
-        self.with_transient_roots(prototype.as_slice(), |runtime| {
+        self.with_transient_roots(&[prototype], |runtime| {
             let source = match source {
                 JsValue::Undefined => JsString::empty(),
                 value => runtime.to_string_coerced(dom, &value)?,
@@ -198,9 +196,7 @@ impl JsRuntime {
                 value => runtime.to_string_coerced(dom, &value)?.to_lossy(),
             };
             let object = runtime.construct_regex(&source, &flags_text)?;
-            if let Some(prototype) = prototype {
-                runtime.realm.set_prototype(object, Some(prototype));
-            }
+            runtime.realm.set_prototype(object, Some(prototype));
             // Only an instance that %RegExp% itself allocates has legacy features
             // (Annex B.2.4): a subclass's `new.target` clears the flag.
             if new_target != active
