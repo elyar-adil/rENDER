@@ -78,6 +78,8 @@ fn element_matches(dom: &Dom, node: NodeId, filter: &CollectionFilter) -> bool {
         return false;
     };
     match filter {
+        CollectionFilter::AllElements => true,
+        CollectionFilter::AllNamed(key) => all_name_matches(dom, node, key),
         CollectionFilter::TagName(name) => {
             if name == "*" {
                 return true;
@@ -161,7 +163,94 @@ const NAMED_ITEM_ELEMENTS: &[&str] = &[
     "a", "applet", "area", "embed", "form", "frame", "frameset", "iframe", "img", "object",
 ];
 
+/// The HTML §2.6.4.1 all-named elements differ from ordinary `HTMLCollection`.
+fn all_named_element(dom: &Dom, node: NodeId) -> bool {
+    matches!(dom.node(node).map(render_dom::Node::kind), Some(NodeKind::Element(element))
+        if element.namespace == Namespace::Html && matches!(element.local_name.as_str(),
+            "a" | "button" | "embed" | "form" | "frame" | "frameset" |
+            "iframe" | "img" | "input" | "map" | "meta" | "object" | "select" | "textarea"))
+}
+
+fn all_name_matches(dom: &Dom, node: NodeId, key: &str) -> bool {
+    !key.is_empty()
+        && (dom.attribute(node, "id").ok().flatten() == Some(key)
+            || (all_named_element(dom, node)
+                && dom.attribute(node, "name").ok().flatten() == Some(key)))
+}
+
 impl JsRuntime {
+    /// HTML §3.1.5: the stable, live, callable document.all collection.
+    pub(crate) fn document_all_native(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        let Some(ObjectHost::Document(document)) = self.realm.host_ref(receiver) else {
+            return Err(JsError::type_error("Illegal invocation"));
+        };
+        let document = *document;
+        self.ensure_heap_capacity(1)?;
+        Ok(JsValue::Object(self.realm.document_all_wrapper(document)))
+    }
+
+    fn require_all_collection(&self, receiver: ObjectId) -> Result<(), JsError> {
+        if receiver.is_html_dda() && self.realm.host_ref(receiver).is_some() {
+            Ok(())
+        } else {
+            Err(JsError::type_error(
+                "incompatible HTMLAllCollection receiver",
+            ))
+        }
+    }
+
+    pub(crate) fn all_collection_length(
+        &mut self,
+        dom: &Dom,
+        receiver: ObjectId,
+    ) -> Result<JsValue, JsError> {
+        self.require_all_collection(receiver)?;
+        self.collection_length_native(dom, receiver)
+    }
+
+    /// `HTMLAllCollection`.item and [[Call]] share the indexed-or-named
+    /// algorithm. The receiver of a call is deliberately ignored; the
+    /// intrinsic collection itself is passed as receiver here.
+    pub(crate) fn all_collection_item(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        self.require_all_collection(receiver)?;
+        let Some(value) = arguments.first() else {
+            return Ok(JsValue::Null);
+        };
+        if matches!(value, JsValue::Undefined) {
+            return Ok(JsValue::Null);
+        }
+        let key = self.to_string_value(dom, value)?.to_lossy();
+        if let Some(index) = crate::value::canonical_index(&key).filter(|index| *index != u32::MAX)
+        {
+            return Ok(self
+                .indexed_list_member(dom, receiver, index as usize)?
+                .unwrap_or(JsValue::Null));
+        }
+        Ok(self
+            .collection_named_lookup(dom, receiver, NamedRule::HtmlAllCollection, &key)?
+            .unwrap_or(JsValue::Null))
+    }
+
+    pub(crate) fn all_collection_named_item(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        self.require_all_collection(receiver)?;
+        let key = self
+            .to_string_value(dom, required_argument(arguments, 0, "namedItem")?)?
+            .to_lossy();
+        Ok(self
+            .collection_named_lookup(dom, receiver, NamedRule::HtmlAllCollection, &key)?
+            .unwrap_or(JsValue::Null))
+    }
+
     /// Recompute the members of a live collection if the DOM has changed since
     /// they were last computed. Returns `false` when `object` is not a live
     /// collection.
@@ -379,6 +468,7 @@ impl JsRuntime {
             CollectionFilter::ChildNodes
             | CollectionFilter::FormControlName(_)
             | CollectionFilter::StyleSheets => None,
+            CollectionFilter::AllElements => Some(NamedRule::HtmlAllCollection),
             CollectionFilter::FormControls if dom.is_form_element(*root) => {
                 Some(NamedRule::FormControls)
             }
@@ -416,6 +506,24 @@ impl JsRuntime {
                 Some(node) => self.wrap_node(dom, node).map(Some),
                 None => Ok(None),
             },
+            NamedRule::HtmlAllCollection => {
+                let named: Vec<NodeId> = members
+                    .into_iter()
+                    .filter(|node| all_name_matches(dom, *node, key))
+                    .collect();
+                match named.as_slice() {
+                    [] => Ok(None),
+                    [single] => self.wrap_node(dom, *single).map(Some),
+                    _ => {
+                        self.ensure_heap_capacity(1)?;
+                        Ok(Some(JsValue::Object(self.realm.live_collection_wrapper(
+                            root,
+                            CollectionFilter::AllNamed(key.to_owned()),
+                            "HTMLCollection",
+                        ))))
+                    }
+                }
+            }
             NamedRule::FormControls => {
                 let named: Vec<NodeId> = members
                     .into_iter()
@@ -453,6 +561,30 @@ impl JsRuntime {
         };
         match rule {
             NamedRule::FormControls => dom.form_control_names(root),
+            NamedRule::HtmlAllCollection => {
+                let members = self
+                    .collection_members_of(dom, object)
+                    .map(<[NodeId]>::to_vec)
+                    .unwrap_or_default();
+                let mut names = Vec::new();
+                for member in members {
+                    for attribute in ["id", "name"] {
+                        if attribute == "name" && !all_named_element(dom, member) {
+                            continue;
+                        }
+                        if let Some(name) = dom
+                            .attribute(member, attribute)
+                            .ok()
+                            .flatten()
+                            .filter(|name| !name.is_empty())
+                            && !names.iter().any(|current: &String| current == name)
+                        {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+                names
+            }
             NamedRule::HtmlCollection => {
                 let members = self
                     .collection_members_of(dom, object)
@@ -471,6 +603,8 @@ pub(crate) enum NamedRule {
     /// An `HTMLCollection`: the ids of its members, and the `name` of each member
     /// that is a named element, yielding the first member with that name.
     HtmlCollection,
+    /// `HTMLAllCollection` returns either an element or a live subcollection.
+    HtmlAllCollection,
     /// `HTMLFormControlsCollection`: the `id` and `name` of each listed element.
     FormControls,
 }

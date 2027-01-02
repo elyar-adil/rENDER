@@ -931,6 +931,10 @@ impl JsRuntime {
             ),
             NativeFunction::ClassListReplace
             | NativeFunction::CollectionItem
+            | NativeFunction::AllCollectionItem
+            | NativeFunction::AllCollectionNamedItem
+            | NativeFunction::AllCollectionLength
+            | NativeFunction::DocumentAll
             | NativeFunction::CollectionNamedItem
             | NativeFunction::CollectionLength
             | NativeFunction::CharacterDataSubstringData

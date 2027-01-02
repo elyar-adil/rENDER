@@ -49,6 +49,20 @@ impl ObjectId {
     #[cfg(not(target_pointer_width = "64"))]
     const STRIDE: usize = 1 << 24;
 
+    // Reserve a generation bit for the host-only [[IsHTMLDDA]] brand.
+    // This keeps the very hot ToBoolean path allocation- and heap-lookup-free
+    // without increasing the size of JsValue. The arena authenticates the
+    // complete identity, including this bit, and clears it when recycling.
+    const HTML_DDA: usize = 1 << (usize::BITS - 1);
+
+    pub(crate) const fn is_html_dda(self) -> bool {
+        self.0 & Self::HTML_DDA != 0
+    }
+
+    const fn with_html_dda(self, brand: bool) -> Self {
+        Self((self.0 & !Self::HTML_DDA) | if brand { Self::HTML_DDA } else { 0 })
+    }
+
     const fn slot(self) -> usize {
         self.0 % Self::STRIDE
     }
@@ -1160,6 +1174,10 @@ pub(crate) enum NativeFunction {
     /// `NodeList.prototype` and `HTMLCollection.prototype` members (`WebIDL` §3.9).
     CollectionItem,
     CollectionNamedItem,
+    AllCollectionLength,
+    AllCollectionItem,
+    AllCollectionNamedItem,
+    DocumentAll,
     CollectionLength,
     /// The `form` accessors of form-associated elements and the form collections
     /// (HTML §3.1.5, §4.10.2, §4.10.3, §4.10.4): `HTMLFormElement.prototype.elements`
@@ -2923,6 +2941,10 @@ pub(crate) enum CollectionFilter {
     /// a window or a document give them (HTML §7.4.4, §3.1.5). The root is the
     /// document itself.
     NamedItem(String),
+    /// HTML §2.6.4.1: the callable, host-branded document.all collection.
+    AllElements,
+    /// Its ordinary `HTMLCollection` result for a name matching multiple nodes.
+    AllNamed(String),
     /// The `form` elements of a document, in tree order, as `document.forms`
     /// gives them (HTML §3.1.5). The root is the document.
     Forms,
@@ -3502,6 +3524,10 @@ impl ObjectHost {
         matches!(
             self,
             Self::NativeFunction(_)
+                | Self::LiveCollection {
+                    filter: CollectionFilter::AllElements,
+                    ..
+                }
                 | Self::BoundFunction { .. }
                 | Self::BoundCallable { .. }
                 | Self::UserFunction(_)
@@ -4087,6 +4113,7 @@ pub struct RealmRecord {
     form_controls_wrappers: BTreeMap<NodeId, ObjectId>,
     /// The `forms` collection of each document: one object per document (HTML §3.1.5).
     document_forms_wrappers: BTreeMap<NodeId, ObjectId>,
+    document_all_wrappers: BTreeMap<NodeId, ObjectId>,
 }
 
 /// The objects that the browser host's globals contribute to a realm's record.
@@ -4141,14 +4168,23 @@ impl ObjectArena {
     }
 
     fn allocate(&mut self, object: JsObject) -> ObjectId {
-        if let Some(id) = self.free.pop() {
+        let html_dda = matches!(
+            object.host,
+            ObjectHost::LiveCollection {
+                filter: CollectionFilter::AllElements,
+                ..
+            }
+        );
+        if let Some(free_id) = self.free.pop() {
+            let id = free_id.with_html_dda(html_dda);
             let slot = id.slot();
             self.identities[slot] = id;
             self.slots[slot] = object;
             id
         } else {
-            let id = ObjectId(self.slots.len());
-            assert!(id.0 < ObjectId::STRIDE - 1);
+            let base = ObjectId(self.slots.len());
+            assert!(base.0 < ObjectId::STRIDE - 1);
+            let id = base.with_html_dda(html_dda);
             self.slots.push(object);
             self.identities.push(id);
             id
@@ -4208,7 +4244,9 @@ impl ObjectArena {
             self.slots[slot] = JsObject::default();
             self.identities[slot] = Self::VACANT;
             // Never wrap a generation, even on targets with a smaller usize.
-            if let Some(next) = id.0.checked_add(ObjectId::STRIDE) {
+            if let Some(next) = id.with_html_dda(false).0.checked_add(ObjectId::STRIDE)
+                && next < ObjectId::HTML_DDA
+            {
                 self.free.push(ObjectId(next));
             } else {
                 self.retired += 1;
@@ -4855,6 +4893,7 @@ impl Realm {
             child_collection_wrappers: BTreeMap::new(),
             form_controls_wrappers: BTreeMap::new(),
             document_forms_wrappers: BTreeMap::new(),
+            document_all_wrappers: BTreeMap::new(),
             temporal_prototypes: BTreeMap::new(),
             intl_prototypes: BTreeMap::new(),
             intl_legacy_constructors: BTreeMap::new(),
@@ -5171,6 +5210,14 @@ impl Realm {
             document_prototype,
             "forms",
             NativeFunction::DocumentForms,
+            None,
+        );
+        Self::install_attribute(
+            objects,
+            function_prototype,
+            document_prototype,
+            "all",
+            NativeFunction::DocumentAll,
             None,
         );
         // `document.currentScript` (HTML §4.12.4.1): the script element whose
@@ -6645,6 +6692,13 @@ impl Realm {
                 ][..],
             ),
             (
+                "HTMLAllCollection",
+                &[
+                    ("item", NativeFunction::AllCollectionItem),
+                    ("namedItem", NativeFunction::AllCollectionNamedItem),
+                ][..],
+            ),
+            (
                 "DOMTokenList",
                 &[
                     ("add", NativeFunction::ClassListAdd),
@@ -6834,6 +6888,7 @@ impl Realm {
         for name in [
             "NodeList",
             "HTMLCollection",
+            "HTMLAllCollection",
             "DOMTokenList",
             "StyleSheetList",
             "CSSRuleList",
@@ -6842,7 +6897,11 @@ impl Realm {
             let getter = ObjectId(objects.len());
             objects.push(JsObject {
                 prototype: Some(function_prototype),
-                host: ObjectHost::NativeFunction(NativeFunction::CollectionLength),
+                host: ObjectHost::NativeFunction(if name == "HTMLAllCollection" {
+                    NativeFunction::AllCollectionLength
+                } else {
+                    NativeFunction::CollectionLength
+                }),
                 ..JsObject::default()
             });
             objects[proto.0].properties.insert(
@@ -14190,7 +14249,8 @@ impl RealmRecord {
                 + self.child_node_list_wrappers.len()
                 + self.child_collection_wrappers.len()
                 + self.form_controls_wrappers.len()
-                + self.document_forms_wrappers.len(),
+                + self.document_forms_wrappers.len()
+                + self.document_all_wrappers.len(),
         );
         roots.push(self.global);
         roots.extend(self.template_objects.values().map(|(_, object)| *object));
@@ -14275,6 +14335,7 @@ impl RealmRecord {
         roots.extend(self.child_collection_wrappers.values().copied());
         roots.extend(self.form_controls_wrappers.values().copied());
         roots.extend(self.document_forms_wrappers.values().copied());
+        roots.extend(self.document_all_wrappers.values().copied());
         roots
     }
 }
@@ -15393,6 +15454,20 @@ impl Realm {
         let wrapper =
             self.live_collection_wrapper(document, CollectionFilter::Forms, "HTMLCollection");
         self.document_forms_wrappers.insert(document, wrapper);
+        wrapper
+    }
+
+    /// The same live `HTMLAllCollection` for repeated document.all reads.
+    pub(crate) fn document_all_wrapper(&mut self, document: NodeId) -> ObjectId {
+        if let Some(wrapper) = self.document_all_wrappers.get(&document) {
+            return *wrapper;
+        }
+        let wrapper = self.live_collection_wrapper(
+            document,
+            CollectionFilter::AllElements,
+            "HTMLAllCollection",
+        );
+        self.document_all_wrappers.insert(document, wrapper);
         wrapper
     }
 

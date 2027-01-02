@@ -245,6 +245,12 @@ impl JsRuntime {
                 )))
             }
             NativeFunction::CollectionItem => self.collection_item(dom, receiver, arguments),
+            NativeFunction::AllCollectionItem => self.all_collection_item(dom, receiver, arguments),
+            NativeFunction::AllCollectionNamedItem => {
+                self.all_collection_named_item(dom, receiver, arguments)
+            }
+            NativeFunction::AllCollectionLength => self.all_collection_length(dom, receiver),
+            NativeFunction::DocumentAll => self.document_all_native(receiver),
             NativeFunction::CollectionLength => self.collection_length_native(dom, receiver),
             NativeFunction::CollectionNamedItem => {
                 self.collection_named_item(dom, receiver, arguments)

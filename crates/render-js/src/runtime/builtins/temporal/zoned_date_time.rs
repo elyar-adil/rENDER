@@ -1187,7 +1187,7 @@ impl JsRuntime {
                 let nanos = if matches!(first, JsValue::Undefined) {
                     zdt.zone.start_of_day(local.date)
                 } else {
-                    let time = self.to_temporal_plain_time(dom, &first, None)?;
+                    let time = self.to_temporal_plain_time(dom, &first, &JsValue::Undefined)?;
                     zdt.zone.resolve(
                         IsoDateTime {
                             date: local.date,

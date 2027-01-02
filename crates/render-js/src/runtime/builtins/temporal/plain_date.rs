@@ -671,7 +671,7 @@ impl JsRuntime {
                 let nanos = if matches!(time, JsValue::Undefined) {
                     zone.start_of_day(date)
                 } else {
-                    let time = self.to_temporal_plain_time(dom, &time, None)?;
+                    let time = self.to_temporal_plain_time(dom, &time, &JsValue::Undefined)?;
                     zone.resolve(
                         IsoDateTime { date, time },
                         super::time_zone::Disambiguation::Compatible,
@@ -685,7 +685,7 @@ impl JsRuntime {
                 let time = if matches!(first, JsValue::Undefined) {
                     MIDNIGHT
                 } else {
-                    self.to_temporal_plain_time(dom, &first, None)?
+                    self.to_temporal_plain_time(dom, &first, &JsValue::Undefined)?
                 };
                 self.calendar_date_time_value(calendar::CalendarDateTime {
                     date: date.iso,

@@ -1613,6 +1613,9 @@ fn install_test262_host(
     let Some(JsValue::Object(host)) = runtime.realm().global("$262") else {
         return Err("the $262 host object is not defined".to_owned());
     };
+    runtime
+        .define_html_dda_host(dom, host, "IsHTMLDDA")
+        .map_err(|error| error.message().to_owned())?;
     runtime.define_host_function(host, "detachArrayBuffer", detach_array_buffer_host);
     runtime.define_host_function(host, "createRealm", create_realm_host);
     runtime.define_host_function(host, "evalScript", eval_script_host);

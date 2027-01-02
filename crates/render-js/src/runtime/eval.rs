@@ -5177,6 +5177,7 @@ impl JsRuntime {
             UnaryOp::Typeof => Ok(JsValue::String(
                 (match value {
                     JsValue::Undefined => "undefined",
+                    JsValue::Object(object) if object.is_html_dda() => "undefined",
                     JsValue::Object(object) if Self::is_callable_object(*object, &self.realm) => {
                         "function"
                     }
@@ -5408,7 +5409,7 @@ impl JsRuntime {
     /// ECMA-262 7.2.14 `IsLooselyEqual`. An object compared with a string, number,
     /// boolean, bigint or symbol is converted with `ToPrimitive` (default hint), so
     /// `valueOf` and `toString` take part. An object is never loosely equal to
-    /// `null` or `undefined`.
+    /// `null` or `undefined`, except the host-only Annex B `[[IsHTMLDDA]]` slot.
     pub(super) fn loose_equal(
         &mut self,
         dom: &mut Dom,
@@ -5417,8 +5418,10 @@ impl JsRuntime {
     ) -> Result<bool, JsError> {
         match (left, right) {
             (JsValue::Object(_), JsValue::Object(_)) => abstract_equal(left, right),
-            (JsValue::Object(_), JsValue::Null | JsValue::Undefined)
-            | (JsValue::Null | JsValue::Undefined, JsValue::Object(_)) => Ok(false),
+            (JsValue::Object(object), JsValue::Null | JsValue::Undefined)
+            | (JsValue::Null | JsValue::Undefined, JsValue::Object(object)) => {
+                Ok(object.is_html_dda())
+            }
             (JsValue::Object(_), _) => {
                 let primitive =
                     self.to_primitive_with_hint(dom, left.clone(), PrimitiveHint::Default)?;
@@ -8746,6 +8749,8 @@ impl JsRuntime {
             } else {
                 self.call_user(dom, callee, index, arguments, receiver, create_arguments)
             }
+        } else if callee.is_html_dda() {
+            self.all_collection_item(dom, callee, arguments)
         } else {
             match self.realm.host(callee) {
                 Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),

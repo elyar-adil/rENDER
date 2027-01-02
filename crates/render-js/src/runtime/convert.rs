@@ -32,7 +32,7 @@ impl JsValue {
             Self::BigInt(value) => !value.is_zero(),
             Self::String(value) => !value.is_empty(),
             Self::Symbol(_) => true,
-            Self::Object(_) => true,
+            Self::Object(object) => !object.is_html_dda(),
         }
     }
 }

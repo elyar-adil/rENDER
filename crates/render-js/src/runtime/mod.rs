@@ -2154,6 +2154,36 @@ impl JsRuntime {
             .set_property(target, name.to_owned(), JsValue::Object(function));
     }
 
+    /// Install a host's actual `HTMLAllCollection` as a named property. This is
+    /// also the optional Test262 host capability defined by INTERPRETING.md:
+    /// a real callable `[[IsHTMLDDA]]` object, not a replacement for undefined.
+    ///
+    /// # Errors
+    /// Returns an error when heap allocation or the host property definition fails.
+    pub fn define_html_dda_host(
+        &mut self,
+        dom: &Dom,
+        target: ObjectId,
+        name: &str,
+    ) -> Result<(), JsError> {
+        self.ensure_heap_capacity(1)?;
+        let collection = self.realm.live_collection_wrapper(
+            dom.document(),
+            crate::value::CollectionFilter::AllElements,
+            "HTMLAllCollection",
+        );
+        if self
+            .realm
+            .set_property(target, name.to_owned(), JsValue::Object(collection))
+        {
+            Ok(())
+        } else {
+            Err(JsError::type_error(
+                "cannot define host HTMLAllCollection property",
+            ))
+        }
+    }
+
     /// Runs one self-hosted built-ins script in the current realm, with its own
     /// execution budget. The caller's scopes are kept aside while it runs.
     fn run_self_hosted(&mut self, dom: &mut Dom, source: &str) -> Result<(), JsError> {

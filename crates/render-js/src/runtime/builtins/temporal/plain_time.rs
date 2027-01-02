@@ -97,24 +97,25 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         item: &JsValue,
-        options: Option<ObjectId>,
+        raw_options: &JsValue,
     ) -> Result<IsoTime, JsError> {
         match item {
             JsValue::Object(object) => {
-                if let Some(value) = self.temporal_host(*object) {
-                    let time = match value {
-                        TemporalValue::PlainTime(time) => time,
-                        TemporalValue::PlainDateTime(datetime) => datetime.time,
-                        TemporalValue::ZonedDateTime(zoned) => {
-                            zoned
-                                .local()
-                                .ok_or_else(|| self.range_error("invalid zoned date-time"))?
-                                .time
-                        }
-                        _ => {
-                            return Err(JsError::type_error("expected a Temporal time-like value"));
-                        }
-                    };
+                // ToTemporalTime reads intrinsic time slots before options;
+                // every other object follows the actual property-bag protocol.
+                let branded_time = match self.temporal_host(*object) {
+                    Some(TemporalValue::PlainTime(time)) => Some(time),
+                    Some(TemporalValue::PlainDateTime(datetime)) => Some(datetime.time),
+                    Some(TemporalValue::ZonedDateTime(zoned)) => Some(
+                        zoned
+                            .local()
+                            .ok_or_else(|| self.range_error("invalid zoned date-time"))?
+                            .time,
+                    ),
+                    _ => None,
+                };
+                if let Some(time) = branded_time {
+                    let options = Self::options_object(raw_options)?;
                     self.overflow_option(dom, options)?;
                     return Ok(time);
                 }
@@ -124,6 +125,7 @@ impl JsRuntime {
                         "a time-like object needs at least one time field",
                     ));
                 }
+                let options = Self::options_object(raw_options)?;
                 let constrain = self.overflow_option(dom, options)?;
                 let fields = values
                     .map(|value| value.unwrap_or(0.0))
@@ -134,7 +136,6 @@ impl JsRuntime {
                 self.regulate_time_fields(fields, constrain)
             }
             JsValue::String(text) => {
-                let constrain = self.overflow_option(dom, options)?;
                 let Some(parsed) = super::parse::parse_time_string(&(text).to_lossy()) else {
                     return Err(self.range_error("invalid ISO time string"));
                 };
@@ -144,7 +145,11 @@ impl JsRuntime {
                 let Some(time) = parsed.time else {
                     return Err(self.range_error("invalid ISO time string"));
                 };
-                self.regulate_time_fields(fields_of(time), constrain)
+                // ISO parsing, including rejecting an appended zone, is
+                // observably earlier than reading any options.
+                let options = Self::options_object(raw_options)?;
+                self.overflow_option(dom, options)?;
+                Ok(time)
             }
             _ => Err(JsError::type_error(
                 "expected a Temporal.PlainTime, an object or an ISO string",
@@ -189,6 +194,7 @@ impl JsRuntime {
         let JsValue::Object(object) = argument(arguments, 0) else {
             return Err(JsError::type_error("with() requires an object"));
         };
+        self.require_partial_temporal_object(dom, object)?;
         let values = self.read_time_bag(dom, object)?;
         if values.iter().all(Option::is_none) {
             return Err(JsError::type_error(
@@ -231,7 +237,7 @@ impl JsRuntime {
         since: bool,
     ) -> Result<JsValue, JsError> {
         let from = self.time_of(receiver)?;
-        let to = self.to_temporal_plain_time(dom, &argument(arguments, 0), None)?;
+        let to = self.to_temporal_plain_time(dom, &argument(arguments, 0), &JsValue::Undefined)?;
         let options = Self::options_object(&argument(arguments, 1))?;
         let settings = self.difference_settings(
             dom,
@@ -278,8 +284,8 @@ impl JsRuntime {
                 return Err(JsError::type_error("round requires an options argument"));
             }
             JsValue::String(text) => match Unit::parse(&(text).to_lossy()) {
-                Some(unit) => (1, RoundingMode::HalfExpand, Some(unit)),
-                None => return Err(self.range_error("invalid smallestUnit")),
+                Some(unit) if unit.is_time() => (1, RoundingMode::HalfExpand, Some(unit)),
+                _ => return Err(self.range_error("invalid smallestUnit")),
             },
             other => {
                 let options = Self::options_object(other)?;
@@ -337,13 +343,13 @@ impl JsRuntime {
         let first = argument(arguments, 0);
         match method {
             TemporalMethod::From => {
-                let options = Self::options_object(&argument(arguments, 1))?;
-                let time = self.to_temporal_plain_time(dom, &first, options)?;
+                let time = self.to_temporal_plain_time(dom, &first, &argument(arguments, 1))?;
                 self.plain_time_value(time)
             }
             TemporalMethod::Compare => {
-                let one = self.to_temporal_plain_time(dom, &first, None)?;
-                let two = self.to_temporal_plain_time(dom, &argument(arguments, 1), None)?;
+                let one = self.to_temporal_plain_time(dom, &first, &JsValue::Undefined)?;
+                let two =
+                    self.to_temporal_plain_time(dom, &argument(arguments, 1), &JsValue::Undefined)?;
                 Ok(JsValue::Number(
                     match time_nanos(one).cmp(&time_nanos(two)) {
                         std::cmp::Ordering::Less => -1.0,
@@ -362,7 +368,7 @@ impl JsRuntime {
             TemporalMethod::Round => self.time_round(dom, receiver, arguments),
             TemporalMethod::Equals => {
                 let time = self.time_of(receiver)?;
-                let other = self.to_temporal_plain_time(dom, &first, None)?;
+                let other = self.to_temporal_plain_time(dom, &first, &JsValue::Undefined)?;
                 Ok(JsValue::Boolean(time == other))
             }
             TemporalMethod::ToString => {

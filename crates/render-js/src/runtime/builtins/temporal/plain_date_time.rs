@@ -667,7 +667,7 @@ impl JsRuntime {
                 let time = if matches!(first, JsValue::Undefined) {
                     super::iso::MIDNIGHT
                 } else {
-                    self.to_temporal_plain_time(dom, &first, None)?
+                    self.to_temporal_plain_time(dom, &first, &JsValue::Undefined)?
                 };
                 self.calendar_date_time_value(CalendarDateTime { time, ..datetime })
             }

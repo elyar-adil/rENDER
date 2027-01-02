@@ -1288,3 +1288,39 @@ fn parent_node_single_argument_does_not_detach_before_hierarchy_validation() {
         "HierarchyRequestError|true|true|HierarchyRequestError|true|true"
     );
 }
+
+#[test]
+fn document_all_is_a_genuine_live_callable_html_dda_object() {
+    assert_eq!(
+        eval(
+            r"
+            var all = document.all, copy = new Proxy(all, {});
+            var results=[typeof all, Boolean(all), all == undefined, null == all,
+                all === undefined, all === null, Object.is(all,undefined),
+                (all ?? 42) === all, (all || 42) === 42, all() === null,
+                all('') === null, all('one') === $('one'), all.item('one') === $('one'),
+                all[0] === document.documentElement, all(0) === all[0],
+                all.namedItem('one') === $('one'), document.all === all,
+                all instanceof HTMLAllCollection, all instanceof HTMLCollection,
+                typeof all.call, typeof copy, Boolean(copy), copy == null];
+            var count = all.length;
+            var input = document.createElement('input'); input.name='shared';
+            document.body.appendChild(input);
+            var input2 = document.createElement('input'); input2.name='shared';
+            document.body.appendChild(input2);
+            var matches = all.namedItem('shared');
+            results.push(all.length === count+2, matches instanceof HTMLCollection,
+                matches.length === 2, matches[0] === input, all.shared.length === 2);
+            document.body.removeChild(input);
+            results.push(matches.length === 1, all('shared') === input2);
+            var mark=0;
+            Object.defineProperty(all, 'prototype', {get:function(){mark++;return null}});
+            try { new all(); } catch(e) {results.push(e.name)}
+            try { class C extends all {} } catch(e) {results.push(e.name)}
+            results.push(mark);
+            results.join('|')
+        "
+        ),
+        "undefined|false|true|true|false|false|false|true|true|true|true|true|true|true|true|true|true|true|false|undefined|function|true|false|true|true|true|true|true|true|true|TypeError|TypeError|0"
+    );
+}

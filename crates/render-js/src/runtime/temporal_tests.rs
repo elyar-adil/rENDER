@@ -1013,3 +1013,23 @@ fn instant_and_plain_time_locale_methods_use_intrinsic_options() {
         "1970|30"
     );
 }
+
+#[test]
+fn plain_time_conversion_has_real_observable_field_and_option_order() {
+    assert_eq!(
+        ok(r"
+        var events=[];
+        var bad = {get overflow(){events.push('overflow'); return 'constrain'}};
+        try { Temporal.PlainTime.from('24:60',bad); } catch(e) {events.push(e.name)}
+        var fields={get hour(){events.push('hour');return 12}};
+        try { Temporal.PlainTime.from(fields,null); } catch(e){events.push(e.name)}
+        var t=new Temporal.PlainTime(5,4);
+        var partial={get calendar(){events.push('calendar')},get timeZone(){events.push('zone')},get minute(){events.push('minute');return 8}};
+        events.push(t.with(partial,bad).toString());
+        try{t.with(new Temporal.PlainDateTime(2020,1,1));}catch(e){events.push(e.name)}
+        try{t.round('day');}catch(e){events.push(e.name)}
+        events.join('|')
+    "),
+        "RangeError|hour|TypeError|calendar|zone|minute|overflow|05:08:00|TypeError|RangeError"
+    );
+}

@@ -4721,3 +4721,34 @@ fn object_native_receivers_prototypes_and_entries_follow_observable_order() {
         "key,true,true,true,true,get-proto,true,true,true,true,true,boolean,boolean,true,1,true,true,true,true,true,true,true,true"
     );
 }
+
+#[test]
+fn class_field_initializer_and_arrows_have_their_own_undefined_new_target() {
+    assert_eq!(
+        ok(r"
+            let values=[];
+            class Base {
+                a = new.target;
+                b = eval('new.target');
+                c = () => new.target;
+                d = eval('() => new.target');
+                constructor() {
+                    values.push(new.target === Derived);
+                    class Inner {
+                        static x = new.target;
+                        static y = () => new.target;
+                        static { values.push(new.target === undefined); }
+                    }
+                    values.push(Inner.x === undefined, Inner.y() === undefined);
+                }
+            }
+            class Derived extends Base {}
+            let d=new Derived();
+            values.push(d.a===undefined,d.b===undefined,d.c()===undefined,d.d()===undefined);
+            function Outer(){ return d.c() === undefined; }
+            values.push(Outer());
+            values.join('|')
+        "),
+        "true|true|true|true|true|true|true|true|true"
+    );
+}

@@ -514,7 +514,12 @@ impl JsRuntime {
             },
             strict: true,
         });
+        // Class static initialization runs in its own function-like context.
+        // Its new.target is undefined even when the entire class is being
+        // evaluated inside another constructor.
+        self.new_target_stack.push(JsValue::Undefined);
         let result = self.define_static_elements(dom, constructor, elements, &resolved_keys);
+        self.new_target_stack.pop();
         self.class_frames.pop();
         result?;
 
@@ -754,6 +759,12 @@ impl JsRuntime {
             },
             strict: true,
         });
+        // InitializeInstanceElements invokes field initializer functions,
+        // rather than evaluating expressions in the constructor's function
+        // environment. Their new.target is undefined; direct eval and arrows
+        // must observe/capture it, while the actual constructor retains its
+        // own target after initialization.
+        self.new_target_stack.push(JsValue::Undefined);
         let result = self.with_this(JsValue::Object(instance), |runtime| {
             for field in &class.fields {
                 let value = match &field.initializer {
@@ -791,6 +802,7 @@ impl JsRuntime {
         });
         // The frame and environment are restored on failure too, so an
         // initializer that throws leaves the caller's context intact.
+        self.new_target_stack.pop();
         self.class_frames.pop();
         self.environment = self.suspended_environments.pop().unwrap_or_default();
         result

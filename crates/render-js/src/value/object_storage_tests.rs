@@ -296,3 +296,41 @@ fn retained_value_storage() {
     );
     std::hint::black_box((values, realm));
 }
+
+#[test]
+fn html_dda_brand_does_not_leak_through_recycled_object_generations() {
+    use super::{CollectionFilter, ObjectArena, ObjectHost};
+    let mut arena = ObjectArena::default();
+    let dom = Dom::new();
+    let branded = arena.allocate(JsObject {
+        host: ObjectHost::LiveCollection {
+            root: dom.document(),
+            filter: CollectionFilter::AllElements,
+            memo: None,
+        },
+        ..JsObject::default()
+    });
+    assert!(branded.is_html_dda());
+    assert!(arena.get(branded.0).is_some());
+    assert_eq!(arena.sweep(&[false], |_| {}, |_| {}), 1);
+    let ordinary = arena.allocate(JsObject::default());
+    assert_eq!(branded.slot(), ordinary.slot());
+    assert!(!ordinary.is_html_dda());
+    assert_ne!(branded, ordinary);
+    assert!(arena.get(branded.0).is_none());
+    assert!(arena.get(ordinary.0).is_some());
+    assert_eq!(arena.sweep(&[false], |_| {}, |_| {}), 1);
+    let branded_again = arena.allocate(JsObject {
+        host: ObjectHost::LiveCollection {
+            root: dom.document(),
+            filter: CollectionFilter::AllElements,
+            memo: None,
+        },
+        ..JsObject::default()
+    });
+    assert_eq!(branded_again.slot(), ordinary.slot());
+    assert!(branded_again.is_html_dda());
+    assert_ne!(branded_again, ordinary);
+    assert_ne!(branded_again, branded);
+    assert!(arena.get(branded_again.0).is_some());
+}

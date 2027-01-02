@@ -51,6 +51,38 @@ impl JsRuntime {
         }
     }
 
+    /// `IsPartialTemporalObject`: initialized calendar/time objects cannot serve
+    /// as partial `with()` bags, and `calendar`/`timeZone` checks precede any fields.
+    pub(super) fn require_partial_temporal_object(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+    ) -> Result<(), JsError> {
+        if matches!(
+            self.temporal_host(object),
+            Some(
+                TemporalValue::PlainDate(_)
+                    | TemporalValue::PlainDateTime(_)
+                    | TemporalValue::PlainMonthDay(_)
+                    | TemporalValue::PlainTime(_)
+                    | TemporalValue::PlainYearMonth(_)
+                    | TemporalValue::ZonedDateTime(_)
+            )
+        ) {
+            return Err(JsError::type_error(
+                "with() requires a partial, uninitialized Temporal-like object",
+            ));
+        }
+        for key in ["calendar", "timeZone"] {
+            if !matches!(self.get_member(dom, object, key)?, JsValue::Undefined) {
+                return Err(JsError::type_error(
+                    "with() rejects calendar and timeZone properties",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// `GetOptionsObject`: `undefined` is an empty bag, an object is read,
     /// and anything else is a `TypeError`.
     pub(super) fn options_object(value: &JsValue) -> Result<Option<ObjectId>, JsError> {
