@@ -1,0 +1,84 @@
+name: Recover missing official WPT audit shards (same executable)
+on:
+  push:
+    branches: [validation/wpt-recover-missing-jan2]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        shard: [27, 40, 43, 56, 59]
+    env:
+      ENGINE_COMMIT: d4c74cf20a88c3ea8da4db43058b977540dab9cc
+      WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d4c74cf20a88c3ea8da4db43058b977540dab9cc
+          persist-credentials: false
+      - name: Recover the original executable, not a recompiled substitute
+        uses: actions/download-artifact@v4
+        with:
+          name: wpt-audit-adapters
+          path: audit
+          run-id: 53106597071
+          github-token: ${{ github.token }}
+      - name: Check exact original source, plan and both executables
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ENGINE_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = 2e0caddbf22744635fe90b1cb78d2df33e2d5e6f
+          printf '%s\n' \
+            'a7de760ef9a34f795c9f24056cc709662b3569196276909fd6e38a71ed76e308  audit/plan.jsonl' \
+            '0a27ce18f7c05255bf77b4b143409881c1a6024d75b3826910b150464ae9a857  audit/wpt-browser-reftest' \
+            'e8693a08cd12556529ef93e9e1a3aaeb368723ced3aa2090e4d638f9a12cd77a  audit/wpt-manifest-case' | sha256sum -c -
+          chmod +x audit/wpt-browser-reftest audit/wpt-manifest-case
+          sudo apt-get update
+          sudo apt-get install -y libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+      - uses: actions/cache@v4
+        with:
+          path: wpt-checkout
+          key: wpt-full-c7fdee80f3f17b4e9813964916afdfd57ace863f
+      - name: Verified pinned WPT checkout
+        run: |
+          set -euo pipefail
+          if [ ! -d wpt-checkout/.git ]; then
+            git init wpt-checkout
+            git -C wpt-checkout remote add origin https://github.com/web-platform-tests/wpt.git
+            git -C wpt-checkout fetch --depth=1 origin "$WPT_REVISION"
+            git -C wpt-checkout checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C wpt-checkout rev-parse HEAD)" = "$WPT_REVISION"
+          git -C wpt-checkout diff --quiet HEAD --
+          printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
+      - name: Execute only the missing original disjoint shard
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "evidence/shard-$SHARD.jsonl" --commit "$ENGINE_COMMIT" --shards 64 --shard "$SHARD" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
+          python3 - "$SHARD" <<'PY'
+          import importlib.util, json, os, pathlib, sys
+          spec=importlib.util.spec_from_file_location('audit', 'tools/wpt/full-audit.py')
+          sys.path.insert(0,'tools/wpt')
+          audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
+          plan=list(audit.read_rows(pathlib.Path('audit/plan.jsonl')))
+          shard=int(sys.argv[1]); expected={r['id']:r for r in audit.select_rows(plan,[],64,shard)}
+          actual=audit.validate_records(expected,[pathlib.Path(f'evidence/shard-{shard}.jsonl')],os.environ['ENGINE_COMMIT'])
+          assert actual.keys()==expected.keys(), 'all original IDs in this shard must have actual evidence'
+          pathlib.Path(f'evidence/shard-{shard}-identity.json').write_text(json.dumps({'engine':os.environ['ENGINE_COMMIT'],'wpt_revision':os.environ['WPT_REVISION'],'shard':shard,'count':len(actual),'denominator':len(plan)},indent=2)+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-original-wpt-shard-${{ matrix.shard }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
