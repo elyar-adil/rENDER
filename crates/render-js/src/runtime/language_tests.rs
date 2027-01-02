@@ -3357,6 +3357,22 @@ fn set_trap_false_is_reported_by_reflect_and_ignored_by_assignment() {
 }
 
 #[test]
+fn proxy_assignment_preserves_receiver_and_strict_refusals() {
+    assert_eq!(
+        ok(&with_thrown_helper(
+            "var key=Symbol('k'), calls=[]; var handler={set(t,k,v,r){calls.push(this===handler&&r===child&&(k===key||k==='x'));return false;}}; var p=new Proxy({},handler), child=Object.create(p); child.x=1; child[key]=2; var strictString=thrown(function(){'use strict';child.x=3;}); var strictSymbol=thrown(function(){'use strict';child[key]=4;}); var own=Object.create(p); Object.defineProperty(own,'x',{value:7,writable:true}); own.x=9; var direct=thrown(function(){'use strict';p.x=3;}); var directSymbol=thrown(function(){'use strict';p[key]=4;}); [calls.join(','),strictString,strictSymbol,own.x,direct,directSymbol,Object.hasOwn(child,'x')].join('|')"
+        )),
+        "true,true,true,true,false,false|TypeError|TypeError|9|TypeError|TypeError|false"
+    );
+    assert_eq!(
+        ok(&with_thrown_helper(
+            "var seen; var target={set value(v){seen=this;},get readonly(){return 1;}}; var p=new Proxy(new Proxy(target,{}),{}), child=Object.create(p); child.value=3; var first=seen===child; p.value=4; var second=seen===p; var refusal=thrown(function(){'use strict';p.readonly=2;}); [first,second,refusal,Reflect.set(p,'readonly',2)].join(',')"
+        )),
+        "true,true,TypeError,false"
+    );
+}
+
+#[test]
 fn get_trap_must_agree_with_a_non_writable_non_configurable_property() {
     assert_eq!(
         ok(&with_thrown_helper(
