@@ -1535,6 +1535,17 @@ impl Page {
         self.runtime.take_pending_fetch_requests()
     }
 
+    /// Discover connected frames before deciding whether the parent load
+    /// event is ready, and admit any new internal frame timers to the page.
+    #[must_use]
+    pub fn prepare_connected_frames(&mut self) -> bool {
+        let waiting = self
+            .runtime
+            .prepare_connected_frames(self.document.dom_mut());
+        self.schedule_runtime_timers();
+        waiting
+    }
+
     /// Whether the runtime still holds undrained `fetch()`/XHR requests.
     #[must_use]
     pub fn pending_fetch_queue_empty(&self) -> bool {
@@ -1554,12 +1565,26 @@ impl Page {
         self.runtime.pending_module_load_queue_empty()
     }
 
+    /// Recheck that an asynchronous module graph is still permitted by its
+    /// original browsing context, before handing off a new fetch round.
+    pub fn pending_module_load_allowed(&mut self, id: u64) -> bool {
+        self.runtime
+            .pending_module_load_allowed(self.document.dom_mut(), id)
+    }
+
+    /// Return true when this exact active child's graph is already loading
+    /// or has a real prior result. The embedding need not fetch it again.
+    pub fn reuse_child_module_graph(&mut self, id: u64, exact_url: &str) -> bool {
+        self.runtime
+            .reuse_child_module_graph(self.document.dom_mut(), id, exact_url)
+    }
+
     /// Declare a fetched dynamic-import graph and settle its promise.
     ///
     /// # Errors
     ///
-    /// Propagates module declaration errors; link/evaluation failures reject
-    /// the import promise instead.
+    /// Graph declaration, link and evaluation failures reject the import
+    /// promise in its initiating realm.
     pub fn resolve_dynamic_import(
         &mut self,
         id: u64,
@@ -1573,6 +1598,11 @@ impl Page {
     /// Reject a dynamic import whose fetch or resolution failed.
     pub fn reject_dynamic_import(&mut self, id: u64, message: impl Into<String>) {
         self.runtime.reject_dynamic_import(id, message);
+    }
+
+    /// Reject a dynamic module with the original typed parser/loader error.
+    pub fn reject_dynamic_import_error(&mut self, id: u64, error: &JsError) {
+        self.runtime.reject_dynamic_import_error(id, error);
     }
 
     /// Schedule a completed network transfer without executing JavaScript on

@@ -1,0 +1,50 @@
+name: WPT checkpoint with original embedded JavaScript
+description: Execute one disjoint official manifest shard and preserve its raw results before the next checkpoint.
+inputs:
+  block:
+    required: true
+    description: Official directory prefix or all
+  group:
+    required: true
+    description: Checkout group index
+  groups:
+    required: true
+    description: Number of physical checkout groups
+  shards:
+    required: true
+    description: Total disjoint logical shards
+  part:
+    required: true
+    description: Checkpoint index in this checkout group
+runs:
+  using: composite
+  steps:
+    - name: Run one official manifest shard
+      shell: bash
+      env:
+        WPT_BLOCK: ${{ inputs.block }}
+        WPT_GROUP: ${{ inputs.group }}
+        WPT_GROUPS: ${{ inputs.groups }}
+        WPT_SHARDS: ${{ inputs.shards }}
+        WPT_PART: ${{ inputs.part }}
+      run: |
+        for n in "$WPT_GROUP" "$WPT_GROUPS" "$WPT_SHARDS" "$WPT_PART"; do
+          [[ "$n" =~ ^(0|[1-9][0-9]?)$ ]] || exit 1
+        done
+        if [[ ! "$WPT_BLOCK" =~ ^[[:alnum:]_./-]+$ ]] || [[ "$WPT_BLOCK" == *..* ]]; then exit 1; fi
+        test "$WPT_GROUPS" -gt 0 && test "$WPT_GROUP" -lt "$WPT_GROUPS"
+        shard=$((WPT_GROUP + WPT_PART * WPT_GROUPS))
+        test "$shard" -lt "$WPT_SHARDS"
+        block=()
+        if [ "$WPT_BLOCK" != all ]; then block=(--block "$WPT_BLOCK"); fi
+        printf 'Official WPT block=%s shard=%s/%s\n' "$WPT_BLOCK" "$shard" "$WPT_SHARDS"
+        python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_GROUP-$WPT_PART.jsonl" --commit "$GITHUB_SHA" --shards "$WPT_SHARDS" --shard "$shard" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --browser-test262 audit/wpt-browser-reftest --browser-crashtest audit/wpt-browser-reftest --browser-jobs 4 --harness audit/wpt-manifest-case
+    - name: Upload this checkpoint before the next one
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: wpt-block-${{ inputs.group }}-${{ inputs.part }}
+        path: audit/block-${{ inputs.group }}-${{ inputs.part }}.jsonl
+        if-no-files-found: warn
+        overwrite: true
+        retention-days: 14

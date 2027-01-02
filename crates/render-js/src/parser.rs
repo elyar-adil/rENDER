@@ -787,12 +787,25 @@ fn is_import_call(expression: &Expr) -> bool {
     let Expr::Call { callee, .. } = expression else {
         return false;
     };
-    match callee.as_ref() {
-        Expr::Identifier(name) => name == "import",
-        Expr::Member { object, .. } => {
-            matches!(object.as_ref(), Expr::Identifier(name) if name == "import")
+    import_call_phase(callee).is_some()
+}
+
+/// Dynamic import is keyword syntax, not a lookup of a mutable property on
+/// the global object. The parser lowers the three legal forms to calls with
+/// this reserved (otherwise unspellable as a binding reference) callee.
+pub(crate) fn import_call_phase(callee: &Expr) -> Option<ImportPhase> {
+    match callee {
+        Expr::Identifier(name) if name == "import" => Some(ImportPhase::Evaluation),
+        Expr::Member {
+            object, property, ..
+        } if matches!(object.as_ref(), Expr::Identifier(name) if name == "import") => {
+            match property.as_str() {
+                "defer" => Some(ImportPhase::Defer),
+                "source" => Some(ImportPhase::Source),
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2277,7 +2290,9 @@ impl<'src> Parser<'src> {
         self.require(
             &TokenKind::RightBrace,
             "expected '}' after import attributes",
-        )
+        )?;
+        self.module_info().has_import_attributes |= !keys.is_empty();
+        Ok(())
     }
 
     /// Consume an identifier in `break`/`continue` label position. A line

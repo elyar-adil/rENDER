@@ -1,0 +1,124 @@
+name: Original WPT crash-test navigation and paint validation
+on:
+  push:
+    branches: [validation/wpt-crash-jan2]
+permissions:
+  contents: read
+env:
+  WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native browser dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Index original inventory and preserve every crash variant
+        run: |
+          mkdir -p audit
+          python3 tools/wpt/test_full_audit.py
+          python3 tools/wpt/test_browser_crashtest.py
+          python3 tools/wpt/full-audit.py index --browser-profile --browser-harness-profile --browser-test262-profile --browser-crashtest-profile --fetch --manifest audit/MANIFEST.json --out audit/plan.jsonl
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          rows=[json.loads(line) for line in Path('audit/plan.jsonl').read_text().splitlines()]
+          assert len(rows)==len({row['id'] for row in rows})==127507
+          crash=[row for row in rows if row['kind']=='crashtest']
+          assert len(crash)==1942
+          Path('audit/crash-plan.jsonl').write_text(''.join(json.dumps(row,separators=(',',':'))+'\n' for row in crash))
+          print('Original crash variants:',len(crash),'eligible native:',sum(row['adapter']=='browser-crashtest' for row in crash))
+          PY
+          sha256sum audit/MANIFEST.json audit/plan.jsonl audit/crash-plan.jsonl > audit/inventory.sha256
+      - name: Verify real native checkpoint including TestRendered and never-completing control
+        run: |
+          cargo build --release --locked -p render-browser --bin render-headless
+          cp target/release/render-headless audit/engine
+          RENDER_WPT_REAL_BROWSER="$PWD/audit/engine" python3 tools/wpt/test_browser_crashtest.py
+          RENDER_WPT_REAL_BROWSER="$PWD/audit/engine" python3 tools/wpt/test_browser_reftest.py
+          git log -1 --format='%H %T' > audit/engine-identity.txt
+          sha256sum audit/engine > audit/binaries.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-crash-plan-and-engine
+          path: |
+            audit/crash-plan.jsonl
+            audit/inventory.sha256
+            audit/engine-identity.txt
+            audit/binaries.sha256
+            audit/engine
+  run-crash:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: original-crash-plan-and-engine
+          path: audit
+      - name: Verify exact engine and WPT revision
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          chmod +x audit/engine
+          sha256sum -c audit/binaries.sha256
+          test "$(git log -1 --format='%H %T')" = "$(cat audit/engine-identity.txt)"
+      - uses: actions/cache@v4
+        with:
+          path: wpt-checkout
+          key: wpt-full-${{ env.WPT_REVISION }}
+      - name: Verified original checkout
+        run: |
+          if [ ! -d wpt-checkout/.git ]; then
+            git init wpt-checkout
+            git -C wpt-checkout remote add origin https://github.com/web-platform-tests/wpt.git
+            git -C wpt-checkout fetch --depth=1 origin "$WPT_REVISION"
+            git -C wpt-checkout checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C wpt-checkout rev-parse HEAD)" = "$WPT_REVISION"
+          git -C wpt-checkout diff --quiet HEAD --
+          printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
+      - name: Execute every original test in this disjoint crash shard
+        run: |
+          python3 tools/wpt/full-audit.py run --plan audit/crash-plan.jsonl --root wpt-checkout --commit "$GITHUB_SHA" --browser-crashtest audit/engine --browser-jobs 2 --timeout 60 --shards 8 --shard "${{ matrix.shard }}" --out "audit/crash-${{ matrix.shard }}.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-crash-${{ matrix.shard }}
+          path: audit/crash-${{ matrix.shard }}.jsonl
+          if-no-files-found: error
+  report:
+    if: always() && needs.prepare.result == 'success'
+    needs: [prepare, run-crash]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: original-crash-plan-and-engine
+          path: audit
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: original-crash-[0-7]
+          merge-multiple: true
+          path: audit
+      - name: Exact original records and evidence, not a full WPT score
+        run: |
+          python3 tools/wpt/full-audit.py summarize --plan audit/crash-plan.jsonl --commit "$GITHUB_SHA" --out audit/crash-summary.json --require-records audit/crash-[0-7].jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-crash-accounting
+          path: audit/crash-summary.json

@@ -1,0 +1,205 @@
+name: Full original WPT with native embedded Test262
+
+# Full runs are explicit; block iterations use the same official inventory.
+on:
+  push:
+    branches: [validation/wpt-full-embedded-*]
+  workflow_dispatch:
+    inputs:
+      block:
+        description: "Official WPT manifest block, or all"
+        required: true
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      block: ${{ steps.scope.outputs.block }}
+      shards: ${{ steps.scope.outputs.shards }}
+      shard_count: ${{ steps.scope.outputs.shard_count }}
+      group_count: ${{ steps.scope.outputs.group_count }}
+      part_count: ${{ steps.scope.outputs.part_count }}
+    steps:
+      - name: Select exact official block and checkpoint-sized shards
+        id: scope
+        env:
+          WPT_BLOCK: ${{ inputs.block || 'all' }}
+        run: |
+          if [[ ! "$WPT_BLOCK" =~ ^[[:alnum:]_./-]+$ ]] || [[ "$WPT_BLOCK" == *..* ]]; then
+            echo "Invalid official WPT block selector"; exit 1
+          fi
+          # A full run previously lost thousands of completed results when a
+          # long-lived hosted runner shut down. Independently uploaded small
+          # shards bound lost work without changing one manifest ID or verdict.
+          groups=4
+          parts=1
+          if [ "$WPT_BLOCK" = all ]; then groups=16; parts=4; fi
+          count=$((groups * parts))
+          printf 'block=%s\nshard_count=%s\ngroup_count=%s\npart_count=%s\n' "$WPT_BLOCK" "$count" "$groups" "$parts" >> "$GITHUB_OUTPUT"
+          python3 - "$groups" <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, sys
+          print("shards=" + json.dumps(list(range(int(sys.argv[1]))), separators=(",",":")))
+          PYTHON
+          printf 'Official WPT block=%s shards=%s checkout groups=%s\n' "$WPT_BLOCK" "$count" "$groups"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+          workspaces: |
+            . -> target
+            tests/wpt_runner -> target
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Index every official manifest variant
+        run: |
+          mkdir -p audit
+          python3 tools/wpt/test_full_audit.py
+          python3 tools/wpt/test_browser_reftest.py
+          python3 tools/wpt/test_browser_testharness.py
+          python3 tools/wpt/test_browser_test262.py
+          python3 tools/wpt/test_browser_crashtest.py
+          python3 tools/wpt/full-audit.py index --browser-profile --browser-harness-profile --browser-test262-profile --browser-crashtest-profile --fetch --manifest audit/MANIFEST.json --out audit/plan.jsonl
+          sha256sum audit/MANIFEST.json audit/plan.jsonl > audit/inventory.sha256
+      - name: Build real adapters
+        run: |
+          cargo build --release --locked -p render-browser --bin render-headless
+          cp target/release/render-headless audit/wpt-browser-reftest
+          RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_reftest.py
+          cargo build --release --locked --manifest-path tests/wpt_runner/Cargo.toml --features engine --bin wpt-manifest-case
+          cp tests/wpt_runner/target/release/wpt-manifest-case audit/wpt-manifest-case
+          chmod +x audit/wpt-browser-reftest audit/wpt-manifest-case
+          git log -1 --format='%H %T' | tee audit/engine-identity.txt
+          sha256sum audit/wpt-browser-reftest audit/wpt-manifest-case > audit/binaries.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wpt-audit-adapters
+          path: |
+            audit/plan.jsonl
+            audit/inventory.sha256
+            audit/engine-identity.txt
+            audit/binaries.sha256
+            audit/wpt-browser-reftest
+            audit/wpt-manifest-case
+          compression-level: 2
+          retention-days: 7
+  run-block:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wpt-audit-adapters
+          path: audit
+      - name: Install native runtime dependencies and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          chmod +x audit/wpt-browser-reftest audit/wpt-manifest-case
+          sha256sum -c audit/binaries.sha256
+          test "$(git log -1 --format='%H %T')" = "$(cat audit/engine-identity.txt)"
+      - uses: actions/cache@v4
+        with:
+          path: wpt-checkout
+          key: wpt-full-${{ env.WPT_REVISION }}
+      - name: Verified full WPT source checkout
+        id: source
+        run: |
+          if [ ! -d wpt-checkout/.git ]; then
+            git init wpt-checkout
+            git -C wpt-checkout remote add origin https://github.com/web-platform-tests/wpt.git
+            git -C wpt-checkout fetch --depth=1 origin "$WPT_REVISION"
+            git -C wpt-checkout checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C wpt-checkout rev-parse HEAD)" = "$WPT_REVISION"
+          git -C wpt-checkout diff --quiet HEAD --
+          printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_test262.py
+      - name: Execute and preserve checkpoint 0
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        uses: ./.github/actions/wpt-embedded-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '0'
+      - name: Execute and preserve checkpoint 1
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-embedded-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '1'
+      - name: Execute and preserve checkpoint 2
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-embedded-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '2'
+      - name: Execute and preserve checkpoint 3
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && needs.prepare.outputs.part_count == '4' }}
+        uses: ./.github/actions/wpt-embedded-checkpoint
+        with:
+          block: ${{ needs.prepare.outputs.block }}
+          group: ${{ matrix.shard }}
+          groups: ${{ needs.prepare.outputs.group_count }}
+          shards: ${{ needs.prepare.outputs.shard_count }}
+          part: '3'
+  report:
+    if: always() && needs.prepare.result == 'success'
+    needs: [prepare, run-block]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wpt-audit-adapters
+          path: audit
+      - uses: actions/download-artifact@v4
+        continue-on-error: true # The accounting report must still expose missing shards.
+        with:
+          pattern: wpt-block-*
+          merge-multiple: true
+          path: audit
+      - name: Report full denominator plus actual block evidence
+        env:
+          WPT_BLOCK: ${{ needs.prepare.outputs.block }}
+        run: |
+          shopt -s nullglob
+          completeness=()
+          if [ "$WPT_BLOCK" = all ]; then completeness=(--require-records); fi
+          python3 tools/wpt/full-audit.py summarize --plan audit/plan.jsonl --commit "$GITHUB_SHA" --out audit/summary.json "${completeness[@]}" audit/block-*.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wpt-full-accounting-report
+          path: |
+            audit/summary.json
+            audit/block-*.jsonl
+          retention-days: 14

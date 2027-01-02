@@ -320,6 +320,9 @@ def equality(metrics, fuzzy):
 
 
 class Driver:
+    audit_argument = "--wpt-reftest"
+    evidence_key = "reftest_evidence"
+
     def __init__(self, server, engine, cache_limit=32):
         self.http=server
         self.engine=Path(engine).resolve()
@@ -349,7 +352,7 @@ class Driver:
             marker=self.http.mark()
             command=[str(self.engine),"--url",target,"--out",str(out),"--health",str(health),
                      "--proxy",self.http.origin,"--width",str(VIEWPORT[0]),"--height",str(VIEWPORT[1]),
-                     "--dpr","1","--wait-ms",str(int(timeout*1000)),"--wpt-reftest","--fail-on-timeout"]
+                     "--dpr","1","--wait-ms",str(int(timeout*1000)),self.audit_argument,"--fail-on-timeout"]
             env=dict(os.environ)
             for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy",
                       "NO_PROXY","no_proxy"):
@@ -368,8 +371,15 @@ class Driver:
             evidence={k:info.get(k) for k in ("ready_state","timed_out","dom_elements","boxes",
                        "display_items","scripts_queued","scripts_executed","scripts_failed","scripts_threw",
                        "css_errors","css_warnings","images_loaded","images_failed","fonts_loaded",
-                       "font_failures","reftest_evidence")}
+                       "font_failures",self.evidence_key)}
             evidence.update(requests=len(events),bad_requests=bad_requests[:10],exit_status=proc.returncode)
+            if self.evidence_key == "crashtest_evidence":
+                evidence.update(final_url=info.get("final_url"),
+                    load_and_paint_checkpoint=info.get("crashtest_load_and_paint_checkpoint"),
+                    completed_script_tasks=info.get("crashtest_completed_script_tasks"),
+                    original_document_request=any(
+                        normalized_url(e["path"])[:2] == normalized_url(target)[:2]
+                        for e in good_requests if isinstance(e.get("path"),str)))
             if info.get("timed_out"):
                 return "timeout",None,evidence
             if proc.returncode<0:
@@ -383,14 +393,14 @@ class Driver:
             if (not isinstance(info.get("final_url"),str)
                 or normalized_url(info["final_url"])!=normalized_url(target)
                 or info.get("ready_state")!="complete" or not info.get("dom_elements")
-                or not good_requests or not info.get("reftest_evidence")
-                or info["reftest_evidence"].get("waiting")):
+                or not good_requests or not info.get(self.evidence_key)
+                or info[self.evidence_key].get("waiting")):
                 return "incomplete",None,evidence
             # An unavailable primitive, script, or render resource in either
             # document is not a conformance pass even if screenshots match.
             if any(info.get(k,1) for k in ("css_errors","scripts_failed","scripts_threw",
                                             "images_failed","font_failures")) or any(
-                info["reftest_evidence"].get(k,1) for k in ("diagnostics","document_errors","blocked_file_fonts")):
+                info[self.evidence_key].get(k,1) for k in ("diagnostics","document_errors","blocked_file_fonts")):
                 return "unsupported",None,evidence
             try:
                 with Image.open(out) as png:

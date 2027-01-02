@@ -5,6 +5,8 @@ import unittest
 import json
 import subprocess
 import sys
+import threading
+import urllib.request
 spec=importlib.util.spec_from_file_location("full_audit",Path(__file__).with_name("full-audit.py"))
 audit=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -90,5 +92,52 @@ class ManifestAudit(unittest.TestCase):
             audit.write_rows(f,[good])
             with self.assertRaises(ValueError):
                 audit.validate_records({},[f],"exact")
+
+class IndependentLanes(unittest.TestCase):
+    def test_real_loopback_origins_request_logs_and_ids_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"case.html").write_text("<p>actual fixture</p>")
+            barrier=threading.Barrier(3)
+            class Driver:
+                def __init__(self,host,binary):
+                    self.host=host
+                def case(self,row,timeout):
+                    mark=self.host.mark()
+                    barrier.wait(timeout=8)
+                    path="/case.html?id="+row["id"]
+                    with urllib.request.urlopen(self.host.origin+path,timeout=5) as response:
+                        self.assertion=response.read()
+                    events,finished=self.host.completed(mark)
+                    return dict(outcome="not_run",evidence=dict(
+                        origin=self.host.origin,body=self.assertion.decode(),
+                        paths=[e["path"] for e in events],finished=finished))
+            rows=[dict(id=str(i)) for i in range(3)]
+            results=list(audit.independent_browser_cases(rows,root,Path("unused"),None,Driver,2,3))
+            self.assertEqual({r["id"] for r,v in results},{"0","1","2"})
+            self.assertEqual(len({v["evidence"]["origin"] for r,v in results}),3)
+            for row,value in results:
+                proof=value["evidence"]
+                self.assertTrue(proof["finished"])
+                self.assertEqual(proof["paths"],["/case.html?id="+row["id"]])
+                self.assertEqual(proof["body"],"<p>actual fixture</p>")
+                self.assertEqual(value["outcome"],"not_run")
+
+    def test_lane_error_preserves_every_id_and_fails_closed(self):
+        class Driver:
+            def __init__(self,host,binary):pass
+            def case(self,row,timeout):
+                if row["id"]=="bad":raise RuntimeError("test lane failure")
+                return dict(outcome="not_run",evidence={"reason":"test orchestration only"})
+        with tempfile.TemporaryDirectory() as directory:
+            rows=[dict(id=x) for x in ("one","bad","two","three")]
+            results={}
+            with self.assertRaisesRegex(RuntimeError,"adapter lane failed"):
+                for row,value in audit.independent_browser_cases(
+                        rows,Path(directory),Path("unused"),None,Driver,2,2):
+                    self.assertNotIn(row["id"],results)
+                    results[row["id"]]=value["outcome"]
+            self.assertEqual(results,{"one":"not_run","bad":"infrastructure",
+                                      "two":"not_run","three":"not_run"})
 
 if __name__=="__main__":unittest.main()
