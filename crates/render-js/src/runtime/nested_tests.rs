@@ -940,3 +940,80 @@ fn iframe_load_idl_replacement_takes_precedence_over_unchanged_markup() {
     settle(&mut dom, &mut runtime);
     assert_eq!(run(&mut dom, &mut runtime, "marks.join(',')"), "assigned");
 }
+
+#[test]
+fn child_module_reuse_never_keeps_an_inflight_follower_after_detaching() {
+    let (mut dom, mut runtime) = page("<iframe srcdoc='<p>child</p>'></iframe>", BTreeMap::new());
+    runtime.set_nested_network_allowed(true);
+    settle(&mut dom, &mut runtime);
+    let child = crate::RealmId(
+        runtime
+            .contexts
+            .iter()
+            .position(|ctx| ctx.frame.is_some())
+            .unwrap(),
+    );
+    let script = crate::CompiledScript::compile(
+        "globalThis.log=[];import('./x.js').catch(e=>log.push(e.name));import('./x.js').catch(e=>log.push(e.name));",
+        &RuntimeLimits::default(),
+    ).unwrap();
+    runtime
+        .with_realm(child, |rt| rt.execute_nested(&mut dom, &script))
+        .unwrap();
+    let loads = runtime.take_pending_module_loads();
+    assert_eq!(loads.len(), 2);
+    let url = "http://example.test/x.js";
+    assert!(!runtime.reuse_child_module_graph(&mut dom, loads[0].id, url));
+    assert!(runtime.reuse_child_module_graph(&mut dom, loads[1].id, url));
+    runtime.collect_garbage();
+    run(
+        &mut dom,
+        &mut runtime,
+        "document.querySelector('iframe').remove()",
+    );
+    assert!(!runtime.pending_module_load_allowed(&mut dom, loads[0].id));
+    runtime.reject_dynamic_import(loads[0].id, "detached");
+    settle(&mut dom, &mut runtime);
+    assert!(runtime.pending_module_load_queue_empty());
+    assert!(runtime.child_module_loads.is_empty());
+}
+
+#[test]
+fn cached_child_parse_error_is_gc_rooted_until_the_document_is_replaced() {
+    let (mut dom, mut runtime) = page("<iframe srcdoc='<p>child</p>'></iframe>", BTreeMap::new());
+    runtime.set_nested_network_allowed(true);
+    settle(&mut dom, &mut runtime);
+    let child = crate::RealmId(
+        runtime
+            .contexts
+            .iter()
+            .position(|ctx| ctx.frame.is_some())
+            .unwrap(),
+    );
+    let script = crate::CompiledScript::compile(
+        "import('./x.js').catch(()=>{});",
+        &RuntimeLimits::default(),
+    )
+    .unwrap();
+    runtime
+        .with_realm(child, |rt| rt.execute_nested(&mut dom, &script))
+        .unwrap();
+    let loads = runtime.take_pending_module_loads();
+    let url = "http://example.test/x.js";
+    assert!(!runtime.reuse_child_module_graph(&mut dom, loads[0].id, url));
+    runtime.reject_dynamic_import_error(loads[0].id, &crate::JsError::syntax("invalid source", 0));
+    settle(&mut dom, &mut runtime);
+    let reason = match runtime.child_module_loads.values().next().unwrap() {
+        super::module::ChildModuleLoad::ParseError(crate::JsValue::Object(object)) => *object,
+        other => panic!("expected real parse error object, got {other:?}"),
+    };
+    runtime.collect_garbage();
+    assert!(runtime.realm.objects().live_slot(reason).is_some());
+    run(
+        &mut dom,
+        &mut runtime,
+        "document.querySelector('iframe').remove()",
+    );
+    let _ = runtime.prepare_connected_frames(&mut dom);
+    assert!(runtime.child_module_loads.is_empty());
+}

@@ -2360,3 +2360,121 @@ fn dynamic_module_parser_and_fetch_failures_have_distinct_error_types() {
     assert!(run.dom.contains("childDepFetch:TypeError,childDepParse:SyntaxError,childFetch:TypeError,childLink:SyntaxError,childParse:SyntaxError,childThrow:RangeError,rootDepFetch:TypeError,rootDepParse:SyntaxError,rootFetch:TypeError,rootLink:SyntaxError,rootParse:SyntaxError,rootThrow:RangeError"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
     run.finish();
 }
+
+#[test]
+fn child_parser_module_elements_defer_and_link_in_their_own_document() {
+    let main = br#"<!doctype html><p id=out>initial</p><script>var marks=[];function record(x){marks.push(x);document.getElementById('out').textContent=marks.join(',')}addEventListener('load',()=>record('parent-load'));</script><iframe src='/child' onload="record('frame-load')"></iframe>"#;
+    let child=br#"<!doctype html><script>
+       parent.record('classic1');globalThis.marker=37;
+       addEventListener('DOMContentLoaded',()=>parent.record('domcontent'));
+       addEventListener('load',()=>parent.record('child-load'));
+    </script><script type=module src='/lib/root.js' onload="parent.record('script-load')" onerror="parent.record('script-error')"></script>
+    <script>parent.record('classic2')</script>
+    <script type=module>import {v} from '/lib/dep.js';parent.record('inline:'+v+':'+import.meta.url.endsWith('/child'));</script>"#;
+    let run = run_fixture(
+        "child-parser-module",
+        HashMap::from([
+            ("/", Response::ok("text/html", main.as_slice())),
+            ("/child", Response::ok("text/html", child.as_slice())),
+            (
+                "/lib/root.js",
+                Response::ok(
+                    "text/javascript",
+                    b"import {v} from './dep.js';parent.record('module:'+(v+globalThis.marker));",
+                ),
+            ),
+            (
+                "/lib/dep.js",
+                Response::ok("text/javascript", b"export const v=5;"),
+            ),
+        ]),
+        "/",
+        4000,
+    );
+    assert!(run.dom.contains("classic1,classic2,module:42,script-load,inline:5:true,domcontent,child-load,frame-load,parent-load"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    run.finish();
+}
+
+#[test]
+fn child_parser_modules_report_parse_fetch_evaluation_and_pending_await_correctly() {
+    let main=br#"<!doctype html><p id=out>initial</p><script>var marks=[];function record(x){marks.push(x);document.getElementById('out').textContent=marks.join(',')}addEventListener('load',()=>record('parent-load'));</script><iframe src='/child' onload="record('frame-load')"></iframe>"#;
+    let child=br#"<!doctype html><script>
+        addEventListener('error',e=>parent.record('window:'+e.error.name));
+        addEventListener('DOMContentLoaded',()=>parent.record('domcontent'));
+        addEventListener('load',()=>parent.record('child-load'));
+    </script>
+    <script type=module src='/parse.js' onload="parent.record('parse-load')" onerror="parent.record('parse-error')"></script>
+    <script type=module src='/missing.js' onload="parent.record('missing-load')" onerror="parent.record('missing-error')"></script>
+    <script type=module src='/throw.js' onload="parent.record('throw-load')" onerror="parent.record('throw-error')"></script>
+    <script type=module src='/tla.js' onload="parent.record('tla-load')" onerror="parent.record('tla-error')"></script>"#;
+    let run=run_fixture("child-parser-module-failures",HashMap::from([
+        ("/",Response::ok("text/html",main.as_slice())),
+        ("/child",Response::ok("text/html",child.as_slice())),
+        ("/parse.js",Response::ok("text/javascript",b"let =;")),
+        ("/throw.js",Response::ok("text/javascript",b"parent.record('before-throw');throw new RangeError('module error');")),
+        ("/tla.js",Response::ok("text/javascript",b"parent.record('tla-before');await new Promise(r=>setTimeout(r,100));parent.record('tla-after');")),
+    ]),"/",4000);
+    assert!(run.dom.contains("window:SyntaxError,parse-load,missing-error,before-throw,window:RangeError,throw-load,tla-before,tla-load,domcontent,child-load,frame-load,parent-load,tla-after"),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    run.finish();
+}
+
+#[test]
+fn child_module_map_shares_real_fetch_parse_and_evaluation_only_within_each_document() {
+    let main = br#"<!doctype html><pre id=result>initial</pre><script>var marks=[];function record(x){marks.push(x);document.querySelector('#result').textContent=marks.sort().join('|')}</script><iframe src='/child/a'></iframe><iframe src='/child/b'></iframe>"#;
+    let child = br#"<!doctype html><script>
+       globalThis.evals=0;let label=location.pathname.slice(-1);
+       async function check(kind){
+         let a=import('/'+kind+'.js'),b=import('/'+kind+'.js');
+         let vals=await Promise.allSettled([a,b]);let x=vals[0],y=vals[1];
+         let key=x.status==='fulfilled'?'value':'reason';
+         let z=(await Promise.allSettled([import('/'+kind+'.js')]))[0];
+         parent.record(label+':'+kind+':'+x.status+':'+(x[key]===y[key])+':'+(x[key]===z[key])+':'+(x.status==='fulfilled'?x.value.value:x.reason.name))}
+       (async()=>{for(let k of ['ok','syntax','missing','throw'])await check(k);parent.record(label+':evals:'+evals)})();
+       </script>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        let (status, mime, bytes): (&str, &str, &[u8]) = match path {
+            "/" => ("200 OK", "text/html", main),
+            "/child/a" | "/child/b" => ("200 OK", "text/html", child),
+            "/ok.js" => (
+                "200 OK",
+                "text/javascript",
+                b"globalThis.evals++;export const value=evals;",
+            ),
+            "/syntax.js" => ("200 OK", "text/javascript", b"let =;"),
+            "/throw.js" => (
+                "200 OK",
+                "text/javascript",
+                b"globalThis.evals++;throw new Error('boom');",
+            ),
+            _ => ("404 Not Found", "text/plain", b"missing"),
+        };
+        reply(stream, status, mime, "Cache-Control: no-store\r\n", bytes);
+    });
+    let run = run_server_fixture("child-exact-module-map", &server, "/", 4000);
+    let expected = "a:evals:2|a:missing:rejected:false:false:TypeError|a:ok:fulfilled:true:true:1|a:syntax:rejected:true:true:SyntaxError|a:throw:rejected:true:true:Error|b:evals:2|b:missing:rejected:false:false:TypeError|b:ok:fulfilled:true:true:1|b:syntax:rejected:true:true:SyntaxError|b:throw:rejected:true:true:Error";
+    assert!(
+        run.dom.contains(expected),
+        "{}\n{}\n{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    let paths = requests.lock().unwrap();
+    for (path, count) in [
+        ("/ok.js", 2),
+        ("/syntax.js", 2),
+        ("/throw.js", 2),
+        ("/missing.js", 4),
+    ] {
+        assert_eq!(
+            paths.iter().filter(|x| x.as_str() == path).count(),
+            count,
+            "{paths:?}"
+        );
+    }
+    drop(paths);
+    run.finish();
+}

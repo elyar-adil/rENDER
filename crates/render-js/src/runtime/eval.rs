@@ -9212,6 +9212,15 @@ impl JsRuntime {
                 Some(ObjectHost::ModuleNamespaceOf { module, deferred }) => self
                     .module_namespace(&module, deferred)
                     .map(JsValue::Object),
+                Some(ObjectHost::FrameModuleRejection {
+                    frame,
+                    generation,
+                    realm,
+                }) => {
+                    let error = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.frame_module_rejection(dom, frame, generation, realm, error);
+                    Ok(JsValue::Undefined)
+                }
                 Some(ObjectHost::ShadowRealmImportFulfilled { realm, export_name }) => {
                     let namespace = arguments.first().cloned().unwrap_or(JsValue::Undefined);
                     self.shadow_import_export(dom, realm, &namespace, &export_name)

@@ -5310,29 +5310,54 @@ impl BrowserApp {
                 } else {
                     page.module_import_map.clone()
                 };
-                match map.resolve(&referrer, &load.specifier) {
+                let target = if load.inline_module.is_some() {
+                    Ok(referrer.clone())
+                } else {
+                    map.resolve(&referrer, &load.specifier)
+                };
+                match target {
                     Ok(url) => {
+                        if load.inline_module.is_none()
+                            && load.nested_origin.is_some()
+                            && page.page.reuse_child_module_graph(load.id, url.as_str())
+                        {
+                            page.page.drain_pending_microtasks();
+                            continue;
+                        }
                         let mut graph = ModuleGraph::new();
                         graph.set_import_map(map);
                         graph.reject_unhandled_attributes(load.nested_origin.is_some());
-                        let request = cors::restrict_nested_module_request(
-                            FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT),
-                            load.nested_origin.as_deref(),
-                        );
-                        match request {
-                            Ok(request) => new_states.push((
-                                *tab,
-                                load.id,
-                                module_key(&url),
-                                graph,
-                                load.nested_origin,
-                                vec![request],
-                            )),
-                            Err(error) => {
-                                page.page.reject_dynamic_import(load.id, error);
-                                page.page.drain_pending_microtasks();
+                        let (entry_key, urls) = if let Some(inline) = load.inline_module {
+                            graph.add_inline_source(
+                                &inline.key,
+                                url,
+                                &inline.source,
+                                &Self::runtime_limits(),
+                            );
+                            (inline.key, graph.take_pending())
+                        } else {
+                            (module_key(&url), vec![url])
+                        };
+                        let mut requests = Vec::with_capacity(urls.len());
+                        for url in urls {
+                            match cors::restrict_nested_module_request(
+                                FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT),
+                                load.nested_origin.as_deref(),
+                            ) {
+                                Ok(request) => requests.push(request),
+                                Err(error) => {
+                                    graph.complete(&url, Err(error), &Self::runtime_limits())
+                                }
                             }
                         }
+                        new_states.push((
+                            *tab,
+                            load.id,
+                            entry_key,
+                            graph,
+                            load.nested_origin,
+                            requests,
+                        ));
                     }
                     Err(ImportMapMiss::Blocked) => page.page.reject_dynamic_import(
                         load.id,
