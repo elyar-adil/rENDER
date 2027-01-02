@@ -17,6 +17,7 @@ use super::coroutine::{
     awaited_result_name, next_result_name, temp_name,
 };
 use super::eval::{AssignmentReference, Completion};
+use super::for_in::ForInCursor;
 use super::types::{
     Binding, CallFrame, ClassFrame, Environment, EnvironmentRecord, ScopeResource, UserFunction,
 };
@@ -166,12 +167,21 @@ pub(super) struct Coroutine {
     /// object roots live in the call environment, not only this Rust map.
     pattern_references: BTreeMap<usize, AssignmentReference>,
     object_patterns: BTreeMap<usize, ObjectPatternState>,
+    for_in_cursors: BTreeMap<usize, ForInLoopState>,
     /// The promise an async function resolves with its result.
     promise: Option<usize>,
     label: Rc<str>,
     /// Set while suspended on an `await` whose settlement needs more than
     /// resuming the body (see [`AfterAwait`]).
     after_await: Option<AfterAwait>,
+}
+
+/// An enumeration and (for an assignment head) its compiler-owned key slot.
+/// Both must be discarded even when a coroutine is abandoned mid-instruction.
+#[derive(Debug)]
+struct ForInLoopState {
+    cursor: ForInCursor,
+    temporary: Option<String>,
 }
 
 /// Property names contain no GC-managed object handles; the source and its
@@ -228,6 +238,17 @@ impl Coroutine {
         self.call_environment.borrow_mut().bindings.remove(name);
     }
 
+    fn clear_for_in_cursor(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            if let Some(state) = self.for_in_cursors.remove(&slot)
+                && let Some(temporary) = state.temporary
+            {
+                self.clear_hidden(&temporary);
+            }
+            self.clear_hidden(&format!("%in{slot}"));
+        }
+    }
+
     fn remember_pattern_reference(&mut self, slot: usize, reference: AssignmentReference) {
         for (index, object) in reference.object_roots().into_iter().flatten().enumerate() {
             self.set_hidden(&format!("%r{slot}:{index}"), JsValue::Object(object));
@@ -265,9 +286,15 @@ impl Coroutine {
     fn clear_abandoned_pattern_regions(&mut self) {
         self.clear_pattern_references();
         while let Some(entry) = self.loops.pop() {
+            self.clear_for_in_cursor(entry.info.for_in_slot);
             if let Some(region) = entry.info.pattern {
                 self.clear_pattern_region(region, true);
             }
+        }
+        // A step limit may interrupt between ForInInit and EnterLoop. Such
+        // a cursor is not in the loop stack yet, but is still owned here.
+        while let Some((&slot, _)) = self.for_in_cursors.first_key_value() {
+            self.clear_for_in_cursor(Some(slot));
         }
         self.clear_hidden("%abrupt");
     }
@@ -384,6 +411,7 @@ impl JsRuntime {
             loops: Vec::new(),
             pattern_references: BTreeMap::new(),
             object_patterns: BTreeMap::new(),
+            for_in_cursors: BTreeMap::new(),
             promise: None,
             label,
             after_await: None,
@@ -432,6 +460,7 @@ impl JsRuntime {
             loops: Vec::new(),
             pattern_references: BTreeMap::new(),
             object_patterns: BTreeMap::new(),
+            for_in_cursors: BTreeMap::new(),
             promise: Some(promise),
             label: Rc::from(label),
             after_await: None,
@@ -1048,7 +1077,9 @@ impl JsRuntime {
                 Ok(Flow::Next)
             }
             Instr::ExitLoop => {
-                co.loops.pop();
+                if let Some(entry) = co.loops.pop() {
+                    co.clear_for_in_cursor(entry.info.for_in_slot);
+                }
                 co.pc += 1;
                 Ok(Flow::Next)
             }
@@ -1153,22 +1184,32 @@ impl JsRuntime {
                 binding,
             } => {
                 let value = self.evaluate(dom, &iterable)?;
-                let names = self.for_in_property_names(&value)?;
-                let names: Vec<JsValue> = names
-                    .into_iter()
-                    .map(|key| JsValue::String(crate::utf16::JsString::from_key(&key)))
-                    .collect();
-                let list = self.create_array_from_values(&names)?;
-                if binding.kind == VariableKind::Var && !binding.temporary {
-                    self.create_binding(
+                let cursor = self.create_for_in_cursor(&value)?;
+                // Root the actual receiver before any declaration work. No
+                // user-accessible Array or snapshot of inherited properties.
+                co.set_hidden(
+                    &format!("%in{slot}"),
+                    cursor.current.map_or(JsValue::Undefined, JsValue::Object),
+                );
+                co.for_in_cursors.insert(
+                    slot,
+                    ForInLoopState {
+                        cursor,
+                        temporary: binding.temporary.then(|| binding.name.clone()),
+                    },
+                );
+                if binding.kind == VariableKind::Var
+                    && !binding.temporary
+                    && let Err(error) = self.create_binding(
                         &binding.name,
                         VariableKind::Var,
                         true,
                         JsValue::Undefined,
-                    )?;
+                    )
+                {
+                    co.clear_for_in_cursor(Some(slot));
+                    return Err(error);
                 }
-                co.set_hidden(&format!("%k{slot}"), JsValue::Object(list));
-                co.set_hidden(&format!("%x{slot}"), JsValue::Number(0.0));
                 co.pc += 1;
                 Ok(Flow::Next)
             }
@@ -1178,33 +1219,21 @@ impl JsRuntime {
                 done_pc,
             } => {
                 self.truncate_to_loop(co);
-                let JsValue::Object(list) = co.hidden(&format!("%k{slot}")) else {
-                    return Err(JsError::type_error("for-in lost its key list"));
-                };
-                let JsValue::Number(index) = co.hidden(&format!("%x{slot}")) else {
-                    return Err(JsError::type_error("for-in lost its position"));
-                };
-                // The key list is an engine-created, fully populated Array held only
-                // by this coroutine. Read one internal element instead of rebuilding
-                // and cloning every key at every step (quadratic time and allocations).
-                let length = self.array_length(list)?;
-                if u64::from(length) > super::builtins::array::MAX_MATERIALIZED_ELEMENTS as u64 {
-                    return Err(JsError::resource(
-                        "array-like length exceeds the materialization bound",
-                    ));
-                }
-                if index >= f64::from(length) {
+                let cursor = co
+                    .for_in_cursors
+                    .get_mut(&slot)
+                    .ok_or_else(|| JsError::type_error("for-in lost its cursor"))?;
+                let result = self.next_for_in_property(dom, &mut cursor.cursor);
+                let current = cursor.cursor.current;
+                co.set_hidden(
+                    &format!("%in{slot}"),
+                    current.map_or(JsValue::Undefined, JsValue::Object),
+                );
+                let Some(property) = result? else {
                     co.pc = done_pc;
                     return Ok(Flow::Next);
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let position = index as usize;
-                let value = self
-                    .realm
-                    .dense_array_data(list, position)
-                    .or_else(|| self.realm.get_property(list, &position.to_string()))
-                    .ok_or_else(|| JsError::type_error("for-in lost an enumerated key"))?;
-                co.set_hidden(&format!("%x{slot}"), JsValue::Number(index + 1.0));
+                };
+                let value = JsValue::String(crate::utf16::JsString::from_key(&property));
                 if binding.temporary {
                     co.set_hidden(&binding.name, value);
                 } else {
@@ -1576,6 +1605,7 @@ impl JsRuntime {
                     continue;
                 };
                 self.environment.truncate(entry.scope_depth);
+                co.clear_for_in_cursor(entry.info.for_in_slot);
                 if let Some(close) = entry.info.iterator
                     && entry.closable
                     && let Some(flow) = self.close_left_iterator(dom, co, close, &mut abrupt)
@@ -1608,6 +1638,7 @@ impl JsRuntime {
                         return Err(JsError::syntax("no enclosing loop for break", 0));
                     };
                     self.environment.truncate(entry.scope_depth);
+                    co.clear_for_in_cursor(entry.info.for_in_slot);
                     abrupt = Abrupt::Goto(entry.info.break_pc);
                     if let Some(close) = entry.info.iterator
                         && entry.closable
@@ -1923,5 +1954,52 @@ impl JsRuntime {
         co.set_hidden(&target, value);
         co.pc += 1;
         Ok(Flow::Next)
+    }
+}
+
+#[cfg(test)]
+mod for_in_cleanup_tests {
+    use super::*;
+    use render_html::parse_document;
+
+    #[test]
+    fn finishing_suspended_for_in_releases_current_object_and_temporary_key() {
+        let mut dom = parse_document("<!doctype html><p></p>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "var key;function* g(){for(key in {a:1,b:2})yield key}var it=g();it.next();",
+            )
+            .expect("suspends");
+        let (id, slot, temp) = runtime
+            .coroutines
+            .iter()
+            .enumerate()
+            .find_map(|(id, coroutine)| {
+                let (slot, state) = coroutine.as_ref()?.for_in_cursors.first_key_value()?;
+                Some((
+                    id,
+                    *slot,
+                    state.temporary.clone().expect("assignment-head register"),
+                ))
+            })
+            .expect("suspended for-in cursor");
+        let before = runtime.coroutines[id].as_ref().expect("coroutine");
+        assert!(matches!(
+            before.hidden(&format!("%in{slot}")),
+            JsValue::Object(_)
+        ));
+        assert_eq!(before.hidden(&temp).to_js_string().to_lossy(), "a");
+        runtime.finish_coroutine(id);
+        let after = runtime.coroutines[id]
+            .as_ref()
+            .expect("completed coroutine");
+        assert!(after.for_in_cursors.is_empty());
+        assert!(matches!(
+            after.hidden(&format!("%in{slot}")),
+            JsValue::Undefined
+        ));
+        assert!(matches!(after.hidden(&temp), JsValue::Undefined));
     }
 }

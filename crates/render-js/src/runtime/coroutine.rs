@@ -50,6 +50,8 @@ pub(super) struct LoopInfo {
     pub(super) unlabeled_break: bool,
     /// The iterator a `for…of` must close when the loop is left abruptly.
     pub(super) iterator: Option<IteratorClose>,
+    /// Internal for-in cursor to discard on any loop exit.
+    pub(super) for_in_slot: Option<usize>,
     pub(super) pattern: Option<PatternRegion>,
 }
 
@@ -917,6 +919,7 @@ impl Compiler {
                     continue_pc: Some(test),
                     unlabeled_break: true,
                     iterator: None,
+                    for_in_slot: None,
                     pattern: None,
                 }));
             }
@@ -938,6 +941,7 @@ impl Compiler {
                     continue_pc: Some(continue_pc),
                     unlabeled_break: true,
                     iterator: None,
+                    for_in_slot: None,
                     pattern: None,
                 }));
             }
@@ -1010,6 +1014,7 @@ impl Compiler {
                     continue_pc: Some(continue_pc),
                     unlabeled_break: true,
                     iterator: None,
+                    for_in_slot: None,
                     pattern: None,
                 }));
             }
@@ -1106,6 +1111,7 @@ impl Compiler {
                     continue_pc: None,
                     unlabeled_break: false,
                     iterator: None,
+                    for_in_slot: None,
                     pattern: None,
                 }));
             }
@@ -1253,6 +1259,7 @@ impl Compiler {
                 slot,
                 is_async: is_await,
             }),
+            for_in_slot: (!of).then_some(slot),
             pattern: None,
         }));
         Ok(())
@@ -1313,6 +1320,7 @@ impl Compiler {
             continue_pc: None,
             unlabeled_break: true,
             iterator: None,
+            for_in_slot: None,
             pattern: None,
         }));
         Ok(())
@@ -1862,6 +1870,7 @@ impl Compiler {
                     slot,
                     is_async: false,
                 }),
+                for_in_slot: None,
                 pattern: Some(PatternRegion {
                     slot,
                     temps: PatternTemps {
@@ -1933,6 +1942,7 @@ impl Compiler {
                 continue_pc: None,
                 unlabeled_break: false,
                 iterator: None,
+                for_in_slot: None,
                 pattern: Some(PatternRegion {
                     slot,
                     temps: PatternTemps {

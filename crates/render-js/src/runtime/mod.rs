@@ -79,6 +79,7 @@ mod event_tests;
 #[cfg(test)]
 mod explicit_resource_tests;
 mod finalization_registry;
+mod for_in;
 mod gc;
 #[cfg(test)]
 mod language_tests;

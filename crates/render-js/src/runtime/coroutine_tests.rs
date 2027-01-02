@@ -1082,3 +1082,87 @@ fn suspended_for_in_reads_every_snapshot_key_once_in_order() {
         "sync,512,130816,key511"
     );
 }
+
+#[test]
+fn for_in_omits_deleted_own_keys_and_non_enumerable_shadows() {
+    assert_eq!(
+        ok(r"
+            let prototype={shadow:1,tail:2};
+            let obj=Object.create(prototype);
+            obj.a=1;obj.b=2;obj.c=3;
+            Object.defineProperty(obj,'shadow',{value:0,enumerable:false});
+            obj[Symbol('skip')]=4;
+            for(let k in obj){log.push(k);if(k==='a') delete obj.b;}
+            let target={};let other={a:1,b:2,c:3};
+            for(target.key in other){log.push(target.key);if(target.key==='a')delete other.b;}
+        "),
+        "a,c,tail,a,c"
+    );
+}
+
+#[test]
+fn for_in_cursor_observes_mutation_across_yields_and_gc() {
+    let mut dom = parse_document("<!doctype html><p></p>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            r"
+        var obj={a:1,b:2,c:3};
+        function* walk(){for(let k in obj)yield k;}
+        function* temporary(){for(let k in {x:1,y:2,z:3})yield k;}
+        var a=walk(), b=temporary();
+        var log=[a.next().value,b.next().value];
+        delete obj.b;
+    ",
+        )
+        .expect("start and suspend");
+    runtime.collect_garbage();
+    runtime.collect_garbage();
+    let outcome = runtime
+        .execute(
+            &mut dom,
+            r"
+        log.push(a.next().value,a.next().done,b.next().value,b.next().value,b.next().done);
+        log.join(',');
+    ",
+        )
+        .expect("resume live iterator after collection");
+    assert_eq!(
+        outcome.value.to_js_string().to_lossy(),
+        "a,x,c,true,y,z,true"
+    );
+}
+
+#[test]
+fn for_in_invokes_proxy_own_keys_and_descriptors_instead_of_inspecting_storage() {
+    assert_eq!(
+        ok(r"
+            let target=Object.create(null);target.a=1;target.b=2;target.c=3;
+            let keys=0,descriptors=[];
+            let proxy=new Proxy(target,{
+                ownKeys(t){keys++;return ['a','b','c'];},
+                getOwnPropertyDescriptor(t,k){descriptors.push(k);return k==='b'?undefined:Reflect.getOwnPropertyDescriptor(t,k);}
+            });
+            for(let k in proxy)log.push(k);
+            log.push(keys,descriptors.join('-'));
+            let revoked=Proxy.revocable({},{});revoked.revoke();
+            try{for(let k in revoked.proxy)log.push('wrong');}catch(e){log.push(e.name);}
+        "),
+        "a,c,1,a-b-c,TypeError"
+    );
+}
+
+#[test]
+fn for_in_preserves_utf16_property_key_identity() {
+    assert_eq!(
+        ok(r"
+            const obj={};obj['\uD800']=1;obj['\uE000']=2;
+            let key;
+            for(key in obj)log.push(key.charCodeAt(0),obj[key]);
+            async function f(){for(let k in await obj)log.push(k.charCodeAt(0),obj[k]);}
+            f();
+        "),
+        "55296,1,57344,2,55296,1,57344,2"
+    );
+}

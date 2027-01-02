@@ -1808,22 +1808,6 @@ impl JsRuntime {
         self.evaluate_statement(dom, body)
     }
 
-    /// Enumerate the object obtained by `for-in`'s RHS (ECMA-262 ForIn/OfHeadEvaluation).
-    /// Nullish inputs finish without enumeration; other primitives undergo `ToObject`,
-    /// which exposes string index keys and enumerable prototype properties.
-    pub(super) fn for_in_property_names(
-        &mut self,
-        iterable: &JsValue,
-    ) -> Result<Vec<String>, JsError> {
-        if matches!(iterable, JsValue::Null | JsValue::Undefined) {
-            return Ok(Vec::new());
-        }
-        let object = self.to_object(iterable)?;
-        self.realm
-            .enumerable_property_names(object)
-            .ok_or_else(|| JsError::type_error("could not enumerate object properties"))
-    }
-
     #[allow(
         clippy::too_many_arguments,
         reason = "the loop AST keeps head and body semantics separate"
@@ -1840,50 +1824,71 @@ impl JsRuntime {
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
         let iterable = self.evaluate_for_head(dom, head_tdz, iterable)?;
-        let names = self.for_in_property_names(&iterable)?;
-        let mut value = JsValue::Undefined;
-        if kind == VariableKind::Var {
-            self.create_binding(name, kind, true, JsValue::Undefined)?;
+        let mut cursor = self.create_for_in_cursor(&iterable)?;
+        let pinned = self.transient_roots.len();
+        if let Some(object) = cursor.current {
+            self.transient_roots.push(object);
         }
-        for property in names {
-            self.consume_step()?;
-            let iteration_environment = if kind == VariableKind::Var {
-                None
-            } else {
-                let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
-                environment.borrow_mut().bindings.insert(
-                    Rc::from(name),
-                    Binding {
-                        value: JsValue::String((property.clone()).into()),
-                        mutable: !kind.is_immutable(),
-                        initialized: true,
-                        kind,
-                    },
-                );
-                self.environment.push(Rc::clone(&environment));
-                Some(environment)
-            };
+        let result = (|| {
+            let mut value = JsValue::Undefined;
             if kind == VariableKind::Var {
-                self.assign_binding(dom, name, JsValue::String((property).into()))?;
+                self.create_binding(name, kind, true, JsValue::Undefined)?;
             }
-            let completion = self.evaluate_loop_body(dom, head_assignment, body);
-            if iteration_environment.is_some() {
-                self.environment.pop();
-            }
-            match own_loop_completion(&own_labels, completion?) {
-                Completion::Normal(next) => value = next,
-                Completion::Continue(None, carried) => take_carried(&mut value, carried),
-                Completion::Break(None, carried) => {
-                    take_carried(&mut value, carried);
+            loop {
+                let iteration_roots = self.transient_roots.len();
+                self.pin_value(&value);
+                let Some(property) = self.next_for_in_property(dom, &mut cursor)? else {
                     break;
+                };
+                // The current prototype can change between two keys. The body
+                // may GC, so keep the current iterator receiver rooted.
+                self.transient_roots[pinned] = cursor.current.expect("a yielded key has an object");
+                let iteration_environment = if kind == VariableKind::Var {
+                    None
+                } else {
+                    let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
+                    environment.borrow_mut().bindings.insert(
+                        Rc::from(name),
+                        Binding {
+                            value: JsValue::String(crate::utf16::JsString::from_key(&property)),
+                            mutable: !kind.is_immutable(),
+                            initialized: true,
+                            kind,
+                        },
+                    );
+                    self.environment.push(Rc::clone(&environment));
+                    Some(environment)
+                };
+                if kind == VariableKind::Var {
+                    self.assign_binding(
+                        dom,
+                        name,
+                        JsValue::String(crate::utf16::JsString::from_key(&property)),
+                    )?;
                 }
-                returned @ Completion::Return(_) => return Ok(returned),
-                labeled @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
-                    return Ok(update_empty(labeled, &value));
+                let completion = self.evaluate_loop_body(dom, head_assignment, body);
+                if iteration_environment.is_some() {
+                    self.environment.pop();
                 }
+                match own_loop_completion(&own_labels, completion?) {
+                    Completion::Normal(next) => value = next,
+                    Completion::Continue(None, carried) => take_carried(&mut value, carried),
+                    Completion::Break(None, carried) => {
+                        take_carried(&mut value, carried);
+                        break;
+                    }
+                    returned @ Completion::Return(_) => return Ok(returned),
+                    labeled
+                    @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
+                        return Ok(update_empty(labeled, &value));
+                    }
+                }
+                self.transient_roots.truncate(iteration_roots);
             }
-        }
-        Ok(Completion::Normal(value))
+            Ok(Completion::Normal(value))
+        })();
+        self.transient_roots.truncate(pinned);
+        result
     }
 
     /// `for (target in iterable)` with an assignment target instead of a
@@ -1897,30 +1902,47 @@ impl JsRuntime {
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
         let iterable = self.evaluate(dom, iterable)?;
-        let names = self.for_in_property_names(&iterable)?;
-        let mut value = JsValue::Undefined;
-        for property in names {
-            self.consume_step()?;
-            let reference = self.resolve_assignment_reference(dom, target)?;
-            self.write_assignment_reference(
-                dom,
-                &reference,
-                JsValue::String((property.clone()).into()),
-            )?;
-            match own_loop_completion(&own_labels, self.evaluate_statement(dom, body)?) {
-                Completion::Normal(next) => value = next,
-                Completion::Continue(None, carried) => take_carried(&mut value, carried),
-                Completion::Break(None, carried) => {
-                    take_carried(&mut value, carried);
-                    break;
-                }
-                returned @ Completion::Return(_) => return Ok(returned),
-                labeled @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
-                    return Ok(update_empty(labeled, &value));
-                }
-            }
+        let mut cursor = self.create_for_in_cursor(&iterable)?;
+        let pinned = self.transient_roots.len();
+        if let Some(object) = cursor.current {
+            self.transient_roots.push(object);
         }
-        Ok(Completion::Normal(value))
+        let result = (|| {
+            let mut value = JsValue::Undefined;
+            loop {
+                let iteration_roots = self.transient_roots.len();
+                self.pin_value(&value);
+                let Some(property) = self.next_for_in_property(dom, &mut cursor)? else {
+                    break;
+                };
+                // The current prototype can change between two keys. The body
+                // may GC, so keep the current iterator receiver rooted.
+                self.transient_roots[pinned] = cursor.current.expect("a yielded key has an object");
+                let reference = self.resolve_assignment_reference(dom, target)?;
+                self.write_assignment_reference(
+                    dom,
+                    &reference,
+                    JsValue::String(crate::utf16::JsString::from_key(&property)),
+                )?;
+                match own_loop_completion(&own_labels, self.evaluate_statement(dom, body)?) {
+                    Completion::Normal(next) => value = next,
+                    Completion::Continue(None, carried) => take_carried(&mut value, carried),
+                    Completion::Break(None, carried) => {
+                        take_carried(&mut value, carried);
+                        break;
+                    }
+                    returned @ Completion::Return(_) => return Ok(returned),
+                    labeled
+                    @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
+                        return Ok(update_empty(labeled, &value));
+                    }
+                }
+                self.transient_roots.truncate(iteration_roots);
+            }
+            Ok(Completion::Normal(value))
+        })();
+        self.transient_roots.truncate(pinned);
+        result
     }
 
     #[allow(

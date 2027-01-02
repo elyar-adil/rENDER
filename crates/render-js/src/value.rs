@@ -14579,6 +14579,18 @@ impl Realm {
             .is_some_and(|target| own_descriptor_ref(target, key).is_some())
     }
 
+    /// Read the ordinary own enumerability flag without cloning the value or
+    /// invoking any exotic internal method. Only callers that have already
+    /// checked the object's ordinary host may use this narrow fast path.
+    pub(crate) fn ordinary_own_enumerable(&self, object: ObjectId, key: &str) -> Option<bool> {
+        let target = self.objects.get(object.0)?;
+        debug_assert!(matches!(target.host, ObjectHost::Ordinary));
+        target
+            .properties
+            .get(key)
+            .map(|descriptor| descriptor.enumerable)
+    }
+
     pub(crate) fn own_property(&self, object: ObjectId, key: &str) -> Option<PropertyDescriptor> {
         if let Some(export) = self.namespace_export(object, key) {
             return Some(namespace_export_descriptor(export));
@@ -14911,37 +14923,6 @@ impl Realm {
             names.push("length".to_owned());
         }
         target.properties.append_named_keys(&mut names);
-        Some(names)
-    }
-
-    pub(crate) fn enumerable_property_names(&self, object: ObjectId) -> Option<Vec<String>> {
-        let mut names = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut candidate = Some(object);
-        let mut visited = 0usize;
-        while let Some(id) = candidate {
-            let current = self.objects.get(id.0)?;
-            // Enumerate in [[OwnPropertyKeys]] order: integer indices ascending,
-            // then string keys in first-insertion order. `properties` is a
-            // BTreeMap, so iterating it directly would order `d` before
-            // `rms:answers:...` and break `for (var k in map)` feature code.
-            for key in self.own_property_names(id)? {
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                if self
-                    .own_property(id, &key)
-                    .is_some_and(|descriptor| descriptor.enumerable)
-                {
-                    names.push(key);
-                }
-            }
-            candidate = current.prototype;
-            visited = visited.saturating_add(1);
-            if visited > self.objects.len() {
-                return None;
-            }
-        }
         Some(names)
     }
 
