@@ -13,7 +13,7 @@
 use super::JsRuntime;
 use super::builtins::object::PropertyName;
 use super::coroutine::{
-    CoroutineCode, Instr, IteratorClose, LoopBinding, LoopInfo, PatternRegion, SuspendKind,
+    CleanupRegion, CoroutineCode, Instr, IteratorClose, LoopBinding, LoopInfo, SuspendKind,
     awaited_result_name, next_result_name, temp_name,
 };
 use super::eval::{AssignmentReference, Completion};
@@ -268,8 +268,8 @@ impl Coroutine {
         }
     }
 
-    fn clear_pattern_region(&mut self, region: PatternRegion, abrupt: bool) {
-        let PatternRegion { slot, temps } = region;
+    fn clear_temporary_region(&mut self, region: CleanupRegion, abrupt: bool) {
+        let CleanupRegion { slot, temps } = region;
         self.clear_hidden(&format!("%i{slot}"));
         self.clear_hidden(&format!("%n{slot}"));
         self.clear_hidden(&format!("%o{slot}"));
@@ -283,12 +283,12 @@ impl Coroutine {
         }
     }
 
-    fn clear_abandoned_pattern_regions(&mut self) {
+    fn clear_abandoned_temporary_regions(&mut self) {
         self.clear_pattern_references();
         while let Some(entry) = self.loops.pop() {
             self.clear_for_in_cursor(entry.info.for_in_slot);
-            if let Some(region) = entry.info.pattern {
-                self.clear_pattern_region(region, true);
+            if let Some(region) = entry.info.cleanup {
+                self.clear_temporary_region(region, true);
             }
         }
         // A step limit may interrupt between ForInInit and EnterLoop. Such
@@ -508,7 +508,7 @@ impl JsRuntime {
     pub(super) fn finish_coroutine(&mut self, id: usize) {
         if let Some(Some(coroutine)) = self.coroutines.get_mut(id) {
             coroutine.state = CoState::Done;
-            coroutine.clear_abandoned_pattern_regions();
+            coroutine.clear_abandoned_temporary_regions();
             coroutine.environment.clear();
             coroutine.loops.clear();
             coroutine.handlers.clear();
@@ -658,7 +658,7 @@ impl JsRuntime {
         self.resume_scopes(depth);
         if matches!(result, Ok(CoStep::Complete(_)) | Err(_)) {
             coroutine.state = CoState::Done;
-            coroutine.clear_abandoned_pattern_regions();
+            coroutine.clear_abandoned_temporary_regions();
             coroutine.environment.clear();
             coroutine.loops.clear();
             coroutine.handlers.clear();
@@ -868,6 +868,37 @@ impl JsRuntime {
                 co.pc += 1;
                 Ok(Flow::Next)
             }
+            Instr::ClassOpen { binding, info } => {
+                co.loops.push(LoopEntry {
+                    info,
+                    scope_depth: self.environment.len(),
+                    handler_depth: co.handlers.len(),
+                    closable: false,
+                });
+                self.push_class_scope(binding.as_deref());
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ClassFinish { class, target } => {
+                // On an error the region stays on the unwind stack. On success
+                // its result remains rooted while all heritage temporaries and
+                // the class's inner name scope are released by this coroutine.
+                let value = self.evaluate_class_in_active_scope(
+                    dom,
+                    class.binding.as_deref(),
+                    class.function_name.as_deref(),
+                    Some(&class.heritage),
+                    &class.elements,
+                )?;
+                self.attach_function_source(&value, &class.source);
+                co.set_hidden(&target, value);
+                self.environment.pop();
+                let entry = co.loops.pop().expect("class has its cleanup region");
+                let region = entry.info.cleanup.expect("class temporary region");
+                co.clear_temporary_region(region, false);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
             Instr::PatternOpen { source, info } => {
                 let slot = info.iterator.expect("pattern has an iterator").slot;
                 // Start cleanup before GetIterator so an abrupt acquisition
@@ -906,7 +937,7 @@ impl JsRuntime {
                 Ok(Flow::Next)
             }
             Instr::ObjectPatternOpen { source, info } => {
-                let slot = info.pattern.expect("object pattern region").slot;
+                let slot = info.cleanup.expect("object pattern region").slot;
                 co.loops.push(LoopEntry {
                     info,
                     scope_depth: self.environment.len(),
@@ -973,7 +1004,7 @@ impl JsRuntime {
             }
             Instr::PatternFinish { slot } => {
                 let entry = co.loops.pop().expect("pattern has its unwind region");
-                let region = entry.info.pattern.expect("pattern has a cleanup region");
+                let region = entry.info.cleanup.expect("pattern has a cleanup region");
                 debug_assert_eq!(region.slot, slot);
                 // Pop before calling return: an abrupt close must not close it twice.
                 let result = if entry.closable {
@@ -981,7 +1012,7 @@ impl JsRuntime {
                 } else {
                     Ok(())
                 };
-                co.clear_pattern_region(region, result.is_err());
+                co.clear_temporary_region(region, result.is_err());
                 result?;
                 co.pc += 1;
                 Ok(Flow::Next)
@@ -1449,7 +1480,7 @@ impl JsRuntime {
         want_value: bool,
     ) -> Result<Option<JsValue>, JsError> {
         let entry = co.loops.last().expect("pattern has its unwind region");
-        debug_assert!(entry.info.pattern.is_some_and(|region| region.slot == slot));
+        debug_assert!(entry.info.cleanup.is_some_and(|region| region.slot == slot));
         if !entry.closable {
             return Ok(None);
         }
@@ -1612,8 +1643,8 @@ impl JsRuntime {
                 {
                     return Ok(flow);
                 }
-                if let Some(region) = entry.info.pattern {
-                    co.clear_pattern_region(region, true);
+                if let Some(region) = entry.info.cleanup {
+                    co.clear_temporary_region(region, true);
                 }
                 continue;
             }
@@ -1646,8 +1677,8 @@ impl JsRuntime {
                     {
                         return Ok(flow);
                     }
-                    if let Some(region) = entry.info.pattern {
-                        co.clear_pattern_region(region, true);
+                    if let Some(region) = entry.info.cleanup {
+                        co.clear_temporary_region(region, true);
                     }
                 }
                 (Abrupt::Jump { .. }, None) => {

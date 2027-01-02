@@ -112,6 +112,16 @@ impl JsRuntime {
         super_class: Option<&Expr>,
         elements: &[ClassElement],
     ) -> Result<JsValue, JsError> {
+        self.push_class_scope(name);
+        let result =
+            self.evaluate_class_in_active_scope(dom, name, function_name, super_class, elements);
+        self.environment.pop();
+        result
+    }
+
+    /// The immutable inner name is in its TDZ while heritage is evaluated.
+    /// A coroutine pushes this same scope before its first suspension.
+    pub(super) fn push_class_scope(&mut self, name: Option<&str>) {
         // 1. The class scope holds the immutable inner name binding. It exists
         // while the heritage is evaluated, when the binding is still in its
         // temporal dead zone (§15.7.14 steps 2-8).
@@ -132,14 +142,22 @@ impl JsRuntime {
         }
         self.environment
             .push(Rc::new(RefCell::new(class_environment)));
-        // Heritage, constructor and prototype are held in Rust while
-        // computed keys and subsequent method allocations can run script/GC.
-        // The inner class name remains in its TDZ until method definition is
-        // done, and an anonymous class has no binding at all.
+    }
+
+    /// Finish the class in its already-active lexical scope, keeping
+    /// temporary constructor/prototype values rooted across script and GC.
+    /// The caller owns restoration of the environment, including abrupt exits.
+    pub(super) fn evaluate_class_in_active_scope(
+        &mut self,
+        dom: &mut Dom,
+        name: Option<&str>,
+        function_name: Option<&str>,
+        super_class: Option<&Expr>,
+        elements: &[ClassElement],
+    ) -> Result<JsValue, JsError> {
         let roots = self.transient_roots.len();
         let result = self.evaluate_class_in_scope(dom, name, function_name, super_class, elements);
         self.transient_roots.truncate(roots);
-        self.environment.pop();
         result
     }
 

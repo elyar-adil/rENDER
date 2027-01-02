@@ -1197,3 +1197,58 @@ fn suspended_binding_pattern_holds_iterator_and_closes_on_abrupt_resume() {
         "next,default,next,close,7,3,true,next,default,close,stop"
     );
 }
+
+#[test]
+fn suspending_class_heritage_preserves_inner_tdz_and_naming() {
+    assert_eq!(
+        ok(r"
+class Base { value(){return 3} }
+let saved;
+async function f(){
+    class C extends (saved=()=>C, await Promise.resolve(Base)){
+        static [(()=>{try{C;log.push('wrong')}catch(e){log.push(e.name)}return 'ok'})()]=7;
+        value(){return super.value()+1}
+    }
+    let original=C;
+    C=5;
+    log.push(saved()===original, original.ok,new original().value(),C);
+    let Named=class extends (await Base) {};
+    let Assigned;
+    Assigned=class extends (await Base) {};
+    let obj={Prop:class extends (await Base) {}};
+    log.push(Named.name,Assigned.name,obj.Prop.name);
+    try{class Bad extends (await Bad) {} log.push('wrong')}catch(e){log.push(e.name)}
+    log.push('done');
+}
+f();log.push('sync');
+
+
+"),
+        "sync,ReferenceError,true,7,4,5,Named,Assigned,Prop,ReferenceError,done"
+    );
+}
+
+#[test]
+fn suspending_class_heritage_closes_scope_on_invalid_or_abrupt_resume() {
+    assert_eq!(
+        ok(r"
+class Parent{}
+let capture;
+function* g(){
+    try {
+        class K extends (capture=()=>K,yield 'heritage'){ static own=9 }
+        log.push(new K() instanceof Parent,K.own,capture()===K);
+        yield K.name;
+    }catch(e){log.push(e.name)}
+    finally{log.push('finally')}
+}
+let a=g();log.push(a.next().value);try{capture()}catch(e){log.push(e.name)}
+log.push(a.next(Parent).value,a.next().done);
+let b=g();log.push(b.next().value,b.next(4).done);try{capture()}catch(e){log.push(e.name)}
+let c=g();log.push(c.next().value,c.return('cancel').value);try{capture()}catch(e){log.push(e.name)}
+
+
+"),
+        "heritage,ReferenceError,true,9,true,finally,K,true,TypeError,finally,heritage,true,ReferenceError,finally,heritage,cancel,ReferenceError"
+    );
+}
