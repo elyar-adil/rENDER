@@ -2522,8 +2522,12 @@ impl<'a> Builder<'a> {
         coordinate_space: PaintCoordinateSpace,
     ) {
         let palette = self.palette_for(style);
+        // A preserved tab is a nonprinting shift; layout gives it a separate
+        // fragment with the real tab-stop width instead of shaping a fallback
+        // glyph. Keep its source text for selection and DOM geometry.
+        let shape_text = if text.text == "\t" { "" } else { &text.text };
         let run = self.shaper.shape_spaced(
-            &text.text,
+            shape_text,
             &text.font.request(),
             text.font_size,
             PhysicalPoint {

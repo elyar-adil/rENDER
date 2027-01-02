@@ -130,7 +130,14 @@ impl Solver<'_> {
                 FragmentKind::Text(_) => fragment.rect,
             };
             if !state.clips.x {
-                for edge in [fragment.rect.right(), margin.right()] {
+                let hanging_right = match &fragment.kind {
+                    FragmentKind::Text(data) => data.hanging_right,
+                    FragmentKind::Box(_) => 0.0,
+                };
+                for edge in [
+                    fragment.rect.right() - hanging_right,
+                    margin.right() - hanging_right,
+                ] {
                     if edge.is_finite() {
                         size.width = size.width.max(edge - self.initial_containing_rect.origin.x);
                     }

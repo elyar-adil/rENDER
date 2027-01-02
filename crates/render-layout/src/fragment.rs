@@ -149,6 +149,12 @@ impl StoredFontRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragmentData {
+    /// Hanging white-space advances excluded from scrollable overflow at the
+    /// physical left and right edges. Painted and selection geometry remain
+    /// unchanged; these values travel with the fragment through relayout.
+    pub hanging_left: f32,
+    pub hanging_right: f32,
+
     /// The run in display order for a left-to-right painter. An odd-level
     /// bidirectional run has already been reversed by layout (UAX #9 L2), so
     /// the painter must not apply bidi reordering a second time.

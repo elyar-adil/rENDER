@@ -1209,7 +1209,7 @@ pub fn widest_unbreakable_run(
     widest
 }
 
-/// CSS document whitespace, not the broader Unicode White_Space property.
+/// CSS document whitespace, not the broader Unicode `White_Space` property.
 /// Nonbreaking and ideographic spaces are not collapsible.
 pub(crate) const fn collapsible_character(character: char) -> bool {
     matches!(character, ' ' | '\t' | '\r' | '\n' | '\u{000c}')

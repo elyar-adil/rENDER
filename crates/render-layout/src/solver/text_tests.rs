@@ -1043,3 +1043,122 @@ fn inherited_line_height_lengths_use_declaration_font_but_numbers_use_child_font
         );
     }
 }
+
+#[test]
+fn source_white_space_preserves_runs_and_forced_segment_breaks() {
+    for (mode, expected, lines) in [
+        ("normal", "A B C", 1),
+        ("nowrap", "A B C", 1),
+        ("pre", "A  BC", 2),
+        ("pre-wrap", "A  BC", 2),
+        ("break-spaces", "A  BC", 2),
+        ("pre-line", "A BC", 2),
+    ] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id=d>A  B\nC</div>",
+            &format!("{RESET} #d{{font:16px/20px monospace;white-space:{mode};width:200px}}"),
+            400.0,
+        );
+        let runs = text_runs(&layout);
+        let actual = runs
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>();
+        assert_eq!(actual, expected, "{mode}: {runs:?}");
+        let heights = runs
+            .iter()
+            .map(|(_, rect)| rect.origin.y.to_bits())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(heights.len(), lines, "{mode}: {runs:?}");
+    }
+}
+
+#[test]
+fn trailing_ideographic_space_paints_on_preceding_line_and_hangs_for_alignment() {
+    let (_, _, layout) = pipeline(
+        "<!doctype html><div id=d>A<span>&#x3000;</span>B</div>",
+        &format!("{RESET} #d{{font:16px/20px monospace;width:20px;text-align:center}}"),
+        400.0,
+    );
+    let runs = text_runs(&layout);
+    assert_eq!(
+        runs.iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>(),
+        "A\u{3000}B"
+    );
+    assert_eq!(
+        runs[0].1.origin.y, runs[1].1.origin.y,
+        "separator hangs on first line: {runs:?}"
+    );
+    assert!(
+        runs[1].1.right() > 20.0,
+        "the glyph keeps its width: {runs:?}"
+    );
+    assert_eq!(runs[0].1.origin.x, (20.0 - runs[0].1.size.width) / 2.0);
+    assert!(runs[2].1.origin.y > runs[0].1.origin.y, "{runs:?}");
+}
+
+#[test]
+fn break_spaces_wraps_preserved_separators_but_pre_does_not() {
+    for (mode, wraps) in [("pre", false), ("break-spaces", true)] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id=d>A   B</div>",
+            &format!("{RESET} #d{{font:16px/20px monospace;width:12px;white-space:{mode}}}"),
+            400.0,
+        );
+        let runs = text_runs(&layout);
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            "A   B"
+        );
+        assert_eq!(
+            runs.last().unwrap().1.origin.y > runs[0].1.origin.y,
+            wraps,
+            "{mode}: {runs:?}"
+        );
+    }
+}
+
+#[test]
+fn normal_line_removes_only_trailing_ogham_one_preserves_interior() {
+    let (_, _, layout) = pipeline(
+        "<!doctype html><div>A&#x1680;B&#x1680;<br>C&#x1680;</div>",
+        &format!("{RESET} div{{font:16px/20px monospace;width:200px}}"),
+        400.0,
+    );
+    let runs = text_runs(&layout);
+    assert_eq!(
+        runs.iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>(),
+        "A\u{1680}BC",
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn preserved_tabs_advance_to_next_tab_stop_and_retain_their_source() {
+    for (tab_size, expected) in [("4", 38.4), ("40px", 40.0), ("0", 9.6)] {
+        let (_, _, layout) = pipeline(
+            "<div id=d>X	Y</div>",
+            &format!(
+                "{RESET} #d{{font:16px/20px monospace;width:200px;white-space:pre;tab-size:{tab_size}}}"
+            ),
+            400.0,
+        );
+        let runs = text_runs(&layout);
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            "X	Y"
+        );
+        assert!(
+            (runs.last().unwrap().1.origin.x - expected).abs() < 0.01,
+            "{tab_size}: {runs:?}"
+        );
+    }
+}

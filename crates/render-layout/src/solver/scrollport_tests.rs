@@ -1432,3 +1432,22 @@ fn observed_auto_vertical_scrollbar_contributes_to_intrinsic_ancestors() {
         }
     }
 }
+
+#[test]
+fn hanging_preserved_spaces_do_not_extend_horizontal_scrollable_overflow() {
+    for (mode, expected_overflow) in [("pre-wrap", false), ("pre", true), ("break-spaces", true)] {
+        let (doc, _, layout) = pipeline(
+            "<div id=d>ABCDE <span>FGH</span></div>",
+            &format!(
+                "{RESET} #d{{width:48px;height:100px;font:16px/20px monospace;white-space:{mode};overflow:auto}}"
+            ),
+            400.0,
+        );
+        let p = scrollport(&layout, find(&doc.dom, "#d"));
+        assert_eq!(
+            p.scrollable.width > p.clip.size.width + 0.01,
+            expected_overflow,
+            "{mode}: {p:?}"
+        );
+    }
+}

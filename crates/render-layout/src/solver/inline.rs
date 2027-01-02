@@ -234,6 +234,147 @@ pub(super) const fn align_offset(align: AlignItems, line_cross: f32, item_cross:
     }
 }
 
+#[derive(Clone, Copy)]
+struct TabStops {
+    interval: f32,
+    half_ch: f32,
+}
+
+impl TabStops {
+    fn advance(self, position: f32) -> f32 {
+        if self.interval <= 0.0 {
+            return 0.0;
+        }
+        let advance = self.interval - position.rem_euclid(self.interval);
+        if advance < self.half_ch {
+            advance + self.interval
+        } else {
+            advance
+        }
+    }
+}
+
+/// Used white-space mode for one typographic unit. It is resolved once
+/// per text node, not by looking up computed styles for every line sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InlineWhitespace {
+    #[default]
+    Collapse,
+    PreLine,
+    Pre,
+    PreWrap,
+    BreakSpaces,
+}
+
+impl InlineWhitespace {
+    fn preserves_spaces(self) -> bool {
+        matches!(self, Self::Pre | Self::PreWrap | Self::BreakSpaces)
+    }
+
+    fn preserves_breaks(self) -> bool {
+        self != Self::Collapse
+    }
+
+    fn from_style(style: Option<&ComputedStyle>) -> Self {
+        match style
+            .and_then(|style| style.get("white-space"))
+            .map(|value| value.css_text().trim())
+        {
+            Some("pre-line") => Self::PreLine,
+            Some("pre") => Self::Pre,
+            Some("pre-wrap") => Self::PreWrap,
+            Some("break-spaces") => Self::BreakSpaces,
+            _ => Self::Collapse,
+        }
+    }
+}
+
+/// CSS Text 3 §4.1: all Unicode Zs other than U+0020 and U+00A0.
+fn other_space_separator(character: char) -> bool {
+    matches!(
+        character,
+        '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct HangMetrics {
+    always: f32,
+    conditional: f32,
+}
+
+impl HangMetrics {
+    fn add(&mut self, mode: InlineWhitespace, width: f32) {
+        if mode == InlineWhitespace::PreWrap {
+            self.conditional += width;
+        } else {
+            self.always += width;
+        }
+    }
+}
+
+impl InlineAtom<'_> {
+    fn collapses(self) -> bool {
+        self.atomic.is_none()
+            && !self.whitespace.preserves_spaces()
+            && collapsible_character(self.character)
+            && !self.forced_break
+    }
+
+    fn can_hang(self, character: char) -> bool {
+        if self.atomic.is_some() || self.forced_break {
+            return false;
+        }
+        matches!(
+            self.whitespace,
+            InlineWhitespace::Collapse | InlineWhitespace::PreLine | InlineWhitespace::PreWrap
+        ) && (character == ' ' || character == '\t' || other_space_separator(character))
+    }
+
+    fn removable_ogham(self, character: char) -> bool {
+        character == '\u{1680}' && !self.whitespace.preserves_spaces()
+    }
+}
+
+fn break_spaces_after(atoms: &[InlineAtom<'_>], at: usize) -> bool {
+    at > 0
+        && at < atoms.len()
+        && atoms[at].line_breaking.wrap
+        && atoms[at - 1].whitespace == InlineWhitespace::BreakSpaces
+        && atoms[at - 1].atomic.is_none()
+        && !atoms[at - 1].forced_break
+        && matches!(atoms[at - 1].character, ' ' | '\t')
+}
+
+fn inline_source_characters(
+    text: &str,
+    mode: InlineWhitespace,
+) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut previous_cr = false;
+    text.chars().filter_map(move |character| {
+        let paired_lf = previous_cr && character == '\n';
+        previous_cr = character == '\r';
+        if mode.preserves_breaks() && paired_lf {
+            return None;
+        }
+        Some((
+            character,
+            mode.preserves_breaks() && matches!(character, '\r' | '\n'),
+        ))
+    })
+}
+
+/// One immutable line-alignment invocation; all geometry belongs to the
+/// same inline formatting context.
+#[derive(Clone, Copy)]
+struct InlineLineAlignment<'a> {
+    containing: PhysicalRect,
+    text_align: TextAlign,
+    line_bands: &'a [(f32, f32)],
+    forced_line_ends: &'a [usize],
+    rtl: bool,
+}
+
 pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
     let mut end = start + 1;
     while let Some(next) = atoms.get(end) {
@@ -241,7 +382,7 @@ pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
         if next.forced_break
             || next.atomic.is_some()
             || previous.atomic.is_some()
-            || collapsible_character(next.character)
+            || next.collapses()
             || next.break_before == InlineBreak::Normal
         {
             break;
@@ -274,14 +415,16 @@ fn inline_break_context(atoms: &[InlineAtom]) -> BreakContext {
 
 fn assign_inline_breaks(atoms: &mut [InlineAtom]) {
     let context = inline_break_context(atoms);
-    for (at, atom) in atoms.iter_mut().enumerate() {
-        atom.break_before = if context.opportunity(at, false).is_break() {
-            InlineBreak::Normal
-        } else if context.emergency(at) {
-            InlineBreak::Emergency
-        } else {
-            InlineBreak::Prohibited
-        };
+    for at in 0..atoms.len() {
+        let opportunity =
+            if context.opportunity(at, false).is_break() || break_spaces_after(atoms, at) {
+                InlineBreak::Normal
+            } else if context.emergency(at) {
+                InlineBreak::Emergency
+            } else {
+                InlineBreak::Prohibited
+            };
+        atoms[at].break_before = opportunity;
     }
 }
 
@@ -725,11 +868,7 @@ impl<'a> Solver<'a> {
         let simple_boundary_context = !rtl
             && floats.is_empty()
             && !container_style.is_some_and(super::inline_geometry::clips_or_reorders_line);
-        if atoms.is_empty()
-            || atoms.iter().all(|atom| {
-                atom.atomic.is_none() && !atom.forced_break && collapsible_character(atom.character)
-            })
-        {
+        if atoms.is_empty() || atoms.iter().all(|atom| atom.collapses()) {
             // Invisible line boxes still own a real zero-height cursor. No
             // glyph, text atom or synthetic line height is introduced.
             let left_aligned = matches!(
@@ -769,7 +908,7 @@ impl<'a> Solver<'a> {
         // an auto-height ancestor would otherwise absorb.
         let has_in_flow_line_content = atoms.iter().any(|atom| match atom.atomic {
             Some(node) => !self.is_out_of_flow(node),
-            None => atom.forced_break || !collapsible_character(atom.character),
+            None => atom.forced_break || !atom.collapses(),
         });
         let ends_with_forced_break = atoms
             .iter()
@@ -777,7 +916,7 @@ impl<'a> Solver<'a> {
             // An out-of-flow placeholder after the break is not line content,
             // so it must not hide the forced break that ended the last line.
             .filter(|atom| !atom.atomic.is_some_and(|node| self.is_out_of_flow(node)))
-            .find(|atom| atom.forced_break || !collapsible_character(atom.character))
+            .find(|atom| atom.forced_break || !atom.collapses())
             .is_some_and(|atom| atom.forced_break);
 
         let mut text = self.inline_text_context(source, containing.size.width);
@@ -827,6 +966,7 @@ impl<'a> Solver<'a> {
         // narrow it and `text-indent` moves one of its edges, so alignment
         // must use the band the line was actually filled into.
         let mut line_bands = vec![(line_left, line_right)];
+        let mut forced_line_ends = Vec::new();
         let mut line_top = line_y;
         let mut line_capacity =
             inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
@@ -860,6 +1000,7 @@ impl<'a> Solver<'a> {
             boundaries.place(cursor, line_index, line_x, pending_space.is_some());
             let atom = atoms[cursor];
             if atom.forced_break {
+                forced_line_ends.push(line_index);
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                 boundaries.resolve_pending(line_index, 0.0);
                 let (height, ascent) =
@@ -1068,13 +1209,17 @@ impl<'a> Solver<'a> {
                         InlineBidiPlacement {
                             line: line_index,
                             level: atom.bidi_level,
+                            leading_hang: HangMetrics::default(),
+                            trailing_hang: HangMetrics::default(),
+                            all_hangable: false,
+                            removable_ogham: false,
                         },
                     );
                 }
                 cursor += 1;
                 continue;
             }
-            if collapsible_character(atom.character) {
+            if atom.collapses() {
                 if pending_space.is_some() {
                     boundaries.ambiguous_pending(line_index);
                 }
@@ -1085,14 +1230,24 @@ impl<'a> Solver<'a> {
 
             let segment_end = inline_segment_end(&atoms, cursor);
             let segment = &atoms[cursor..segment_end];
-            let segment_width = self.measure_inline_segment(segment, previous_unit.as_ref());
-            if line_used.abs() < f32::EPSILON && line_overflows(0.0, segment_width, line_capacity) {
+            let (segment_width, trailing_hang, all_hangable) = self.measure_inline_segment(
+                segment,
+                previous_unit.as_ref(),
+                line_used
+                    + if rtl {
+                        containing.right() - line_right
+                    } else {
+                        line_left - containing.origin.x
+                    },
+            );
+            let fit_width = (segment_width - trailing_hang).max(0.0);
+            if line_used.abs() < f32::EPSILON && line_overflows(0.0, fit_width, line_capacity) {
                 (line_left, line_right) = indented_line_band(
                     floats,
                     containing,
                     &mut line_y,
                     current_line_height,
-                    segment_width,
+                    fit_width,
                     line_indent,
                     rtl,
                 );
@@ -1117,8 +1272,9 @@ impl<'a> Solver<'a> {
             // inline_segment_end stops at the first ordinary opportunity.
             // Try the entire segment on a new line before emergency wrapping.
             if segment[0].line_breaking.wrap
+                && !all_hangable
                 && line_used > 0.0
-                && line_overflows(line_used + space_width, segment_width, line_capacity)
+                && line_overflows(line_used + space_width, fit_width, line_capacity)
             {
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                 boundaries.resolve_pending(line_index, 0.0);
@@ -1194,14 +1350,37 @@ impl<'a> Solver<'a> {
                 // decision would leave a wrapped character carrying the tracking
                 // of the line it just left.
                 let typography = inline_typography(atom);
-                let bare = self.measure_inline_character(atom.character, atom.style);
-                let extra = spacing_before(
-                    atom.character,
-                    typography,
-                    bare,
-                    false,
-                    previous_unit.as_ref(),
-                );
+                let preserved_tab = atom.character == '\t' && atom.whitespace.preserves_spaces();
+                let tab_source = if preserved_tab {
+                    self.formatting
+                        .get(atom.formatting_node)
+                        .and_then(|node| node.style_source)
+                } else {
+                    None
+                };
+                let bare = if preserved_tab {
+                    self.tab_stops(tab_source, typography).advance(
+                        line_used
+                            + if rtl {
+                                containing.right() - line_right
+                            } else {
+                                line_left - containing.origin.x
+                            },
+                    )
+                } else {
+                    self.measure_inline_character(atom.character, atom.style)
+                };
+                let extra = if preserved_tab {
+                    0.0
+                } else {
+                    spacing_before(
+                        atom.character,
+                        typography,
+                        bare,
+                        false,
+                        previous_unit.as_ref(),
+                    )
+                };
                 // CSS Overflow 3 §3.1: room for the ellipsis is reserved out of
                 // the text rather than added to it, so the character that would
                 // collide with it is the one that gets dropped.
@@ -1218,7 +1397,11 @@ impl<'a> Solver<'a> {
                 let limit = ellipsis.map_or(line_capacity, |(ellipsis, _)| {
                     (line_capacity - ellipsis).max(0.0)
                 });
-                let overflows = line_overflows(line_used, bare + extra, limit);
+                // A sequence of trailing separators fits on the preceding
+                // line. Its visible advances remain in the fragment; if a
+                // subsequent nonseparator fits, the sequence becomes interior.
+                let overflows = !atom.can_hang(atom.character)
+                    && line_overflows(line_used, bare + extra, limit);
                 // CSS Text 3 §3: `white-space: pre` and `nowrap` forbid
                 // wrapping, so an overflowing unit overflows the line even
                 // when UAX #14 placed a soft wrap opportunity before it. The
@@ -1265,7 +1448,15 @@ impl<'a> Solver<'a> {
                     line_used = 0.0;
                     line_capacity =
                         inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
-                    width = bare.max(0.0);
+                    width = if preserved_tab {
+                        self.tab_stops(tab_source, typography).advance(if rtl {
+                            containing.right() - line_right
+                        } else {
+                            line_left - containing.origin.x
+                        })
+                    } else {
+                        bare.max(0.0)
+                    };
                     // §7.2 excludes tracking at the start of a line, which is
                     // exactly what the character a wrap just moved starts.
                     leading_spacing = 0.0;
@@ -1410,11 +1601,16 @@ impl<'a> Solver<'a> {
             (TextAlign::End, true) => TextAlign::Left,
             (value, _) => value,
         };
+        forced_line_ends.push(line_index);
         self.finish_inline_lines(
             &fragments,
-            containing,
-            text_align,
-            &line_bands,
+            InlineLineAlignment {
+                containing,
+                text_align,
+                line_bands: &line_bands,
+                forced_line_ends: &forced_line_ends,
+                rtl,
+            },
             &mut boundaries,
         );
         self.store_inline_boundaries(source.container_fragment, containing, boundaries);
@@ -1823,14 +2019,19 @@ impl<'a> Solver<'a> {
     /// against the line's own band, not the whole containing block, because a
     /// float can leave one side of the line box shorter; in an RTL paragraph a
     /// right float's left edge is the start edge of the remaining text.
-    pub(super) fn finish_inline_lines(
+    fn finish_inline_lines(
         &mut self,
         fragments: &[FragmentId],
-        containing: PhysicalRect,
-        text_align: TextAlign,
-        line_bands: &[(f32, f32)],
+        alignment: InlineLineAlignment<'_>,
         boundaries: &mut BoundaryTracker,
     ) {
+        let InlineLineAlignment {
+            containing,
+            text_align,
+            line_bands,
+            forced_line_ends,
+            rtl,
+        } = alignment;
         let needs_work = line_bands.iter().any(|(left, right)| {
             (*left - containing.origin.x).abs() > f32::EPSILON
                 || (*right - containing.right()).abs() > f32::EPSILON
@@ -1842,9 +2043,12 @@ impl<'a> Solver<'a> {
                 | TextAlign::LegacyCenter
                 | TextAlign::LegacyRight
         ) || fragments.iter().any(|fragment| {
-            self.inline_bidi
-                .get(fragment)
-                .is_some_and(|placement| placement.level % 2 == 1)
+            self.inline_bidi.get(fragment).is_some_and(|placement| {
+                placement.level % 2 == 1
+                    || placement.removable_ogham
+                    || placement.trailing_hang.always > 0.0
+                    || placement.trailing_hang.conditional > 0.0
+            })
         });
         if !needs_work {
             for fragment in fragments {
@@ -1852,13 +2056,13 @@ impl<'a> Solver<'a> {
             }
             return;
         }
-        let mut lines: BTreeMap<usize, Vec<(FragmentId, u8)>> = BTreeMap::new();
+        let mut lines: BTreeMap<usize, Vec<(FragmentId, InlineBidiPlacement)>> = BTreeMap::new();
         for fragment in fragments {
             if let Some(placement) = self.inline_bidi.remove(fragment) {
                 lines
                     .entry(placement.line)
                     .or_default()
-                    .push((*fragment, placement.level));
+                    .push((*fragment, placement));
             }
         }
         for (line, units) in lines {
@@ -1870,11 +2074,22 @@ impl<'a> Solver<'a> {
             else {
                 continue;
             };
-            let levels: Vec<Level> = units.iter().map(|(_, level)| Level::from(*level)).collect();
+            let levels: Vec<Level> = units
+                .iter()
+                .map(|(_, placement)| Level::from(placement.level))
+                .collect();
             let order = BidiInfo::reorder_visual(&levels);
+            let (band_left, band_right) = line_bands
+                .get(line)
+                .copied()
+                .unwrap_or((containing.origin.x, containing.right()));
+            let capacity = (band_right - band_left).max(0.0);
+            let forced = forced_line_ends.binary_search(&line).is_ok();
+            let hanging = self.hanging_visual_line(&units, &order, capacity, forced, rtl);
             let mut cursor_x = start_x;
             for index in order {
-                let (fragment_id, level) = units[index];
+                let (fragment_id, placement) = units[index];
+                let level = placement.level;
                 let Some(rect) = self.inline_unit_rect(fragment_id) else {
                     continue;
                 };
@@ -1900,11 +2115,7 @@ impl<'a> Solver<'a> {
                 }
                 cursor_x += rect.size.width;
             }
-            let line_width = cursor_x - start_x;
-            let (band_left, band_right) = line_bands
-                .get(line)
-                .copied()
-                .unwrap_or((containing.origin.x, containing.right()));
+            let line_width = (cursor_x - start_x - hanging).max(0.0);
             let free = (band_right - band_left - line_width).max(0.0);
             let target_left = match text_align {
                 TextAlign::Start | TextAlign::Left | TextAlign::Justify | TextAlign::LegacyLeft => {
@@ -1913,7 +2124,7 @@ impl<'a> Solver<'a> {
                 TextAlign::End | TextAlign::Right | TextAlign::LegacyRight => band_left + free,
                 TextAlign::Center | TextAlign::LegacyCenter => band_left + free / 2.0,
             };
-            let offset = target_left - start_x;
+            let offset = target_left - start_x - if rtl { hanging } else { 0.0 };
             boundaries.shift_line(line, offset);
             if offset != 0.0 {
                 for (fragment, _) in &units {
@@ -1921,6 +2132,78 @@ impl<'a> Solver<'a> {
                 }
             }
         }
+    }
+
+    /// Compute the excluded inline-end width using the same visual order as
+    /// the subsequent placement, while preserving the actual glyph advances.
+    fn hanging_visual_line(
+        &mut self,
+        units: &[(FragmentId, InlineBidiPlacement)],
+        order: &[usize],
+        capacity: f32,
+        forced: bool,
+        rtl: bool,
+    ) -> f32 {
+        // CSS Text 3 §4.1.2: at the *visual* inline end, discard
+        // trailing collapsible Ogham marks, then hang other separators.
+        let visual_end = (0..order.len()).map(|n| order[if rtl { n } else { order.len() - 1 - n }]);
+        for index in visual_end.clone() {
+            let (id, placement) = units[index];
+            if !placement.removable_ogham {
+                break;
+            }
+            if let Some(fragment) = self.fragment_mut(id)
+                && let FragmentKind::Text(data) = &mut fragment.kind
+            {
+                data.text.clear();
+                fragment.rect.size.width = 0.0;
+            }
+        }
+        let total_width: f32 = units
+            .iter()
+            .filter_map(|(id, _)| self.inline_unit_rect(*id))
+            .map(|rect| rect.size.width)
+            .sum();
+        let mut hanging = 0.0_f32;
+        for index in visual_end {
+            let (id, placement) = units[index];
+            if self
+                .inline_unit_rect(id)
+                .is_some_and(|rect| rect.size.width == 0.0)
+                && placement.removable_ogham
+            {
+                continue;
+            }
+            let tail = if rtl == (placement.level % 2 == 1) {
+                placement.trailing_hang
+            } else {
+                placement.leading_hang
+            };
+            // pre-wrap conditionally hangs before forced line breaks;
+            // when it fits, the advance remains part of the line.
+            hanging += tail.always;
+            let conditional = if forced {
+                tail.conditional
+                    .min((total_width - hanging - capacity).max(0.0))
+            } else {
+                tail.conditional
+            };
+            hanging += conditional;
+            if tail.always + conditional > 0.0
+                && let Some(fragment) = self.fragment_mut(id)
+                && let FragmentKind::Text(data) = &mut fragment.kind
+            {
+                if rtl {
+                    data.hanging_left = tail.always + conditional;
+                } else {
+                    data.hanging_right = tail.always + conditional;
+                }
+            }
+            if !placement.all_hangable || conditional < tail.conditional {
+                break;
+            }
+        }
+        hanging
     }
 
     fn inline_unit_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
@@ -1950,26 +2233,108 @@ impl<'a> Solver<'a> {
         (atoms, boundaries)
     }
 
-    pub(super) fn measure_inline_segment(
-        &self,
+    /// CSS Text 3 §4.1.2 and §3: numbers are measured using the nearest
+    /// block container's space advance, including its letter/word spacing.
+    /// Resolve the authored tab-size only for an actual preserved tab.
+    fn tab_stops(&mut self, source: Option<NodeId>, typography: InlineTextStyle<'a>) -> TabStops {
+        use render_css::properties::{Display, DisplayBox, DisplayInside, DisplayOutside};
+        let mut ancestor = source;
+        while let Some(node) = ancestor {
+            let inline_only = matches!(
+                self.styles
+                    .get(&node)
+                    .and_then(|style| style.typed("display")),
+                Some(TypedPropertyValue::Display(
+                    Display::Normal {
+                        outside: DisplayOutside::Inline,
+                        inside: DisplayInside::Flow,
+                        ..
+                    } | Display::Box(DisplayBox::Contents)
+                ))
+            );
+            if !inline_only {
+                break;
+            }
+            ancestor = self.dom.parent(node);
+        }
+        let block = ancestor.map_or(typography, |node| self.inline_text_style(Some(node)));
+        let space = (self.measure_inline_character(' ', block.style)
+            + block.spacing.letter_spacing
+            + block.spacing.word_spacing)
+            .max(0.0);
+        let half_ch = self.measure_inline_character('0', block.style) * 0.5;
+        let style = source.and_then(|node| self.styles.get(&node));
+        let value = style
+            .and_then(|s| s.get("tab-size"))
+            .map_or("8", |v| v.css_text())
+            .trim();
+        let interval = if let Ok(number) = value.parse::<f32>() {
+            number * space
+        } else {
+            let zoom = style.map_or(1.0, ComputedStyle::effective_zoom);
+            let context = text_length_context(
+                typography.style.font_size / zoom,
+                None,
+                self.options.root_font_size,
+                self.options.viewport,
+            );
+            resolve_length_expr(value, &context)
+                .ok()
+                .map_or(8.0 * space, |v| length_to_f32(v) * zoom)
+        };
+        TabStops {
+            interval: if interval.is_finite() && interval >= 0.0 {
+                interval
+            } else {
+                8.0 * space
+            },
+            half_ch,
+        }
+    }
+
+    fn tab_atom_advance(&mut self, atom: &InlineAtom<'a>, position: f32) -> f32 {
+        let source = self
+            .formatting
+            .get(atom.formatting_node)
+            .and_then(|node| node.style_source);
+        self.tab_stops(source, inline_typography(atom))
+            .advance(position)
+    }
+
+    fn measure_inline_segment(
+        &mut self,
         segment: &[InlineAtom<'a>],
         previous: Option<&PreviousUnit<'a>>,
-    ) -> f32 {
+        line_offset: f32,
+    ) -> (f32, f32, bool) {
         let mut previous = previous.copied();
         let mut width = 0.0;
+        let mut trailing_hang = 0.0;
+        let mut all_hangable = true;
         for atom in segment {
-            width += self.measure_inline_unit(
-                atom.character,
-                inline_typography(atom),
-                atom.atomic.is_some(),
-                previous.as_ref(),
-            );
+            let advance = if atom.character == '\t' && atom.whitespace.preserves_spaces() {
+                self.tab_atom_advance(atom, line_offset + width)
+            } else {
+                self.measure_inline_unit(
+                    atom.character,
+                    inline_typography(atom),
+                    atom.atomic.is_some(),
+                    previous.as_ref(),
+                )
+            };
+            width += advance;
+            if atom.can_hang(atom.character) {
+                trailing_hang += advance;
+            } else {
+                trailing_hang = 0.0;
+                all_hangable = false;
+            }
             previous = Some(PreviousUnit {
                 typography: inline_typography(atom),
                 atomic: atom.atomic.is_some(),
             });
         }
-        width
+        (width, trailing_hang, all_hangable)
     }
 
     pub(super) fn measure_inline_character(&self, character: char, style: TextStyle<'_>) -> f32 {
@@ -2034,17 +2399,43 @@ impl<'a> Solver<'a> {
     }
 
     pub(super) fn intrinsic_text_width(
-        &self,
+        &mut self,
         text: &str,
         source: Option<NodeId>,
         style: InlineTextStyle<'a>,
     ) -> f32 {
         let preserves_whitespace = self.preserves_whitespace(source);
         if preserves_whitespace {
-            return self
-                .text_measurer
-                .measure_spaced(text, style.style, style.spacing)
-                .advance;
+            if text.contains('\t') {
+                let stops = self.tab_stops(source, style);
+                return text
+                    .split(['\r', '\n'])
+                    .map(|line| {
+                        let mut width = 0.0;
+                        let mut previous = None;
+                        for character in line.chars() {
+                            width += if character == '\t' {
+                                stops.advance(width)
+                            } else {
+                                self.measure_inline_unit(character, style, false, previous.as_ref())
+                            };
+                            previous = Some(PreviousUnit {
+                                typography: style,
+                                atomic: false,
+                            });
+                        }
+                        width
+                    })
+                    .fold(0.0_f32, f32::max);
+            }
+            return text
+                .split(['\r', '\n'])
+                .map(|line| {
+                    self.text_measurer
+                        .measure_spaced(line, style.style, style.spacing)
+                        .advance
+                })
+                .fold(0.0_f32, f32::max);
         }
         // With no letter or word spacing the total is the plain sum of the
         // run's advances. Collapse the white space exactly as the per-character
@@ -2394,7 +2785,9 @@ impl<'a> Solver<'a> {
     ) {
         let typography = self.inline_text_style(style_source);
         let line_breaking = self.line_break_options(style_source);
-        for character in text.chars() {
+        let whitespace =
+            InlineWhitespace::from_style(style_source.and_then(|source| self.styles.get(&source)));
+        for (character, forced_break) in inline_source_characters(text, whitespace) {
             if self.inline_characters >= self.options.limits.max_inline_characters {
                 self.diagnostics.push(LayoutDiagnostic {
                     node: source,
@@ -2408,7 +2801,8 @@ impl<'a> Solver<'a> {
                 formatting_node: node_id,
                 source,
                 character,
-                forced_break: false,
+                whitespace,
+                forced_break,
                 break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
@@ -2482,6 +2876,7 @@ impl<'a> Solver<'a> {
                 formatting_node: node_id,
                 source: node.source,
                 character: '\0',
+                whitespace: InlineWhitespace::Collapse,
                 forced_break: false,
                 break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
@@ -2503,6 +2898,7 @@ impl<'a> Solver<'a> {
                 formatting_node: node_id,
                 source: node.source,
                 character: '\n',
+                whitespace: InlineWhitespace::Collapse,
                 forced_break: true,
                 break_before: InlineBreak::Prohibited,
                 atomic: None,
@@ -2519,6 +2915,7 @@ impl<'a> Solver<'a> {
                 formatting_node: node_id,
                 source: node.source,
                 character: '\0',
+                whitespace: InlineWhitespace::Collapse,
                 forced_break: false,
                 break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
@@ -3432,12 +3829,17 @@ impl<'a> Solver<'a> {
         let typography = self.inline_text_style(node.style_source);
         let line_breaking = self.line_break_options(node.style_source);
         if let FormattingNodeKind::Text(text) = node.kind {
-            for character in text.chars() {
+            let whitespace = InlineWhitespace::from_style(
+                node.style_source
+                    .and_then(|source| self.styles.get(&source)),
+            );
+            for (character, forced_break) in inline_source_characters(&text, whitespace) {
                 atoms.push(InlineAtom {
                     formatting_node: node_id,
                     source: node.source,
                     character,
-                    forced_break: false,
+                    whitespace,
+                    forced_break,
                     break_before: InlineBreak::Prohibited,
                     atomic: None,
                     line_breaking,
@@ -3454,6 +3856,7 @@ impl<'a> Solver<'a> {
                 formatting_node: node_id,
                 source: node.source,
                 character: '\n',
+                whitespace: InlineWhitespace::Collapse,
                 forced_break: true,
                 break_before: InlineBreak::Prohibited,
                 atomic: None,
@@ -3473,6 +3876,7 @@ impl<'a> Solver<'a> {
                 // atomic wrap opportunities are added separately, respecting
                 // the surrounding white-space wrapping mode.
                 character: '\0',
+                whitespace: InlineWhitespace::Collapse,
                 forced_break: false,
                 break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
@@ -3522,6 +3926,7 @@ impl<'a> Solver<'a> {
         let mut start = 0_usize;
         for at in 1..atoms.len() {
             if context.opportunity(at, true).is_break()
+                || break_spaces_after(atoms, at)
                 || atoms[at].forced_break
                 || (atoms[at].line_breaking.wrap
                     && (atoms[at].atomic.is_some() || atoms[at - 1].atomic.is_some()))
@@ -3536,26 +3941,8 @@ impl<'a> Solver<'a> {
     /// CSS Text 3 §4.1: Unicode Zs except U+0020 and U+00A0. Other
     /// separators retain their glyph advances in text runs; only their
     /// trailing intrinsic contribution is omitted in hanging modes.
-    fn intrinsic_hanging_separator(&self, atom: &InlineAtom<'_>, minimum: bool) -> bool {
-        if atom.atomic.is_some()
-            || !matches!(
-                atom.character,
-                '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-            )
-        {
-            return false;
-        }
-        let mode = self
-            .formatting
-            .get(atom.formatting_node)
-            .and_then(|node| node.style_source)
-            .and_then(|source| self.styles.get(&source))
-            .and_then(|style| style.get("white-space"))
-            .map(|value| value.css_text())
-            .unwrap_or("normal");
-        // pre-wrap can conditionally hang before a forced line end: that
-        // contribution is excluded from min-content, not max-content.
-        matches!(mode, "normal" | "nowrap" | "pre-line") || (minimum && mode == "pre-wrap")
+    fn intrinsic_hanging_separator(atom: &InlineAtom<'_>, minimum: bool) -> bool {
+        atom.can_hang(atom.character) && (minimum || atom.whitespace != InlineWhitespace::PreWrap)
     }
 
     /// The width of `atoms[start..end]`, with its trailing white space hanging.
@@ -3567,8 +3954,8 @@ impl<'a> Solver<'a> {
         while trimmed > start
             && (atoms[trimmed - 1].forced_break
                 || (atoms[trimmed - 1].atomic.is_none()
-                    && (collapsible_character(atoms[trimmed - 1].character)
-                        || self.intrinsic_hanging_separator(&atoms[trimmed - 1], true))))
+                    && (atoms[trimmed - 1].collapses()
+                        || Self::intrinsic_hanging_separator(&atoms[trimmed - 1], true))))
         {
             trimmed -= 1;
         }
@@ -3581,6 +3968,9 @@ impl<'a> Solver<'a> {
                 // §7.2 treats a consecutive run of atomic inlines as a single
                 // typographic character unit, so nothing goes inside one.
                 Some(node) => self.atomic_outer_max_content_width(node),
+                None if atom.character == '\t' && atom.whitespace.preserves_spaces() => {
+                    self.tab_atom_advance(atom, width)
+                }
                 None => {
                     self.measure_inline_unit(atom.character, typography, false, previous.as_ref())
                 }
@@ -3654,13 +4044,13 @@ impl<'a> Solver<'a> {
                 has_content = true;
                 continue;
             }
-            if collapsible_character(atom.character) {
+            if atom.collapses() {
                 if has_content {
                     pending_space = Some(atom);
                 }
                 continue;
             }
-            if self.intrinsic_hanging_separator(&atom, false) {
+            if Self::intrinsic_hanging_separator(&atom, false) {
                 hanging_suffix_start.get_or_insert(line);
             } else {
                 hanging_suffix_start = None;
@@ -3680,12 +4070,16 @@ impl<'a> Solver<'a> {
                     atomic: false,
                 });
             }
-            line += self.measure_inline_unit(
-                atom.character,
-                inline_typography(&atom),
-                false,
-                previous.as_ref(),
-            );
+            line += if atom.character == '\t' && atom.whitespace.preserves_spaces() {
+                self.tab_atom_advance(&atom, line)
+            } else {
+                self.measure_inline_unit(
+                    atom.character,
+                    inline_typography(&atom),
+                    false,
+                    previous.as_ref(),
+                )
+            };
             previous = Some(PreviousUnit {
                 typography: inline_typography(&atom),
                 atomic: false,
@@ -3825,6 +4219,12 @@ impl<'a> Solver<'a> {
         line: usize,
     ) {
         let typography = inline_typography(&atom);
+        let removable_ogham = atom.removable_ogham(character);
+        let can_hang = atom.can_hang(character);
+        let preserved_tab = character == '\t' && atom.whitespace.preserves_spaces();
+        if preserved_tab {
+            self.flush_text_run(run, fragments, line_items);
+        }
         if run.as_ref().is_some_and(|run| {
             run.formatting_node != atom.formatting_node
                 || (run.y - y).abs() > f32::EPSILON
@@ -3832,11 +4232,12 @@ impl<'a> Solver<'a> {
                 || run.vertical_align != atom.vertical_align
                 || run.bidi_level != atom.bidi_level
                 || run.line != line
+                || run.removable_ogham != removable_ogham
         }) {
             self.flush_text_run(run, fragments, line_items);
         }
         let level = atom.bidi_level;
-        let run = run.get_or_insert_with(|| TextRun {
+        let text_run = run.get_or_insert_with(|| TextRun {
             formatting_node: atom.formatting_node,
             source: atom.source,
             text: String::new(),
@@ -3848,9 +4249,25 @@ impl<'a> Solver<'a> {
             leading_spacing,
             bidi_level: level,
             line,
+            leading_hang: HangMetrics::default(),
+            trailing_hang: HangMetrics::default(),
+            all_hangable: true,
+            removable_ogham,
         });
-        run.text.push(character);
-        run.width += width;
+        if can_hang {
+            text_run.trailing_hang.add(atom.whitespace, width);
+            if text_run.all_hangable {
+                text_run.leading_hang.add(atom.whitespace, width);
+            }
+        } else {
+            text_run.trailing_hang = HangMetrics::default();
+            text_run.all_hangable = false;
+        }
+        text_run.text.push(character);
+        text_run.width += width;
+        if preserved_tab {
+            self.flush_text_run(run, fragments, line_items);
+        }
     }
 
     pub(super) fn flush_text_run(
@@ -3883,6 +4300,8 @@ impl<'a> Solver<'a> {
             run.source,
             rect,
             FragmentKind::Text(TextFragmentData {
+                hanging_left: 0.0,
+                hanging_right: 0.0,
                 text: run.text,
                 baseline: run.y + baseline_offset,
                 font_size: run.typography.style.font_size,
@@ -3905,6 +4324,10 @@ impl<'a> Solver<'a> {
                 InlineBidiPlacement {
                     line: run.line,
                     level: run.bidi_level,
+                    leading_hang: run.leading_hang,
+                    trailing_hang: run.trailing_hang,
+                    all_hangable: run.all_hangable,
+                    removable_ogham: run.removable_ogham,
                 },
             );
             fragments.push(fragment);

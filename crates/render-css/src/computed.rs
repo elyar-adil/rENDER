@@ -119,6 +119,7 @@ impl PropertyRegistry {
             ("text-transform", "none"),
             ("visibility", "visible"),
             ("white-space", "normal"),
+            ("tab-size", "8"),
             // CSS Text 3 §5.1 and §5.2, both `Inherited: yes`. Their initial
             // values are `normal` and `auto` respectively, and §5.2's `auto` is
             // the one whose restrictions "may vary based on the length of the

@@ -1095,6 +1095,7 @@ pub(super) struct InlineAtom<'a> {
     formatting_node: FormattingNodeId,
     source: Option<NodeId>,
     character: char,
+    whitespace: inline::InlineWhitespace,
     forced_break: bool,
     /// Whether a line may end immediately before this unit.
     ///
@@ -1140,6 +1141,10 @@ struct TextRun<'a> {
     /// The line box this run belongs to, which is what `BidiInfo::reorder_visual`
     /// and line-local alignment need after every line has been filled.
     line: usize,
+    leading_hang: inline::HangMetrics,
+    trailing_hang: inline::HangMetrics,
+    all_hangable: bool,
+    removable_ogham: bool,
 }
 
 /// Where an inline fragment was placed, so bidi reordering and line alignment
@@ -1149,6 +1154,10 @@ struct TextRun<'a> {
 struct InlineBidiPlacement {
     line: usize,
     level: u8,
+    leading_hang: inline::HangMetrics,
+    trailing_hang: inline::HangMetrics,
+    all_hangable: bool,
+    removable_ogham: bool,
 }
 
 /// The typographic character unit immediately before the one being placed on
@@ -1770,9 +1779,9 @@ impl Solver<'_> {
                             (margin_left, margin_right, margin_bottom)
                         }
                     }
-                    FragmentKind::Text(_) => (
-                        fragment.rect.origin.x,
-                        fragment.rect.right(),
+                    FragmentKind::Text(data) => (
+                        fragment.rect.origin.x + data.hanging_left,
+                        fragment.rect.right() - data.hanging_right,
                         fragment.rect.bottom(),
                     ),
                 };
