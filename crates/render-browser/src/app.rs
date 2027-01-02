@@ -361,7 +361,7 @@ pub(super) struct BrowserApp {
     /// pixels. Submit it once before page work or at the redraw fallback,
     /// rather than waiting a platform refresh to begin raster work.
     pub(super) pending_scroll_delta: f32,
-    wheel_applied_generation: u64,
+    pub(super) wheel_applied_generation: u64,
     /// A pending `--screenshot` request: where to write the composed frame and
     /// when. The event loop exits once it is written.
     pub(super) screenshot: Option<ScreenshotRequest>,

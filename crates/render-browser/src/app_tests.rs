@@ -3371,6 +3371,7 @@ fn headless_app_with_render_worker_and_network(
         frame: Vec::new(),
         cpu_frame_stale: false,
         pending_scroll_delta: 0.0,
+        wheel_applied_generation: 0,
         frame_size: WindowSize::new(800, 600),
         frame_damage: FrameDamage::default(),
         presentation_retry: crate::app::PresentationRetry::default(),
