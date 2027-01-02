@@ -47,22 +47,7 @@
   define(Number, 'parseInt', parseInt);
 
   // ---------------------------------------------------------------- Object
-  define(Object, 'is', function is(a, b) {
-    if (a === b) return a !== 0 || 1 / a === 1 / b;
-    return a !== a && b !== b;
-  });
-  define(Object, 'fromEntries', function fromEntries(iterable) {
-    var result = {};
-    for (var entry of iterable) {
-      if (entry === null || typeof entry !== 'object') {
-        throw new TypeError('Iterator value ' + entry + ' is not an entry object');
-      }
-      // CreateDataPropertyOrThrow: an inherited setter such as one on
-      // Object.prototype must not run, so the entry is defined, not assigned.
-      defineProperty(result, entry[0], { value: entry[1], writable: true, enumerable: true, configurable: true });
-    }
-    return result;
-  });
+  // Object.is and Object.fromEntries are native, non-constructible methods.
   define(Object, 'groupBy', function groupBy(items, callback) {
     if (items === null || items === undefined) throw new TypeError('Object.groupBy called on null or undefined');
     if (typeof callback !== 'function') throw new TypeError(String(callback) + ' is not a function');

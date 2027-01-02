@@ -206,6 +206,11 @@ impl JsRuntime {
             NativeFunction::ObjectEntries => {
                 self.object_entries(dom, arguments, ObjectEntryKind::Entries)
             }
+            NativeFunction::ObjectSameValue => Ok(JsValue::Boolean(crate::value::same_value(
+                arguments.first().unwrap_or(&JsValue::Undefined),
+                arguments.get(1).unwrap_or(&JsValue::Undefined),
+            ))),
+            NativeFunction::ObjectFromEntries => self.object_from_entries(dom, arguments),
             NativeFunction::ObjectCreate => self.object_create(dom, arguments),
             NativeFunction::ObjectDefineProperty => self.object_define_property(dom, arguments),
             NativeFunction::ObjectDefineProperties => self.object_define_properties(dom, arguments),
@@ -411,25 +416,16 @@ impl JsRuntime {
                 self.call_with_this(dom, method, &[], JsValue::Object(receiver))
             }
             NativeFunction::ObjectPrototypeValueOf => Ok(JsValue::Object(receiver)),
-            NativeFunction::ObjectProtoGetter => {
-                // Annex B.2.2.1: a primitive wrapper reports its intrinsic
-                // prototype; any other object reports its own `[[Prototype]]`,
-                // which is `null` for a null-prototype object.
-                Ok(self
-                    .realm
-                    .intrinsic_prototype_for_host(receiver)
-                    .or_else(|| self.realm.object(receiver).and_then(JsObject::prototype))
-                    .map_or(JsValue::Undefined, JsValue::Object))
-            }
-            // Annex B.2.2.1.2: a non-object value, or a non-object receiver,
-            // leaves the prototype untouched; a refused change throws.
+            NativeFunction::ObjectProtoGetter => Ok(self
+                .prototype_of(dom, receiver)?
+                .map_or(JsValue::Null, JsValue::Object)),
             NativeFunction::ObjectProtoSetter => {
                 let prototype = match arguments.first() {
                     Some(JsValue::Object(object)) => Some(*object),
                     Some(JsValue::Null) => None,
                     _ => return Ok(JsValue::Undefined),
                 };
-                if !self.realm.set_prototype(receiver, prototype) {
+                if !self.set_prototype_of_value(dom, receiver, prototype)? {
                     return Err(JsError::type_error("cannot set prototype"));
                 }
                 Ok(JsValue::Undefined)
@@ -505,6 +501,113 @@ impl JsRuntime {
             Some(JsValue::Object(object)) => Ok(*object),
             other => Err(other.cloned().unwrap_or(JsValue::Undefined)),
         }
+    }
+
+    /// Object prototype algorithms that must see the original ECMAScript
+    /// receiver, not the boxed/global receiver of generic host callbacks.
+    pub(in crate::runtime) fn object_method_receiver(
+        &mut self,
+        dom: &mut Dom,
+        function: NativeFunction,
+        receiver: &JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        match function {
+            NativeFunction::ObjectPrototypeHasOwnProperty => {
+                // ToPropertyKey precedes ToObject, including a throwing key
+                // conversion on a nullish receiver.
+                let key =
+                    self.to_property_name(dom, arguments.first().unwrap_or(&JsValue::Undefined))?;
+                let object = self.to_object(receiver)?;
+                Ok(JsValue::Boolean(
+                    self.own_descriptor(dom, object, &key)?.is_some(),
+                ))
+            }
+            NativeFunction::ObjectProtoSetter => {
+                if matches!(receiver, JsValue::Null | JsValue::Undefined) {
+                    return Err(JsError::type_error(
+                        "Object.prototype.__proto__ setter called on null or undefined",
+                    ));
+                }
+                let JsValue::Object(object) = receiver else {
+                    return Ok(JsValue::Undefined);
+                };
+                self.dispatch_object_native(dom, function, *object, arguments)
+            }
+            NativeFunction::ObjectPrototypeToLocaleString => {
+                let object = self.to_object(receiver)?;
+                let key = PropertyName::String("toString".to_owned());
+                let method = self.get_property_from(dom, object, &key, receiver.clone())?;
+                let method = Self::require_callable_object(&method, &self.realm)?;
+                self.call_with_this(dom, method, &[], receiver.clone())
+            }
+            _ => {
+                // Annex B getter/definition/lookup all ToObject first.
+                let object = self.to_object(receiver)?;
+                self.dispatch_object_native(dom, function, object, arguments)
+            }
+        }
+    }
+
+    /// `AddEntriesFromIterable` with the `Object.fromEntries` adder. Each entry
+    /// is read in order, then its key is converted and an own data property
+    /// is created. Abrupt entry processing closes the genuine iterator.
+    fn object_from_entries(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let iterable = arguments.first().unwrap_or(&JsValue::Undefined);
+        self.ensure_heap_capacity(1)?;
+        let result = self
+            .realm
+            .create_object(Some(self.realm.object_prototype_id()));
+        self.with_transient_roots(&[result], |runtime| {
+            let Some((iterator, next)) = runtime.get_iterator(dom, iterable)? else {
+                return Err(JsError::type_error(
+                    "Object.fromEntries requires an iterable",
+                ));
+            };
+            runtime.with_transient_roots(&[iterator, next], |runtime| {
+                while let Some(item) = runtime.iterator_next(dom, iterator, next)? {
+                    if let Err(error) = runtime.object_from_entry(dom, result, &item) {
+                        return runtime.iterator_close(dom, iterator, Err(error));
+                    }
+                }
+                Ok(JsValue::Object(result))
+            })
+        })
+    }
+
+    fn object_from_entry(
+        &mut self,
+        dom: &mut Dom,
+        result: ObjectId,
+        item: &JsValue,
+    ) -> Result<(), JsError> {
+        let JsValue::Object(entry) = item else {
+            return Err(JsError::type_error("iterator value is not an entry object"));
+        };
+        let entry = *entry;
+        self.with_transient_roots(&[entry], |runtime| {
+            let key = runtime.get_member(dom, entry, "0")?;
+            runtime.pin_value(&key);
+            let value = runtime.get_member(dom, entry, "1")?;
+            runtime.pin_value(&value);
+            let key = runtime.to_property_name(dom, &key)?;
+            runtime.define_property_or_throw(
+                dom,
+                result,
+                &key,
+                PartialDescriptor {
+                    value: Some(value),
+                    writable: Some(true),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    ..PartialDescriptor::default()
+                },
+            )
+        })
     }
 
     /// `Object.prototype.__defineGetter__` and `__defineSetter__` (Annex B.2.2.2

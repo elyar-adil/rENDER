@@ -4672,3 +4672,36 @@ fn global_script_functions_redefine_configurable_properties_without_using_access
         "4,5,6,0,true,true,false|true,true,false|true,true,false"
     );
 }
+
+#[test]
+fn object_native_receivers_prototypes_and_entries_follow_observable_order() {
+    assert_eq!(
+        ok(r"
+        var P=Object.prototype, gd=Object.getOwnPropertyDescriptor(P,'__proto__');
+        var log=[], marker={};
+        var key={toString(){log.push('key');throw marker}};
+        try { P.hasOwnProperty.call(null,key); } catch(e){log.push(e===marker)}
+        try { P.__defineGetter__.call(null,key,()=>1); } catch(e){log.push(e instanceof TypeError)}
+        try { P.__lookupGetter__.call(undefined,key); } catch(e){log.push(e instanceof TypeError)}
+        var target={}, other={};
+        var proxy=new Proxy(target,{getPrototypeOf(){log.push('get-proto');return other},
+            setPrototypeOf(t,p){log.push(p===other);return Reflect.setPrototypeOf(t,p)}});
+        log.push(gd.get.call(Object.create(null))===null);
+        log.push(gd.get.call(proxy)===other); gd.set.call(proxy,other);
+        log.push(Object.getPrototypeOf(target)===other);
+        try { Object.setPrototypeOf(P,{}); } catch(e){log.push(e instanceof TypeError)}
+        log.push(Object.getPrototypeOf(P)===null);
+        Object.defineProperty(Boolean.prototype,'toString',{configurable:true,get:function(){'use strict';log.push(typeof this);return function(){'use strict';return typeof this}}});
+        log.push(P.toLocaleString.call(true));
+        var closed=0, bad={ [Symbol.iterator](){return {next(){return {done:false,value:1}},return(){closed++;return {}}}}};
+        try {Object.fromEntries(bad)}catch(e){log.push(e instanceof TypeError)}
+        log.push(closed);
+        var entries=Object.fromEntries([['__proto__',1],['a',2]]);
+        log.push(entries.__proto__===1 && Object.getPrototypeOf(entries)===P);
+        log.push(Object.is(NaN,NaN),!Object.is(-0,+0),Object.keys.length===1,Object.entries.length===1,Object.values.length===1);
+        for(var f of [Object.is,Object.fromEntries]) {try {new f();log.push('wrong')}catch(e){log.push(e instanceof TypeError)}}
+        log.join(',')
+    "),
+        "key,true,true,true,true,get-proto,true,true,true,true,true,boolean,boolean,true,1,true,true,true,true,true,true,true,true"
+    );
+}
