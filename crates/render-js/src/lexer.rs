@@ -1,8 +1,86 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::{JsBigInt, JsError, JsErrorKind, RuntimeLimits};
 use crate::bigint::digit_count_fits;
 use crate::utf16::{JsString, push_code_point};
+
+/// UTF-16 program text can contain isolated surrogate code units, including
+/// in eval, Function source, `RegExp` literals and templates. The lexer still
+/// uses fast UTF-8 byte offsets: only isolated units have a sparse side table.
+/// A real U+FFFD remains distinguishable from a surrogate at every offset.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SourceText {
+    text: String,
+    surrogates: Option<Arc<[(usize, u16)]>>,
+}
+
+impl SourceText {
+    pub(super) fn from_js(source: &JsString) -> Self {
+        let mut text = String::with_capacity(source.len());
+        let mut surrogates = Vec::new();
+        for item in char::decode_utf16(source.units().iter().copied()) {
+            match item {
+                Ok(character) => text.push(character),
+                Err(error) => {
+                    surrogates.push((text.len(), error.unpaired_surrogate()));
+                    text.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+        }
+        Self {
+            text,
+            surrogates: (!surrogates.is_empty()).then(|| Arc::from(surrogates)),
+        }
+    }
+
+    fn slice(source: &str, surrogates: &[(usize, u16)], from: usize, to: usize) -> Self {
+        let start = surrogates.partition_point(|(offset, _)| *offset < from);
+        let end = surrogates.partition_point(|(offset, _)| *offset < to);
+        let mapped = (start < end).then(|| {
+            Arc::from(
+                surrogates[start..end]
+                    .iter()
+                    .map(|(offset, unit)| (offset - from, *unit))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        Self {
+            text: source[from..to].to_owned(),
+            surrogates: mapped,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Recover the original code units of a UTF-8 slice using its offsets.
+pub(super) fn source_units(
+    source: &str,
+    surrogates: &[(usize, u16)],
+    from: usize,
+    to: usize,
+) -> JsString {
+    let slice = &source[from..to];
+    let start = surrogates.partition_point(|(offset, _)| *offset < from);
+    let end = surrogates.partition_point(|(offset, _)| *offset < to);
+    if start == end {
+        return JsString::from(slice);
+    }
+    let mut units = Vec::with_capacity(slice.len());
+    let mut cursor = start;
+    for (offset, character) in slice.char_indices() {
+        if cursor < end && surrogates[cursor].0 == offset + from {
+            units.push(surrogates[cursor].1);
+            cursor += 1;
+        } else {
+            push_code_point(&mut units, u32::from(character));
+        }
+    }
+    JsString::from_unit_vec(units)
+}
 
 /// Reserved words in every context (ECMA-262 12.7.2, Table 37 minus the
 /// contextual and strict-only words). Spelled with an escape they are a
@@ -62,7 +140,7 @@ pub(super) enum TokenKind<'src> {
     // Keep infrequent, larger payloads out of every punctuation token.
     /// A `BigInt` literal: an integer with the `n` suffix (ECMA-262 12.9.6).
     BigInt(Box<JsBigInt>),
-    RegexLiteral(Box<(String, String)>),
+    RegexLiteral(Box<(JsString, String)>),
     Template(Box<[TemplatePart]>),
     Let,
     Const,
@@ -164,9 +242,9 @@ pub(super) enum TemplatePart {
         // An invalid escape has no cooked value in a tagged template. The
         // parser rejects it if the template has no tag (ECMA-262 12.9.6).
         cooked: Option<JsString>,
-        raw: String,
+        raw: JsString,
     },
-    Expression(String),
+    Expression(SourceText),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +284,7 @@ pub(super) struct Tokens<'src> {
     blocks: Vec<Vec<Token<'src>>>,
     len: usize,
     first_live: usize,
+    pub(super) surrogates: Option<Arc<[(usize, u16)]>>,
 }
 
 impl<'src> std::ops::Index<usize> for Tokens<'src> {
@@ -267,7 +346,7 @@ pub(super) fn tokenize<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
 ) -> Result<Tokens<'src>, JsError> {
-    tokenize_source(source, limits, false, true)
+    tokenize_source(source, limits, false, true, None)
 }
 
 /// Tokenize module code. In a module `await` is always the operator
@@ -276,17 +355,33 @@ pub(super) fn tokenize_module<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
 ) -> Result<Tokens<'src>, JsError> {
-    tokenize_source(source, limits, true, true)
+    tokenize_source(source, limits, true, true, None)
 }
 
 /// A template substitution is a fragment of the existing source, not an
 /// independent Script or Module. Its first character is not at source start.
+#[cfg(test)]
 pub(super) fn tokenize_fragment<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
     module_code: bool,
 ) -> Result<Tokens<'src>, JsError> {
-    tokenize_source(source, limits, module_code, false)
+    tokenize_source(source, limits, module_code, false, None)
+}
+
+pub(super) fn tokenize_source_text<'src>(
+    source: &'src SourceText,
+    limits: &RuntimeLimits,
+    module_code: bool,
+    initial_goal: bool,
+) -> Result<Tokens<'src>, JsError> {
+    tokenize_source(
+        &source.text,
+        limits,
+        module_code,
+        initial_goal,
+        source.surrogates.as_ref(),
+    )
 }
 
 fn tokenize_source<'src>(
@@ -294,6 +389,7 @@ fn tokenize_source<'src>(
     limits: &RuntimeLimits,
     module_code: bool,
     initial_goal: bool,
+    surrogates: Option<&'src Arc<[(usize, u16)]>>,
 ) -> Result<Tokens<'src>, JsError> {
     if source.len() > limits.max_source_bytes {
         return Err(JsError::new(
@@ -306,8 +402,9 @@ fn tokenize_source<'src>(
             None,
         ));
     }
-    Lexer {
+    let mut tokens = Lexer {
         source,
+        surrogates: surrogates.map_or(&[], |map| map.as_ref()),
         offset: 0,
         tokens: Tokens::default(),
         max_tokens: limits.max_tokens,
@@ -320,7 +417,9 @@ fn tokenize_source<'src>(
         module_code,
         initial_goal,
     }
-    .run()
+    .run()?;
+    tokens.surrogates = surrogates.cloned();
+    Ok(tokens)
 }
 
 #[allow(
@@ -329,6 +428,7 @@ fn tokenize_source<'src>(
 )]
 struct Lexer<'src> {
     source: &'src str,
+    surrogates: &'src [(usize, u16)],
     offset: usize,
     tokens: Tokens<'src>,
     max_tokens: usize,
@@ -776,11 +876,22 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    fn source_code_point(&self, offset: usize, character: char) -> u32 {
+        if character == char::REPLACEMENT_CHARACTER
+            && let Ok(index) = self
+                .surrogates
+                .binary_search_by_key(&offset, |(offset, _)| *offset)
+        {
+            return u32::from(self.surrogates[index].1);
+        }
+        u32::from(character)
+    }
+
     /// Scan a regex literal body plus flags. `/` inside a character class
     /// never terminates the literal, per the ECMAScript lexical grammar.
     fn regex_literal(&mut self, start: usize) -> Result<TokenKind<'src>, JsError> {
         self.advance();
-        let mut pattern = String::new();
+        let mut pattern = Vec::new();
         let mut in_class = false;
         loop {
             let Some(character) = self.peek() else {
@@ -791,6 +902,7 @@ impl<'src> Lexer<'src> {
             if is_js_line_terminator(character) {
                 return Err(JsError::syntax("newline in regex literal", self.offset));
             }
+            let point = self.source_code_point(self.offset, character);
             self.advance();
             match character {
                 '\\' => {
@@ -800,20 +912,21 @@ impl<'src> Lexer<'src> {
                     if is_js_line_terminator(escaped) {
                         return Err(JsError::syntax("newline in regex literal", self.offset));
                     }
+                    let point = self.source_code_point(self.offset, escaped);
                     self.advance();
-                    pattern.push('\\');
-                    pattern.push(escaped);
+                    push_code_point(&mut pattern, u32::from('\\'));
+                    push_code_point(&mut pattern, point);
                 }
                 '[' => {
                     in_class = true;
-                    pattern.push(character);
+                    push_code_point(&mut pattern, point);
                 }
                 ']' => {
                     in_class = false;
-                    pattern.push(character);
+                    push_code_point(&mut pattern, point);
                 }
                 '/' if !in_class => break,
-                other => pattern.push(other),
+                _ => push_code_point(&mut pattern, point),
             }
         }
         let mut flags = String::new();
@@ -832,7 +945,10 @@ impl<'src> Lexer<'src> {
         if self.peek().is_some_and(is_identifier_start) {
             return Err(JsError::syntax("invalid regex flag", start));
         }
-        Ok(TokenKind::RegexLiteral(Box::new((pattern, flags))))
+        Ok(TokenKind::RegexLiteral(Box::new((
+            JsString::from_unit_vec(pattern),
+            flags,
+        ))))
     }
 
     fn equals(&mut self) -> TokenKind<'src> {
@@ -1204,6 +1320,7 @@ impl<'src> Lexer<'src> {
         // units directly: `\uD83D` is one unit and a lone surrogate survives.
         let mut value: Vec<u16> = Vec::new();
         while let Some(character) = self.peek() {
+            let point = self.source_code_point(self.offset, character);
             self.advance();
             if character == quote {
                 return Ok(TokenKind::String(JsString::from_unit_vec(value)));
@@ -1212,9 +1329,10 @@ impl<'src> Lexer<'src> {
                 let escaped = self
                     .peek()
                     .ok_or_else(|| JsError::syntax("unterminated string escape", self.offset))?;
+                let escape_point = self.source_code_point(self.offset, escaped);
                 self.advance();
                 let escaped = match escaped {
-                    '\n' => continue,
+                    '\n' | '\u{2028}' | '\u{2029}' => continue,
                     '\r' => {
                         if self.peek() == Some('\n') {
                             self.advance();
@@ -1244,13 +1362,13 @@ impl<'src> Lexer<'src> {
                         self.legacy_syntax = true;
                         u32::from(digit)
                     }
-                    other => u32::from(other),
+                    _ => escape_point,
                 };
                 push_code_point(&mut value, escaped);
             } else if matches!(character, '\n' | '\r') {
                 return Err(JsError::syntax("newline in string literal", self.offset));
             } else {
-                push_code_point(&mut value, u32::from(character));
+                push_code_point(&mut value, point);
             }
         }
         Err(JsError::syntax("unterminated string literal", start))
@@ -1336,6 +1454,7 @@ impl<'src> Lexer<'src> {
             let Some(character) = self.peek() else {
                 return Err(JsError::syntax("unterminated template literal", start));
             };
+            let point = self.source_code_point(self.offset, character);
             self.advance();
             match character {
                 '`' => {
@@ -1366,9 +1485,10 @@ impl<'src> Lexer<'src> {
                     let escaped = self.peek().ok_or_else(|| {
                         JsError::syntax("unterminated template escape", self.offset)
                     })?;
+                    let escape_point = self.source_code_point(self.offset, escaped);
                     self.advance();
                     let escaped = match escaped {
-                        '\n' => continue,
+                        '\n' | '\u{2028}' | '\u{2029}' => continue,
                         '\r' => {
                             if self.peek() == Some('\n') {
                                 self.advance();
@@ -1405,7 +1525,7 @@ impl<'src> Lexer<'src> {
                             valid = false;
                             continue;
                         }
-                        other => u32::from(other),
+                        _ => escape_point,
                     };
                     push_code_point(&mut text, escaped);
                 }
@@ -1415,7 +1535,7 @@ impl<'src> Lexer<'src> {
                     }
                     push_code_point(&mut text, u32::from('\n'));
                 }
-                other => push_code_point(&mut text, u32::from(other)),
+                _ => push_code_point(&mut text, point),
             }
         }
     }
@@ -1424,10 +1544,28 @@ impl<'src> Lexer<'src> {
     /// with `CR` and `CR LF` folded to `LF` so the raw text agrees with the
     /// cooked one. Slicing the source rather than re-accumulating characters is
     /// what keeps `\\n` distinguishable from a line continuation in `raw`.
-    fn template_raw_value(&self, from: usize, to: usize) -> String {
-        self.source[from..to]
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
+    fn template_raw_value(&self, from: usize, to: usize) -> JsString {
+        if self.surrogates.is_empty() {
+            return JsString::from(
+                self.source[from..to]
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            );
+        }
+        let original = source_units(self.source, self.surrogates, from, to);
+        let mut units = Vec::with_capacity(original.len());
+        let mut input = original.units().iter().copied().peekable();
+        while let Some(unit) = input.next() {
+            if unit == 0x0d {
+                if input.peek() == Some(&0x0a) {
+                    input.next();
+                }
+                units.push(0x0a);
+            } else {
+                units.push(unit);
+            }
+        }
+        JsString::from_unit_vec(units)
     }
 
     /// Find the `}` that closes a `${` substitution by scanning the expression
@@ -1435,7 +1573,7 @@ impl<'src> Lexer<'src> {
     /// literal such as `/'/g` from a string, so it would lose the brace. The
     /// expression's tokens are discarded here: the parser reads the returned
     /// text again. The enclosing token state is restored afterwards.
-    fn template_interpolation(&mut self, template_start: usize) -> Result<String, JsError> {
+    fn template_interpolation(&mut self, template_start: usize) -> Result<SourceText, JsError> {
         let expression_start = self.offset;
         let outer_tokens = std::mem::take(&mut self.tokens);
         let outer_braces = std::mem::take(&mut self.brace_stack);
@@ -1463,7 +1601,12 @@ impl<'src> Lexer<'src> {
                         depth = depth.saturating_add(1);
                     } else if right_brace {
                         if depth == 0 {
-                            break Ok(self.source[expression_start..start].to_owned());
+                            break Ok(SourceText::slice(
+                                self.source,
+                                self.surrogates,
+                                expression_start,
+                                start,
+                            ));
                         }
                         depth = depth.saturating_sub(1);
                     }

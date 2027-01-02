@@ -58,6 +58,7 @@ use crate::runtime::builtins::style::STYLE_METHOD_PROPERTIES;
 use crate::runtime::convert::abstract_equal;
 use crate::runtime::convert::bitwise_binary;
 use crate::runtime::convert::relational_compare;
+use crate::runtime::convert::required_argument;
 use crate::runtime::convert::shift_left;
 use crate::runtime::convert::shift_right;
 use crate::runtime::convert::strict_equal;
@@ -141,11 +142,34 @@ impl PrimitiveHint {
 pub(super) enum Completion {
     Normal(JsValue),
     Return(JsValue),
+    /// The active strict activation owns a prepared tail-call request.
+    TailCall,
     /// A `break` and the value it carries. `None` is an empty completion value,
     /// which the statements around the break fill in (ECMA-262 6.2.4 `UpdateEmpty`).
     Break(Option<String>, Option<JsValue>),
     /// A `continue` and the value it carries, with the same meaning as for `Break`.
     Continue(Option<String>, Option<JsValue>),
+}
+
+/// A real call reference and already evaluated `ArgumentsList`, kept alive
+/// independently of the lexical frame that is about to disappear.
+#[derive(Debug)]
+pub(super) struct TailCallRequest {
+    pub(super) callee: ObjectId,
+    pub(super) receiver: JsValue,
+    pub(super) arguments: Vec<JsValue>,
+}
+
+#[derive(Debug)]
+pub(super) struct TailCallFrame {
+    depth: usize,
+    allowed: bool,
+    pub(super) pending: Option<TailCallRequest>,
+}
+
+enum InvocationOutcome {
+    Value(JsValue),
+    Tail(TailCallRequest),
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +213,7 @@ pub(super) enum AssignmentReference {
     SuperProperty {
         base: Option<ObjectId>,
         receiver: JsValue,
-        property: String,
+        property: PropertyName,
     },
 }
 
@@ -516,6 +540,7 @@ impl JsRuntime {
                         return Ok(Completion::Continue(label, Some(value)));
                     }
                     abrupt @ (Completion::Return(_)
+                    | Completion::TailCall
                     | Completion::Break(..)
                     | Completion::Continue(..)) => {
                         return Ok(abrupt);
@@ -1351,6 +1376,11 @@ impl JsRuntime {
                 Ok(Completion::Normal(value))
             }
             Statement::Return(value) => {
+                if let Some(expression) = value
+                    && self.tail_position_allowed()
+                {
+                    return self.evaluate_tail_expression(dom, expression);
+                }
                 let value = match value {
                     Some(expression) => self.evaluate(dom, expression)?,
                     None => JsValue::Undefined,
@@ -1454,7 +1484,9 @@ impl JsRuntime {
                             take_carried(&mut value, carried);
                             break;
                         }
-                        returned @ Completion::Return(_) => return Ok(returned),
+                        returned @ (Completion::Return(_) | Completion::TailCall) => {
+                            return Ok(returned);
+                        }
                         labeled @ (Completion::Break(Some(_), _)
                         | Completion::Continue(Some(_), _)) => {
                             return Ok(update_empty(labeled, &value));
@@ -1477,7 +1509,9 @@ impl JsRuntime {
                             take_carried(&mut value, carried);
                             break;
                         }
-                        returned @ Completion::Return(_) => return Ok(returned),
+                        returned @ (Completion::Return(_) | Completion::TailCall) => {
+                            return Ok(returned);
+                        }
                         labeled @ (Completion::Break(Some(_), _)
                         | Completion::Continue(Some(_), _)) => {
                             return Ok(update_empty(labeled, &value));
@@ -1537,15 +1571,17 @@ impl JsRuntime {
                 iterable,
                 body,
                 ..
-            } => self.evaluate_for_of_statement(
-                dom,
-                *kind,
-                name,
-                head_tdz,
-                head_assignment.as_deref(),
-                iterable,
-                body,
-            ),
+            } => self.without_tail_position(|runtime| {
+                runtime.evaluate_for_of_statement(
+                    dom,
+                    *kind,
+                    name,
+                    head_tdz,
+                    head_assignment.as_deref(),
+                    iterable,
+                    body,
+                )
+            }),
             Statement::ForInExpr {
                 target,
                 iterable,
@@ -1655,7 +1691,7 @@ impl JsRuntime {
                 abrupt @ (Completion::Break(Some(_), _) | Completion::Continue(..)) => {
                     return Ok(update_empty(abrupt, &value));
                 }
-                returned @ Completion::Return(_) => return Ok(returned),
+                returned @ (Completion::Return(_) | Completion::TailCall) => return Ok(returned),
             }
         }
         Ok(Completion::Normal(value))
@@ -1736,7 +1772,9 @@ impl JsRuntime {
                         take_carried(&mut value, carried);
                         break;
                     }
-                    returned @ Completion::Return(_) => return Ok(returned),
+                    returned @ (Completion::Return(_) | Completion::TailCall) => {
+                        return Ok(returned);
+                    }
                     labeled
                     @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
                         return Ok(update_empty(labeled, &value));
@@ -1879,7 +1917,9 @@ impl JsRuntime {
                         take_carried(&mut value, carried);
                         break;
                     }
-                    returned @ Completion::Return(_) => return Ok(returned),
+                    returned @ (Completion::Return(_) | Completion::TailCall) => {
+                        return Ok(returned);
+                    }
                     labeled
                     @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
                         return Ok(update_empty(labeled, &value));
@@ -1933,7 +1973,9 @@ impl JsRuntime {
                         take_carried(&mut value, carried);
                         break;
                     }
-                    returned @ Completion::Return(_) => return Ok(returned),
+                    returned @ (Completion::Return(_) | Completion::TailCall) => {
+                        return Ok(returned);
+                    }
                     labeled
                     @ (Completion::Break(Some(_), _) | Completion::Continue(Some(_), _)) => {
                         return Ok(update_empty(labeled, &value));
@@ -2072,7 +2114,11 @@ impl JsRuntime {
         catch: Option<&CatchClause>,
         finally: Option<&[Statement]>,
     ) -> Result<Completion, JsError> {
-        let mut result = self.evaluate_scoped_statements(dom, body);
+        // A call from a return expression inside the protected try body
+        // cannot discard this frame: its exception/finally handler still
+        // needs to run. A nested called function has its own tail context.
+        let mut result =
+            self.without_tail_position(|runtime| runtime.evaluate_scoped_statements(dom, body));
         if let Err(error) = &result
             && error.kind() != JsErrorKind::ResourceLimit
             && let Some(catch) = catch
@@ -2106,7 +2152,15 @@ impl JsRuntime {
             let caught = self
                 .bind_catch_parameter(dom, catch.parameter.as_ref(), value)
                 .and_then(|()| self.instantiate_block_lexicals(&catch.body))
-                .and_then(|()| self.evaluate_statements(dom, &catch.body));
+                .and_then(|()| {
+                    if finally.is_some() {
+                        self.without_tail_position(|runtime| {
+                            runtime.evaluate_statements(dom, &catch.body)
+                        })
+                    } else {
+                        self.evaluate_statements(dom, &catch.body)
+                    }
+                });
             result = self.dispose_scope(dom, &catch_environment, caught);
             self.environment.pop();
         }
@@ -2222,7 +2276,7 @@ impl JsRuntime {
             // the hole itself; evaluated on its own it is `undefined`.
             Expr::Elision => Ok(JsValue::Undefined),
             Expr::RegexLiteral { pattern, flags, .. } => {
-                let object = self.construct_regex(&JsString::from(pattern.as_str()), flags)?;
+                let object = self.construct_regex(pattern, flags)?;
                 Ok(JsValue::Object(object))
             }
             Expr::This => self.current_this(),
@@ -2636,10 +2690,21 @@ impl JsRuntime {
                     // `this`, the key expression and the base run first; the value
                     // runs next, and the key converts in PutValue (ECMA-262 13.15.2).
                     let (base, receiver, key) = self.super_computed_parts(dom, property)?;
-                    let value = self.evaluate(dom, value)?;
-                    let key = self.to_property_key_value(dom, key)?.to_js_string();
-                    self.write_super_property(dom, base, receiver, &(key).to_key(), value.clone())?;
-                    return Ok(value);
+                    let roots = self.transient_roots.len();
+                    if let Some(base) = base {
+                        self.transient_roots.push(base);
+                    }
+                    self.pin_value(&receiver);
+                    self.pin_value(&key);
+                    let result = (|| {
+                        let value = self.evaluate(dom, value)?;
+                        self.pin_value(&value);
+                        let key = self.property_name_of(dom, key)?;
+                        self.write_super_property(dom, base, receiver, &key, value.clone())?;
+                        Ok(value)
+                    })();
+                    self.transient_roots.truncate(roots);
+                    return result;
                 }
                 if let Expr::Identifier(name) = target.as_ref()
                     && !parenthesized_target
@@ -2906,16 +2971,16 @@ impl JsRuntime {
                 Ok(AssignmentReference::SuperProperty {
                     base,
                     receiver,
-                    property: property.clone(),
+                    property: PropertyName::String(property.clone()),
                 })
             }
             Expr::SuperComputedMember { property, .. } => {
                 let (base, receiver, key) = self.super_computed_parts(dom, property)?;
-                let key = self.to_property_key_value(dom, key)?.to_js_string();
+                let key = self.property_name_of(dom, key)?;
                 Ok(AssignmentReference::SuperProperty {
                     base,
                     receiver,
-                    property: (key).to_key(),
+                    property: key,
                 })
             }
             _ => Err(JsError::new(
@@ -3372,7 +3437,14 @@ impl JsRuntime {
                 base,
                 receiver,
                 property,
-            } => self.read_from_base(dom, *base, property, receiver.clone()),
+            } => match property {
+                PropertyName::String(name) => {
+                    self.read_from_base(dom, *base, name, receiver.clone())
+                }
+                PropertyName::Symbol(symbol) => {
+                    self.read_super_symbol(dom, *base, receiver.clone(), symbol)
+                }
+            },
         }
     }
 
@@ -4257,7 +4329,7 @@ impl JsRuntime {
         dom: &mut Dom,
         tag: &Expr,
         site: &std::sync::Arc<()>,
-        quasis: &[(Option<JsString>, String)],
+        quasis: &[(Option<JsString>, JsString)],
         expressions: &[Expr],
     ) -> Result<JsValue, JsError> {
         // §13.3.11: the tag is resolved first, then the template object is
@@ -4686,7 +4758,7 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         site: &std::sync::Arc<()>,
-        quasis: &[(Option<JsString>, String)],
+        quasis: &[(Option<JsString>, JsString)],
     ) -> Result<ObjectId, JsError> {
         if let Some(template) = self.realm.template_object(site) {
             return Ok(template);
@@ -4698,7 +4770,7 @@ impl JsRuntime {
             raw_object,
             quasis
                 .iter()
-                .map(|(_, raw)| Some(JsValue::String(JsString::from(raw.as_str())))),
+                .map(|(_, raw)| Some(JsValue::String(raw.clone()))),
         );
         let template = self.realm.create_array();
         self.transient_roots.push(template);
@@ -8150,19 +8222,27 @@ impl JsRuntime {
             parts.push(self.to_string_value(dom, argument)?);
         }
         let body = parts.pop().unwrap_or_default();
-        let parameters = parts
-            .iter()
-            .map(JsString::to_lossy)
-            .collect::<Vec<_>>()
-            .join(",");
         let prefix = match kind {
             FunctionKind::Normal => "function",
             FunctionKind::Generator => "function*",
             FunctionKind::Async => "async function",
             FunctionKind::AsyncGenerator => "async function*",
         };
-        let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
-        self.evaluate_function_source(dom, &source)
+        let mut source: Vec<u16> = format!("({prefix} anonymous(").encode_utf16().collect();
+        for (index, parameter) in parts.iter().enumerate() {
+            if index != 0 {
+                source.push(u16::from(b','));
+            }
+            source.extend_from_slice(parameter.units());
+        }
+        source.extend("\n) {\n".encode_utf16());
+        source.extend_from_slice(body.units());
+        source.extend("\n})".encode_utf16());
+        let script = crate::CompiledScript::compile_utf16_script(
+            &JsString::from_unit_vec(source),
+            &self.limits,
+        )?;
+        self.evaluate_compiled_function_source(dom, &script)
     }
 
     /// Evaluate `source` in the global scope, which must produce a function
@@ -8174,6 +8254,14 @@ impl JsRuntime {
         source: &str,
     ) -> Result<JsValue, JsError> {
         let script = crate::CompiledScript::compile(source, &self.limits)?;
+        self.evaluate_compiled_function_source(dom, &script)
+    }
+
+    fn evaluate_compiled_function_source(
+        &mut self,
+        dom: &mut Dom,
+        script: &crate::CompiledScript,
+    ) -> Result<JsValue, JsError> {
         let suspended = self.suspend_scopes();
         let environment = std::mem::take(&mut self.environment);
         let result = (|| {
@@ -9043,7 +9131,7 @@ impl JsRuntime {
                         _ => None,
                     };
                     if let Some(source) = source {
-                        return Ok(JsValue::String(source.as_str().into()));
+                        return Ok(JsValue::String(source.as_js_string()));
                     }
                     let name = self
                         .realm
@@ -9309,6 +9397,9 @@ impl JsRuntime {
                     self.call_promise_settler(dom, promise, fulfilled, pair, &value)?;
                     Ok(JsValue::Undefined)
                 }
+                Some(ObjectHost::AutoAccessor { storage, setter }) => {
+                    self.call_auto_accessor(storage, setter, &receiver, arguments)
+                }
                 Some(ObjectHost::AsyncModuleStep { module, rejected }) => {
                     let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
                     self.async_module_step(dom, &module, rejected, &value);
@@ -9321,6 +9412,27 @@ impl JsRuntime {
                     phase,
                 }) => {
                     self.continue_dynamic_import(dom, &module, promise, object, phase)?;
+                    Ok(JsValue::Undefined)
+                }
+                Some(ObjectHost::DeferredModuleJoin {
+                    promise,
+                    remaining,
+                    rejected,
+                    ..
+                }) => {
+                    let count = remaining.get();
+                    if count != 0 {
+                        if rejected {
+                            remaining.set(0);
+                            let reason = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                            self.reject_promise(promise, &reason);
+                        } else {
+                            remaining.set(count - 1);
+                            if count == 1 {
+                                self.resolve_promise(promise, &JsValue::Undefined);
+                            }
+                        }
+                    }
                     Ok(JsValue::Undefined)
                 }
                 Some(ObjectHost::ModuleNamespaceOf { module, deferred }) => self
@@ -9432,6 +9544,374 @@ impl JsRuntime {
         Ok(JsValue::Object(bound))
     }
 
+    fn tail_position_allowed(&self) -> bool {
+        self.tail_call_frames
+            .last()
+            .is_some_and(|frame| frame.allowed && frame.depth == self.call_stack.len())
+    }
+
+    fn without_tail_position<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let active = self
+            .tail_call_frames
+            .len()
+            .checked_sub(1)
+            .filter(|index| self.tail_call_frames[*index].depth == self.call_stack.len());
+        let was_allowed =
+            active.map(|index| std::mem::replace(&mut self.tail_call_frames[index].allowed, false));
+        let result = body(self);
+        if let (Some(index), Some(allowed)) = (active, was_allowed) {
+            self.tail_call_frames[index].allowed = allowed;
+        }
+        result
+    }
+
+    /// ECMA-262 `HasCallInTailPosition`: only the chosen conditional/logical
+    /// arm and the final comma operand inherit the return's tail position.
+    fn evaluate_tail_expression(
+        &mut self,
+        dom: &mut Dom,
+        expression: &Expr,
+    ) -> Result<Completion, JsError> {
+        match expression {
+            Expr::Call {
+                callee,
+                arguments,
+                strict,
+                ..
+            } => {
+                self.consume_step()?;
+                let roots = self.transient_roots.len();
+                let result = (|| {
+                    let (value, receiver) = self.call_reference(dom, callee)?;
+                    self.pin_value(&value);
+                    self.pin_value(&receiver);
+                    let mut values = Vec::with_capacity(arguments.len());
+                    for argument in arguments {
+                        self.evaluate_argument(dom, argument, &mut values)?;
+                    }
+                    let target = Self::callable_callee(&value, callee)?;
+                    // Direct intrinsic eval must retain the caller's environment.
+                    if matches!(callee.as_ref(), Expr::Identifier(name) if name == "eval")
+                        && self.is_intrinsic_eval(target)
+                    {
+                        let value = match values.first() {
+                            Some(argument) => {
+                                self.perform_eval(dom, argument.clone(), *strict, true)?
+                            }
+                            None => JsValue::Undefined,
+                        };
+                        return Ok(Completion::Return(value));
+                    }
+                    self.prepare_tail_call(target, receiver, values)
+                })();
+                self.transient_roots.truncate(roots);
+                result
+            }
+            Expr::TaggedTemplate {
+                tag,
+                site,
+                quasis,
+                expressions,
+                ..
+            } => {
+                self.consume_step()?;
+                let roots = self.transient_roots.len();
+                let result = (|| {
+                    let (value, receiver) = self.call_reference(dom, tag)?;
+                    self.pin_value(&value);
+                    self.pin_value(&receiver);
+                    let template = self.get_template_object(dom, site, quasis)?;
+                    self.transient_roots.push(template);
+                    let mut values = Vec::with_capacity(expressions.len() + 1);
+                    values.push(JsValue::Object(template));
+                    for expression in expressions {
+                        self.evaluate_argument(dom, expression, &mut values)?;
+                    }
+                    let target = Self::callable_callee(&value, tag)?;
+                    self.prepare_tail_call(target, receiver, values)
+                })();
+                self.transient_roots.truncate(roots);
+                result
+            }
+            Expr::Conditional {
+                condition,
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.consume_step()?;
+                if self.evaluate(dom, condition)?.is_truthy() {
+                    self.evaluate_tail_expression(dom, consequent)
+                } else {
+                    self.evaluate_tail_expression(dom, alternate)
+                }
+            }
+            Expr::Binary {
+                operator,
+                left,
+                right,
+                ..
+            } if matches!(
+                operator,
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish
+            ) =>
+            {
+                self.consume_step()?;
+                let left = self.evaluate(dom, left)?;
+                let use_right = match operator {
+                    BinaryOp::LogicalAnd => left.is_truthy(),
+                    BinaryOp::LogicalOr => !left.is_truthy(),
+                    _ => matches!(left, JsValue::Null | JsValue::Undefined),
+                };
+                if use_right {
+                    self.evaluate_tail_expression(dom, right)
+                } else {
+                    Ok(Completion::Return(left))
+                }
+            }
+            Expr::Sequence(expressions) => {
+                self.consume_step()?;
+                let Some((last, prefix)) = expressions.split_last() else {
+                    return Ok(Completion::Return(JsValue::Undefined));
+                };
+                for expression in prefix {
+                    self.evaluate(dom, expression)?;
+                }
+                self.evaluate_tail_expression(dom, last)
+            }
+            Expr::OptionalChain(inner) => {
+                self.consume_step()?;
+                match self.evaluate_tail_expression(dom, inner) {
+                    Err(error) if error.is_optional_short_circuit() => {
+                        Ok(Completion::Return(JsValue::Undefined))
+                    }
+                    result => result,
+                }
+            }
+            _ => self.evaluate(dom, expression).map(Completion::Return),
+        }
+    }
+
+    fn prepare_tail_call(
+        &mut self,
+        callee: ObjectId,
+        receiver: JsValue,
+        arguments: Vec<JsValue>,
+    ) -> Result<Completion, JsError> {
+        // Callability is checked after argument evaluation, but before
+        // PrepareForTailCall (ECMA-262 13.3.6.2).
+        if !callee.is_html_dda() && !Self::is_callable_object(callee, &self.realm) {
+            return Err(JsError::type_error("value of callee is not callable"));
+        }
+        let depth = self.call_stack.len();
+        let frame = self
+            .tail_call_frames
+            .last_mut()
+            .filter(|frame| frame.allowed && frame.depth == depth)
+            .ok_or_else(|| JsError::type_error("no active tail-call frame"))?;
+        frame.pending = Some(TailCallRequest {
+            callee,
+            receiver,
+            arguments,
+        });
+        Ok(Completion::TailCall)
+    }
+
+    /// Replace an ordinary caller frame, rather than recursively growing the
+    /// interpreter stack. Each subsequent user activation consumes a real
+    /// call step, enters its own realm and binds its own this/new.target.
+    fn run_tail_calls(
+        &mut self,
+        dom: &mut Dom,
+        mut request: TailCallRequest,
+        roots: usize,
+    ) -> Result<JsValue, JsError> {
+        let entry_realm = self.realm.current_realm();
+        let previous_caller = self.caller_realms.last().copied();
+        let mut result = (|| {
+            loop {
+                self.transient_roots.truncate(roots);
+                self.transient_roots.push(request.callee);
+                self.pin_value(&request.receiver);
+                for argument in &request.arguments {
+                    self.pin_value(argument);
+                }
+                let user = match self.realm.host_ref(request.callee) {
+                    Some(ObjectHost::UserFunction(index)) => Some((*index, true)),
+                    Some(ObjectHost::ArrowFunction(index)) => Some((*index, false)),
+                    _ => None,
+                };
+                let forwarding = matches!(
+                    self.realm.host_ref(request.callee),
+                    Some(
+                        ObjectHost::BoundCallable { .. }
+                            | ObjectHost::Proxy { .. }
+                            | ObjectHost::NativeFunction(
+                                NativeFunction::FunctionCall
+                                    | NativeFunction::FunctionApply
+                                    | NativeFunction::ReflectApply
+                            )
+                    )
+                );
+                if user.is_none() && !forwarding {
+                    // Other native and exotic callables still use the normal
+                    // [[Call]] path after the old user activation is gone.
+                    return self.call_with_this(
+                        dom,
+                        request.callee,
+                        &request.arguments,
+                        request.receiver,
+                    );
+                }
+                let source_realm = self.realm.current_realm();
+                let target_realm = self.call_execution_realm(request.callee);
+                self.realm.enter_realm(target_realm);
+                if let Some(caller) = self.caller_realms.last_mut() {
+                    *caller = source_realm;
+                }
+                self.consume_step()?;
+                if forwarding {
+                    // These builtins do nothing after the forwarded Call
+                    // returns. Preserve their exact arguments/trap operations
+                    // without keeping a Rust recursion frame for each one.
+                    request = self.prepare_forwarded_tail_call(dom, request)?;
+                    continue;
+                }
+                let (index, create_arguments_binding) =
+                    user.ok_or_else(|| JsError::type_error("invalid tail-call target"))?;
+                if create_arguments_binding
+                    && self
+                        .functions
+                        .get(index)
+                        .and_then(|function| function.class.as_ref())
+                        .is_some_and(|class| class.constructor)
+                {
+                    return Err(JsError::type_error(
+                        "class constructor cannot be invoked without 'new'",
+                    ));
+                }
+                let lexical = self
+                    .functions
+                    .get(index)
+                    .and_then(|function| function.lexical_new_target);
+                let scoped = lexical.is_some()
+                    || matches!(self.new_target_stack.last(), Some(JsValue::Object(_)));
+                if scoped {
+                    self.new_target_stack
+                        .push(lexical.map_or(JsValue::Undefined, JsValue::Object));
+                }
+                let outcome = self.invoke_user_activation(
+                    dom,
+                    request.callee,
+                    index,
+                    &request.arguments,
+                    request.receiver,
+                    create_arguments_binding,
+                    true,
+                );
+                if scoped {
+                    self.new_target_stack.pop();
+                }
+                match outcome? {
+                    InvocationOutcome::Value(value) => return Ok(value),
+                    InvocationOutcome::Tail(next) => request = next,
+                }
+            }
+        })();
+        if self.realm.current_realm() != entry_realm {
+            result = self.thrown_in_current_realm(result);
+            self.realm.enter_realm(entry_realm);
+        }
+        if let (Some(previous), Some(caller)) = (previous_caller, self.caller_realms.last_mut()) {
+            *caller = previous;
+        }
+        self.transient_roots.truncate(roots);
+        result
+    }
+
+    fn prepare_forwarded_tail_call(
+        &mut self,
+        dom: &mut Dom,
+        request: TailCallRequest,
+    ) -> Result<TailCallRequest, JsError> {
+        let TailCallRequest {
+            callee,
+            receiver,
+            arguments,
+        } = request;
+        match self.realm.host(callee) {
+            Some(ObjectHost::BoundCallable {
+                target,
+                receiver,
+                arguments: mut bound,
+            }) => {
+                bound.extend(arguments);
+                Ok(TailCallRequest {
+                    callee: target,
+                    receiver,
+                    arguments: bound,
+                })
+            }
+            Some(ObjectHost::NativeFunction(NativeFunction::FunctionCall)) => {
+                let callable = Self::require_callable_object(&receiver, &self.realm)?;
+                let mut arguments = arguments.into_iter();
+                let receiver = arguments.next().unwrap_or(JsValue::Undefined);
+                Ok(TailCallRequest {
+                    callee: callable,
+                    receiver,
+                    arguments: arguments.collect(),
+                })
+            }
+            Some(ObjectHost::NativeFunction(NativeFunction::FunctionApply)) => {
+                let callable = Self::require_callable_object(&receiver, &self.realm)?;
+                let receiver = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                let arguments = match arguments.get(1) {
+                    None | Some(JsValue::Undefined | JsValue::Null) => Vec::new(),
+                    Some(list) => self.create_list_from_array_like(dom, list)?,
+                };
+                Ok(TailCallRequest {
+                    callee: callable,
+                    receiver,
+                    arguments,
+                })
+            }
+            Some(ObjectHost::NativeFunction(NativeFunction::ReflectApply)) => {
+                let target = Self::require_callable_object(
+                    required_argument(&arguments, 0, "Reflect.apply")?,
+                    &self.realm,
+                )?;
+                let receiver = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
+                let list = required_argument(&arguments, 2, "Reflect.apply")?;
+                let arguments = self.create_list_from_array_like(dom, list)?;
+                Ok(TailCallRequest {
+                    callee: target,
+                    receiver,
+                    arguments,
+                })
+            }
+            Some(ObjectHost::Proxy { .. }) => {
+                let (target, handler) = self.proxy_slots(callee, "apply")?;
+                self.transient_roots.extend([target, handler]);
+                if let Some(trap) = self.proxy_trap(dom, handler, "apply")? {
+                    self.transient_roots.push(trap);
+                    let list = self.create_array_from_values(&arguments)?;
+                    Ok(TailCallRequest {
+                        callee: trap,
+                        receiver: JsValue::Object(handler),
+                        arguments: vec![JsValue::Object(target), receiver, JsValue::Object(list)],
+                    })
+                } else {
+                    Ok(TailCallRequest {
+                        callee: target,
+                        receiver,
+                        arguments,
+                    })
+                }
+            }
+            _ => Err(JsError::type_error("invalid forwarded tail-call target")),
+        }
+    }
+
     /// Call the user function object `callee`, whose code is `index`. The
     /// callee is needed when the call starts a generator: its `prototype`
     /// property becomes the generator object's prototype.
@@ -9444,6 +9924,7 @@ impl JsRuntime {
         receiver: JsValue,
         create_arguments_binding: bool,
     ) -> Result<JsValue, JsError> {
+        let tail_roots = self.transient_roots.len();
         // Ordinary calls hide the caller's new.target. An arrow can outlive
         // its declaring constructor, so restore its captured target instead.
         let lexical = self.functions.get(index).and_then(|f| f.lexical_new_target);
@@ -9453,18 +9934,22 @@ impl JsRuntime {
             self.new_target_stack
                 .push(lexical.map_or(JsValue::Undefined, JsValue::Object));
         }
-        let result = self.invoke_user_body(
+        let result = self.invoke_user_activation(
             dom,
             callee,
             index,
             arguments,
             receiver,
             create_arguments_binding,
+            true,
         );
         if scoped {
             self.new_target_stack.pop();
         }
-        result
+        match result? {
+            InvocationOutcome::Value(value) => Ok(value),
+            InvocationOutcome::Tail(request) => self.run_tail_calls(dom, request, tail_roots),
+        }
     }
 
     fn invoke_user_body(
@@ -9476,6 +9961,35 @@ impl JsRuntime {
         receiver: JsValue,
         create_arguments_binding: bool,
     ) -> Result<JsValue, JsError> {
+        // Constructor continuations still have to implement [[Construct]]'s
+        // this/return-value checks. They cannot be replaced by an ordinary call.
+        match self.invoke_user_activation(
+            dom,
+            callee,
+            index,
+            arguments,
+            receiver,
+            create_arguments_binding,
+            false,
+        )? {
+            InvocationOutcome::Value(value) => Ok(value),
+            InvocationOutcome::Tail(_) => {
+                Err(JsError::type_error("tail call escaped a constructor"))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_user_activation(
+        &mut self,
+        dom: &mut Dom,
+        callee: ObjectId,
+        index: usize,
+        arguments: &[JsValue],
+        receiver: JsValue,
+        create_arguments_binding: bool,
+        allow_tail: bool,
+    ) -> Result<InvocationOutcome, JsError> {
         let function = self
             .functions
             .get(index)
@@ -9498,7 +10012,7 @@ impl JsRuntime {
         // Receiver conversion above still runs even for this tier; unsupported
         // functions/arguments enter the complete, unmodified AST activation.
         if let Some(result) = self.try_numeric_bytecode_call(&function, index, arguments) {
-            return result;
+            return result.map(InvocationOutcome::Value);
         }
         // The parameter record is built before the scope swap, so a failed
         // allocation of the arguments object leaves the caller's frame untouched.
@@ -9639,6 +10153,24 @@ impl JsRuntime {
         // the `RENDER_JS_FRAME_OFFSETS` diagnostic suffix are only paid for
         // when a trace is rendered.
         self.call_stack.push(CallFrame::Function(index));
+        // Proper tail positions exist only in strict ordinary function code
+        // (not generators or async functions). Pending disposal is a real
+        // continuation and cannot be discarded before the call returns.
+        let tail_frame = allow_tail
+            && function.strict
+            && function.kind == FunctionKind::Normal
+            && !function.has_disposables
+            && !function
+                .class
+                .as_ref()
+                .is_some_and(|class| class.constructor);
+        if tail_frame {
+            self.tail_call_frames.push(TailCallFrame {
+                depth: self.call_stack.len(),
+                allowed: true,
+                pending: None,
+            });
+        }
         // Parameter expressions may run eval code, which sees this record as its
         // variable environment; see `EnvironmentRecord::parameter_scope`.
         call_environment.borrow_mut().parameter_scope = true;
@@ -9667,6 +10199,11 @@ impl JsRuntime {
                 self.rejected_promise_for(&error).map(Completion::Return)
             }
             Err(error) => Err(error),
+        };
+        let tail = if tail_frame {
+            self.tail_call_frames.pop().and_then(|frame| frame.pending)
+        } else {
+            None
         };
         self.call_stack.pop();
         self.class_frames.pop();
@@ -9713,15 +10250,20 @@ impl JsRuntime {
             }
         }
         let outcome = result.and_then(|completion| match completion {
-            Completion::Normal(_) if constructor => Ok(final_this.unwrap_or(JsValue::Undefined)),
-            Completion::Normal(_) => Ok(JsValue::Undefined),
+            Completion::Normal(_) if constructor => Ok(InvocationOutcome::Value(
+                final_this.unwrap_or(JsValue::Undefined),
+            )),
+            Completion::Normal(_) => Ok(InvocationOutcome::Value(JsValue::Undefined)),
             // `return;` (or `return undefined`) from a constructor yields its `this`
             // once it is set. Before that, the undefined result lets the caller
             // throw the derived constructor's ReferenceError.
-            Completion::Return(JsValue::Undefined) if constructor && this_initialized => {
-                Ok(final_this.unwrap_or(JsValue::Undefined))
-            }
-            Completion::Return(value) => Ok(value),
+            Completion::Return(JsValue::Undefined) if constructor && this_initialized => Ok(
+                InvocationOutcome::Value(final_this.unwrap_or(JsValue::Undefined)),
+            ),
+            Completion::Return(value) => Ok(InvocationOutcome::Value(value)),
+            Completion::TailCall => tail
+                .map(InvocationOutcome::Tail)
+                .ok_or_else(|| JsError::type_error("tail call lost its prepared request")),
             Completion::Break(..) | Completion::Continue(..) => Err(JsError::new(
                 JsErrorKind::Syntax,
                 "loop control escaped a function body",

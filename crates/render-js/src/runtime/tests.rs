@@ -11318,3 +11318,59 @@ fn top_level_nested_for_of_preserves_iterator_across_collection() {
         "collection occurred"
     );
 }
+
+#[test]
+fn iterator_zip_keyed_preserves_symbol_and_utf16_keys_and_observes_proxy_descriptors() {
+    assert_eq!(
+        iterator_script_value(
+            r"
+                const symbol=Symbol('leaf'), lone='\uD800';
+                const records={a:[1],[symbol]:[2,3],[lone]:[4,5]};
+                const log=[];
+                const proxy=new Proxy(records,{
+                    ownKeys(t){log.push('keys');return Reflect.ownKeys(t)},
+                    getOwnPropertyDescriptor(t,k){log.push(typeof k);return Reflect.getOwnPropertyDescriptor(t,k)},
+                    get(t,k){log.push('get');return Reflect.get(t,k)}
+                });
+                const values=Array.from(Iterator.zipKeyed(proxy,{mode:'longest',padding:{a:9}}));
+                [log.join('/'),values[0][symbol],values[0][lone],
+                 values[1].a,values[1][symbol],values[1][lone],
+                 Reflect.ownKeys(values[0]).includes(lone)].join('|')
+            "
+        ),
+        "keys/string/get/string/get/symbol/get|2|4|9|3|5|true"
+    );
+    assert_eq!(
+        iterator_script_value(
+            r"
+                let closed=0;const marker={};
+                let source={next(){return {done:false,value:1}},return(){closed++;return {}}};
+                let proxy=new Proxy({a:source,b:[2]},{
+                    getOwnPropertyDescriptor(t,k){if(k==='b')throw marker;return Reflect.getOwnPropertyDescriptor(t,k)}
+                });
+                let same=false;try{Iterator.zipKeyed(proxy)}catch(e){same=e===marker}
+                [same,closed].join(',')
+            "
+        ),
+        "true,1"
+    );
+}
+
+#[test]
+fn array_index_search_observes_inherited_proxy_after_from_index_conversion() {
+    assert_eq!(
+        iterator_script_value(
+            r"
+                const visited=[];
+                const values=[1,2,3];
+                const parent=new Proxy(Array.prototype,{
+                    has(t,k){visited.push(k);return Reflect.has(t,k)}
+                });
+                Object.setPrototypeOf(values,parent);
+                const result=values.indexOf(7,{valueOf(){values.length=0;return 0}});
+                [result,visited.join('/')].join('|')
+            "
+        ),
+        "-1|0/1/2"
+    );
+}

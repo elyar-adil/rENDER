@@ -210,6 +210,7 @@ pub(super) fn mark_host(
         | ObjectHost::CssRuleList(_)
         | ObjectHost::CssRule { .. }
         | ObjectHost::NativeFunction(_)
+        | ObjectHost::AutoAccessor { .. }
         | ObjectHost::Generator(_)
         | ObjectHost::AsyncResume { .. }
         | ObjectHost::ModuleNamespace(_)
@@ -343,7 +344,8 @@ pub(super) fn mark_host(
         ObjectHost::DisposeAwaitResume { stack, .. } => {
             mark_object(runtime, marked, work, *stack);
         }
-        ObjectHost::DynamicImportLinked { object, .. } => {
+        ObjectHost::DynamicImportLinked { object, .. }
+        | ObjectHost::DeferredModuleJoin { object, .. } => {
             mark_object(runtime, marked, work, *object);
         }
         ObjectHost::Arguments(Some(map)) => {
@@ -607,6 +609,19 @@ impl JsRuntime {
         }
         for root in &self.transient_roots {
             mark_object(self, &mut marked, &mut work, *root);
+        }
+        // A return-position call already evaluated its live references and
+        // argument list. Root them even while its old lexical scopes unwind.
+        for pending in self
+            .tail_call_frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+        {
+            mark_object(self, &mut marked, &mut work, pending.callee);
+            mark_value(self, &mut marked, &mut work, &pending.receiver);
+            for argument in &pending.arguments {
+                mark_value(self, &mut marked, &mut work, argument);
+            }
         }
         if let Some(error) = self.last_escaped_error {
             mark_object(self, &mut marked, &mut work, error);

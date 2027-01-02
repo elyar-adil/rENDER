@@ -69,7 +69,7 @@ impl JsRuntime {
         let caller = self.realm.current_realm();
         let shadow = self.validate_shadow_realm(receiver)?;
         let source = match arguments.first() {
-            Some(JsValue::String(source)) => source.to_lossy(),
+            Some(JsValue::String(source)) => source.clone(),
             _ => {
                 return Err(JsError::type_error(
                     "ShadowRealm.prototype.evaluate requires a string",

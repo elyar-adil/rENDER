@@ -469,6 +469,10 @@ fn run_module(source: &str) -> Result<String, crate::JsError> {
     let script = CompiledScript::compile_module(source, &RuntimeLimits::default())?;
     runtime.declare_module("main.js", &script, BTreeMap::new())?;
     runtime.evaluate_module(&mut dom, "main.js")?;
+    drain(&mut runtime, &mut dom);
+    if let Some(error) = runtime.module_evaluation_error("main.js") {
+        return Err(error);
+    }
     Ok(runtime
         .execute(&mut dom, "log.join(',')")?
         .value
@@ -492,10 +496,66 @@ fn a_module_disposes_its_top_level_using_when_it_finishes() {
 }
 
 #[test]
-fn await_using_is_refused_at_a_modules_top_level() {
+fn a_module_awaits_top_level_resource_disposal_before_finishing() {
     assert_eq!(
         run_module("using x = null; log.push('ok');").expect("runs"),
         "ok"
     );
-    assert!(run_module("await using x = null;").is_err());
+    assert_eq!(
+        run_module(
+            r"
+            const d={ async [Symbol.asyncDispose](){
+                log.push('dispose start');
+                await Promise.resolve();
+                log.push('dispose end');
+            }};
+            await using x=d;
+            log.push('body');
+        "
+        )
+        .expect("runs"),
+        "body,dispose start,dispose end"
+    );
+    assert!(run_module("await using x={ [Symbol.asyncDispose](){throw 17} };").is_err());
+}
+
+#[test]
+fn imported_async_using_module_disposes_before_the_importer_body() {
+    let (mut dom, mut runtime) = runtime_with_dom();
+    runtime.execute(&mut dom, "var log=[];").unwrap();
+    let limits = RuntimeLimits::default();
+    let dependency = CompiledScript::compile_module(
+        r"
+        await using x={async [Symbol.asyncDispose](){
+            log.push('start');
+            await Promise.resolve();
+            log.push('disposed');
+        }};
+        log.push('dependency');
+    ",
+        &limits,
+    )
+    .unwrap();
+    runtime
+        .declare_module("dep.js", &dependency, BTreeMap::new())
+        .unwrap();
+    let main =
+        CompiledScript::compile_module("import 'dep.js'; log.push('main');", &limits).unwrap();
+    runtime
+        .declare_module(
+            "main.js",
+            &main,
+            BTreeMap::from([("dep.js".into(), "dep.js".into())]),
+        )
+        .unwrap();
+    runtime.evaluate_module(&mut dom, "main.js").unwrap();
+    drain(&mut runtime, &mut dom);
+    assert!(runtime.module_evaluation_error("main.js").is_none());
+    let log = runtime
+        .execute(&mut dom, "log.join(',')")
+        .unwrap()
+        .value
+        .to_js_string()
+        .to_lossy();
+    assert_eq!(log, "dependency,start,disposed,main");
 }
