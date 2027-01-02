@@ -5301,14 +5301,14 @@ impl GradientClipInterior {
                 let point_x = u32_to_f32(x) + 0.5 - start.x;
                 let point_y = u32_to_f32(y) + 0.5 - start.y;
                 let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
-                let color = gradient_color_at_interpolated(
+                let color = gradient_sample_at(
                     &gradient.stops,
                     progress,
                     gradient.repeating,
                     gradient.interpolation.as_deref().map(Vec::as_slice),
                 );
                 if let Some(index) = surface.index(x, y) {
-                    surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                    surface.pixels[index] = color.over(surface.pixels[index], coverage);
                 }
             }
         }
@@ -5405,7 +5405,7 @@ fn paint_rect_linear_gradient(
         let point_x = u32_to_f32(x) + 0.5 - start.x;
         let point_y = u32_to_f32(y) + 0.5 - start.y;
         let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
-        gradient_color_at_interpolated(
+        gradient_sample_at(
             &gradient.stops,
             progress,
             gradient.repeating,
@@ -5423,6 +5423,10 @@ fn paint_rect_linear_gradient(
     if direction_y == 0.0 {
         let colors = (left..right).map(|x| color(x, top)).collect::<Vec<_>>();
         if opaque {
+            let colors = colors
+                .iter()
+                .map(|sample| sample.color())
+                .collect::<Vec<_>>();
             for (y, row) in (top..bottom).zip(rows.chunks_exact_mut(stride)) {
                 if control.is_some_and(RasterControl::is_cancelled) {
                     return false;
@@ -5436,7 +5440,7 @@ fn paint_rect_linear_gradient(
         let alpha = colors
             .iter()
             .copied()
-            .map(FullCoverageAlpha::new)
+            .map(GradientBlend::new)
             .collect::<Vec<_>>();
         return paint_independent_rows(rows, stride, first, parallel, |rows, first| {
             for (y, row) in (first..).zip(rows.chunks_exact_mut(stride)) {
@@ -5447,11 +5451,7 @@ fn paint_rect_linear_gradient(
                     continue;
                 }
                 for (pixel, alpha) in row[range.clone()].iter_mut().zip(&alpha) {
-                    *pixel = if pixel.alpha == u8::MAX {
-                        alpha.over_opaque(*pixel)
-                    } else {
-                        blend(*pixel, alpha.source, 1.0)
-                    };
+                    *pixel = alpha.over(*pixel);
                 }
             }
             true
@@ -5464,7 +5464,7 @@ fn paint_rect_linear_gradient(
                     return false;
                 }
                 if covered(y) {
-                    row[range.clone()].fill(color(left, y));
+                    row[range.clone()].fill(color(left, y).color());
                 }
             }
             return true;
@@ -5479,11 +5479,7 @@ fn paint_rect_linear_gradient(
                     continue;
                 }
                 let color = color(left, y);
-                if color.alpha == u8::MAX {
-                    row[range.clone()].fill(color);
-                } else {
-                    FullCoverageAlpha::new(color).paint_row(&mut row[range.clone()]);
-                }
+                GradientBlend::new(color).paint_row(&mut row[range.clone()]);
             }
             true
         });
@@ -5506,7 +5502,7 @@ fn paint_rect_linear_gradient(
             let dy = (u32_to_f32(y) + 0.5 - start.y) * direction_y;
             let dst = &mut row[range.clone()];
             let evaluate = |dx| {
-                gradient_color_at_interpolated(
+                gradient_sample_at(
                     &gradient.stops,
                     (dx + dy) / length_squared,
                     gradient.repeating,
@@ -5515,18 +5511,12 @@ fn paint_rect_linear_gradient(
             };
             if opaque {
                 for (pixel, &dx) in dst.iter_mut().zip(&columns) {
-                    *pixel = evaluate(dx);
+                    *pixel = evaluate(dx).color();
                 }
             } else {
                 for (pixel, &dx) in dst.iter_mut().zip(&columns) {
                     let src = evaluate(dx);
-                    *pixel = if src.alpha == u8::MAX {
-                        src
-                    } else if pixel.alpha == u8::MAX {
-                        FullCoverageAlpha::new(src).over_opaque(*pixel)
-                    } else {
-                        blend(*pixel, src, 1.0)
-                    };
+                    *pixel = GradientBlend::new(src).over(*pixel);
                 }
             }
         }
@@ -5613,13 +5603,13 @@ fn paint_linear_gradient(
                 // and rounding at every stop; only independent rows move.
                 let point_x = u32_to_f32(x) + 0.5 - start.x;
                 let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
-                let color = gradient_color_at_interpolated(
+                let color = gradient_sample_at(
                     &gradient.stops,
                     progress,
                     gradient.repeating,
                     gradient.interpolation.as_deref().map(Vec::as_slice),
                 );
-                *pixel = blend(*pixel, color, coverage);
+                *pixel = color.over(*pixel, coverage);
             }
         }
         true
@@ -5672,14 +5662,14 @@ fn paint_radial_gradient(
             let point_x = (u32_to_f32(x) + 0.5 - center.x) / gradient.radius_x;
             let point_y = (u32_to_f32(y) + 0.5 - center.y) / gradient.radius_y;
             let progress = point_x.mul_add(point_x, point_y * point_y).sqrt();
-            let color = gradient_color_at_interpolated(
+            let color = gradient_sample_at(
                 &gradient.stops,
                 progress,
                 gradient.repeating,
                 gradient.interpolation.as_deref().map(Vec::as_slice),
             );
             if let Some(index) = surface.index(x, y) {
-                surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                surface.pixels[index] = color.over(surface.pixels[index], coverage);
             }
         }
     }
@@ -5718,14 +5708,14 @@ fn paint_conic_gradient(
                 u32_to_f32(x) + 0.5,
                 u32_to_f32(y) + 0.5,
             );
-            let color = gradient_color_at_interpolated(
+            let color = gradient_sample_at(
                 &gradient.stops,
                 progress,
                 gradient.repeating,
                 gradient.interpolation.as_deref().map(Vec::as_slice),
             );
             if let Some(index) = surface.index(x, y) {
-                surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                surface.pixels[index] = color.over(surface.pixels[index], coverage);
             }
         }
     }
@@ -5745,26 +5735,125 @@ fn gradient_color_at(
     progress: f32,
     repeating: bool,
 ) -> Color {
-    gradient_color_at_interpolated(stops, progress, repeating, None)
+    gradient_sample_at(stops, progress, repeating, None).color()
 }
 
-fn gradient_color_at_interpolated(
+/// Authored colors preserve their continuous alpha through coverage and
+/// source-over. Legacy device-color samples retain their exact old row path.
+#[derive(Clone, Copy)]
+enum GradientSample {
+    Device(Color),
+    Precise(crate::css::color::Rgba),
+}
+
+impl GradientSample {
+    fn color(self) -> Color {
+        match self {
+            Self::Device(color) => color,
+            Self::Precise(c) => Color::rgba(
+                clamped_rounded_u8(c.red * 255.0),
+                clamped_rounded_u8(c.green * 255.0),
+                clamped_rounded_u8(c.blue * 255.0),
+                clamped_rounded_u8(c.alpha * 255.0),
+            ),
+        }
+    }
+
+    fn alpha(self) -> f32 {
+        match self {
+            Self::Device(color) => f32::from(color.alpha) / 255.0,
+            Self::Precise(color) => color.alpha,
+        }
+    }
+
+    fn over(self, destination: Color, opacity: f32) -> Color {
+        match self {
+            Self::Device(color) => blend(destination, color, opacity),
+            Self::Precise(color) => blend_precise_gradient(destination, color, opacity),
+        }
+    }
+}
+
+enum GradientBlend {
+    Device(FullCoverageAlpha),
+    Precise(crate::css::color::Rgba),
+}
+
+impl GradientBlend {
+    fn new(sample: GradientSample) -> Self {
+        match sample {
+            GradientSample::Device(c) => Self::Device(FullCoverageAlpha::new(c)),
+            GradientSample::Precise(c) => Self::Precise(c),
+        }
+    }
+
+    fn over(&self, destination: Color) -> Color {
+        match self {
+            Self::Device(c) if destination.alpha == u8::MAX => c.over_opaque(destination),
+            Self::Device(c) => blend(destination, c.source, 1.0),
+            Self::Precise(c) => blend_precise_gradient(destination, *c, 1.0),
+        }
+    }
+
+    fn paint_row(&self, row: &mut [Color]) {
+        match self {
+            Self::Device(c) if c.source.alpha == u8::MAX => row.fill(c.source),
+            Self::Device(c) => c.paint_row(row),
+            Self::Precise(c) if c.alpha >= 1.0 => row.fill(GradientSample::Precise(*c).color()),
+            Self::Precise(c) => {
+                for pixel in row {
+                    *pixel = blend_precise_gradient(*pixel, *c, 1.0);
+                }
+            }
+        }
+    }
+}
+
+fn blend_precise_gradient(
+    destination: Color,
+    source: crate::css::color::Rgba,
+    opacity: f32,
+) -> Color {
+    let source_alpha = source.alpha * opacity.clamp(0.0, 1.0);
+    let destination_weight = f32::from(destination.alpha) / 255.0 * (1.0 - source_alpha);
+    let alpha = source_alpha + destination_weight;
+    if alpha <= f32::EPSILON {
+        return Color::TRANSPARENT;
+    }
+    let channel = |src: f32, dst: u8| {
+        clamped_rounded_u8(
+            (src * 255.0 * source_alpha + f32::from(dst) * destination_weight) / alpha,
+        )
+    };
+    Color::rgba(
+        channel(source.red, destination.red),
+        channel(source.green, destination.green),
+        channel(source.blue, destination.blue),
+        clamped_rounded_u8(alpha * 255.0),
+    )
+}
+
+fn gradient_sample_at(
     stops: &[super::display_list::GradientStop],
     progress: f32,
     repeating: bool,
-    interpolation: Option<&[crate::css::color::PreparedColorInterpolation]>,
-) -> Color {
+    interpolation: Option<&[super::display_list::GradientSegment]>,
+) -> GradientSample {
     if !repeating {
-        return gradient_color(stops, progress.clamp(0.0, 1.0), interpolation);
+        return gradient_color(stops, progress, interpolation);
     }
     let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
-        return Color::TRANSPARENT;
+        return GradientSample::Device(Color::TRANSPARENT);
     };
     // CSS Images 3 §3.5.1: the repeating period is the distance between the
     // first and last stop, not necessarily the whole gradient line.
     let period = last.offset - first.offset;
     if period <= f32::EPSILON {
-        return last.color;
+        return interpolation
+            .and_then(|s| s.last())
+            .map_or(GradientSample::Device(last.color), |s| {
+                GradientSample::Precise(s.sample(1.0))
+            });
     }
     gradient_color(
         stops,
@@ -5776,13 +5865,17 @@ fn gradient_color_at_interpolated(
 fn gradient_color(
     stops: &[super::display_list::GradientStop],
     progress: f32,
-    interpolation: Option<&[crate::css::color::PreparedColorInterpolation]>,
-) -> Color {
+    interpolation: Option<&[super::display_list::GradientSegment]>,
+) -> GradientSample {
     let Some(first) = stops.first() else {
-        return Color::TRANSPARENT;
+        return GradientSample::Device(Color::TRANSPARENT);
     };
     if progress <= first.offset {
-        return first.color;
+        return interpolation
+            .and_then(|s| s.first())
+            .map_or(GradientSample::Device(first.color), |s| {
+                GradientSample::Precise(s.sample(0.0))
+            });
     }
     for (index, pair) in stops.windows(2).enumerate() {
         let [start, end] = pair else { continue };
@@ -5790,25 +5883,46 @@ fn gradient_color(
             let span = (end.offset - start.offset).max(f32::EPSILON);
             let local = ((progress - start.offset) / span).clamp(0.0, 1.0);
             if let Some(prepared) = interpolation.and_then(|segments| segments.get(index)) {
-                return super::color::rgba_to_color(
-                    prepared.sample(1.0 - local, local, 1.0).to_rgba(),
-                );
+                return GradientSample::Precise(prepared.sample(local));
             }
-            return interpolate_color(start.color, end.color, local);
+            return GradientSample::Device(interpolate_color(start.color, end.color, local));
         }
     }
-    stops.last().map_or(Color::TRANSPARENT, |stop| stop.color)
+    interpolation.and_then(|s| s.last()).map_or_else(
+        || GradientSample::Device(stops.last().map_or(Color::TRANSPARENT, |stop| stop.color)),
+        |s| GradientSample::Precise(s.sample(1.0)),
+    )
 }
 
 fn interpolate_color(start: Color, end: Color, progress: f32) -> Color {
     let channel = |start: u8, end: u8| {
         clamped_rounded_u8(f32::from(start) + (f32::from(end) - f32::from(start)) * progress)
     };
+    if start.alpha == end.alpha {
+        // Constant alpha needs no division; preserve the ordinary hot path.
+        return Color::rgba(
+            channel(start.red, end.red),
+            channel(start.green, end.green),
+            channel(start.blue, end.blue),
+            start.alpha,
+        );
+    }
+    // CSS Color 4 requires premultiplication even in legacy sRGB.
+    let left = f32::from(start.alpha) * (1.0 - progress);
+    let right = f32::from(end.alpha) * progress;
+    let alpha = left + right;
+    let mixed = |a: u8, b: u8| {
+        if alpha > f32::EPSILON {
+            clamped_rounded_u8((f32::from(a) * left + f32::from(b) * right) / alpha)
+        } else {
+            0
+        }
+    };
     Color::rgba(
-        channel(start.red, end.red),
-        channel(start.green, end.green),
-        channel(start.blue, end.blue),
-        channel(start.alpha, end.alpha),
+        mixed(start.red, end.red),
+        mixed(start.green, end.green),
+        mixed(start.blue, end.blue),
+        clamped_rounded_u8(alpha),
     )
 }
 
@@ -7038,15 +7152,13 @@ fn linear_mask_coverage(mask: &LinearGradient, x: f32, y: f32) -> f32 {
         return 0.0;
     }
     let progress = (x - mask.start.x).mul_add(dx, (y - mask.start.y) * dy) / denominator;
-    f32::from(
-        gradient_color_at_interpolated(
-            &mask.stops,
-            progress,
-            mask.repeating,
-            mask.interpolation.as_deref().map(Vec::as_slice),
-        )
-        .alpha,
-    ) / 255.0
+    gradient_sample_at(
+        &mask.stops,
+        progress,
+        mask.repeating,
+        mask.interpolation.as_deref().map(Vec::as_slice),
+    )
+    .alpha()
 }
 
 fn radial_mask_coverage(mask: &RadialGradient, x: f32, y: f32) -> f32 {
@@ -7056,28 +7168,24 @@ fn radial_mask_coverage(mask: &RadialGradient, x: f32, y: f32) -> f32 {
     let dx = (x - mask.center.x) / mask.radius_x;
     let dy = (y - mask.center.y) / mask.radius_y;
     let progress = dx.mul_add(dx, dy * dy).sqrt();
-    f32::from(
-        gradient_color_at_interpolated(
-            &mask.stops,
-            progress,
-            mask.repeating,
-            mask.interpolation.as_deref().map(Vec::as_slice),
-        )
-        .alpha,
-    ) / 255.0
+    gradient_sample_at(
+        &mask.stops,
+        progress,
+        mask.repeating,
+        mask.interpolation.as_deref().map(Vec::as_slice),
+    )
+    .alpha()
 }
 
 fn conic_mask_coverage(mask: &ConicGradient, x: f32, y: f32) -> f32 {
     let progress = conic_progress(mask.center, mask.from_angle, x, y);
-    f32::from(
-        gradient_color_at_interpolated(
-            &mask.stops,
-            progress,
-            mask.repeating,
-            mask.interpolation.as_deref().map(Vec::as_slice),
-        )
-        .alpha,
-    ) / 255.0
+    gradient_sample_at(
+        &mask.stops,
+        progress,
+        mask.repeating,
+        mask.interpolation.as_deref().map(Vec::as_slice),
+    )
+    .alpha()
 }
 
 #[cfg(test)]
@@ -9895,6 +10003,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gradients_use_legacy_premultiplication_and_authored_color_functions() {
+        use crate::document::{Document, DocumentRenderOptions};
+        let document = Document::parse(
+            r"<!doctype html><style>
+            body{margin:0;background:white}div{width:201px;height:21px}
+            .a{background:linear-gradient(to right in hsl longer hue,red 0px,blue 201px)}
+            .b{background:linear-gradient(to right in hsl,red 0px,color-mix(in hsl longer hue,red,blue),blue 201px)}
+            .c{background:linear-gradient(to right,red,transparent)}
+            .d{background:linear-gradient(to right,rgb(none 255 0),red)}
+            .e{background:linear-gradient(to right in oklab,rgb(0 255 0),red)}
+            .f{background:linear-gradient(red)}
+            </style><div class=a></div><div class=b></div><div class=c></div><div class=d></div><div class=e></div><div class=f></div>",
+        );
+        let mut options = DocumentRenderOptions::default();
+        options.layout.viewport = PhysicalSize {
+            width: 201.0,
+            height: 126.0,
+        };
+        let output = document.render_reference(options);
+        assert_eq!(output.diagnostics.raster, []);
+        let surface = output.raster.surface;
+        for x in 0..201 {
+            let a = surface.pixel(x, 10).unwrap();
+            let b = surface.pixel(x, 31).unwrap();
+            assert!(
+                a.red.abs_diff(b.red) <= 1
+                    && a.green.abs_diff(b.green) <= 1
+                    && a.blue.abs_diff(b.blue) <= 1,
+                "authored longer hue and equivalent midpoint differ at {x}: {a:?} {b:?}"
+            );
+            assert_eq!(
+                surface.pixel(x, 73),
+                surface.pixel(x, 94),
+                "missing analogous channel/default Oklab mismatch"
+            );
+        }
+        assert_eq!(surface.pixel(100, 52), Some(Color::rgb(255, 128, 128)));
+        assert_eq!(surface.pixel(100, 115), Some(Color::rgb(255, 0, 0)));
     }
 
     #[test]

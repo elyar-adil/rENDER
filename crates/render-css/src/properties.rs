@@ -3221,6 +3221,15 @@ fn parse_color_preserving_space<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i,
     parse_color_with_space(input, true)
 }
 
+/// Parse one complete color for interpolation, preserving its source space
+/// and missing components rather than converting it at the device boundary.
+#[must_use]
+pub fn parse_interpolation_color(css: &str) -> Option<CssColor> {
+    let mut input = ParserInput::new(css);
+    let mut parser = Parser::new(&mut input);
+    parser.parse_entirely(parse_color_preserving_space).ok()
+}
+
 fn parse_color_with_space<'i>(
     input: &mut Parser<'i, '_>,
     preserve_space: bool,
@@ -3935,11 +3944,15 @@ fn parse_color_mix<'i>(
     };
     let hue = if space.is_polar() {
         match input.try_parse(|candidate| candidate.expect_ident_cloned()) {
-            Ok(name) => crate::color::HueMethod::from_ident(&name).ok_or_else(|| {
-                location.new_custom_error(ValueError::detail(format!(
-                    "'{name}' is not a hue interpolation method"
-                )))
-            })?,
+            Ok(name) => {
+                let method = crate::color::HueMethod::from_ident(&name).ok_or_else(|| {
+                    location.new_custom_error(ValueError::detail(format!(
+                        "'{name}' is not a hue interpolation method"
+                    )))
+                })?;
+                input.expect_ident_matching("hue")?;
+                method
+            }
             Err(_) => crate::color::HueMethod::Shorter,
         }
     } else {
@@ -7930,9 +7943,23 @@ mod tests {
         // Shorter hue path goes through magenta, the longer path through green.
         assert_eq!(srgb("color-mix(in hsl, red, blue)"), (255, 0, 255, 1.0));
         assert_eq!(
-            srgb("color-mix(in hsl longer, red, blue)"),
+            srgb("color-mix(in hsl longer hue, red, blue)"),
             (0, 255, 0, 1.0)
         );
+        assert!(
+            parse_typed_property("color", "color-mix(in hsl longer, red, blue)")
+                .unwrap()
+                .is_err(),
+            "the CSS hue keyword is required"
+        );
+        let preserved = super::parse_interpolation_color("color-mix(in hsl longer hue, red, blue)")
+            .expect("valid interpolation color");
+        let CssColor::Space(space) = preserved else {
+            panic!("mix must retain its interpolation space");
+        };
+        assert_eq!(space.space, crate::color::ColorSpace::Hsl);
+        assert_eq!(space.components[0], Some(120.0));
+
         // Nested mixes resolve recursively.
         assert_eq!(
             srgb("color-mix(in srgb, color-mix(in srgb, red, blue), transparent)"),

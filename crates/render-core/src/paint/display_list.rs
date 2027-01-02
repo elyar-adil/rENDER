@@ -394,14 +394,69 @@ pub struct GradientStop {
     pub color: Color,
 }
 
+/// A used gradient segment retains both the interpolation space and the
+/// optional transition hint. Preparation happens once, not per sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientSegment {
+    color: PreparedColorInterpolation,
+    hint: GradientHint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GradientHint {
+    Linear,
+    Power(f32),
+    AtStart,
+    AtEnd,
+}
+
+impl GradientHint {
+    fn between(start: f32, end: f32, hint: Option<f32>) -> Self {
+        let Some(hint) = hint else {
+            return Self::Linear;
+        };
+        if hint <= start {
+            Self::AtStart
+        } else if hint >= end {
+            Self::AtEnd
+        } else {
+            let fraction = (hint - start) / (end - start);
+            if fraction.to_bits() == 0.5_f32.to_bits() {
+                Self::Linear
+            } else {
+                Self::Power(0.5_f32.ln() / fraction.ln())
+            }
+        }
+    }
+
+    fn progress(self, value: f32) -> f32 {
+        match self {
+            Self::Linear => value,
+            Self::Power(exponent) => value.powf(exponent),
+            Self::AtStart => f32::from(value > 0.0),
+            Self::AtEnd => f32::from(value >= 1.0),
+        }
+    }
+}
+
+impl GradientSegment {
+    pub(super) fn sample(self, local: f32) -> crate::css::color::Rgba {
+        let progress = self.hint.progress(local);
+        self.color
+            .sample(1.0 - progress, progress, 1.0)
+            .to_rgba()
+            .gamut_mapped()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearGradient {
     pub rect: PhysicalRect,
     pub start: PhysicalPoint,
     pub end: PhysicalPoint,
     pub stops: Vec<GradientStop>,
-    /// Prepared CSS Color interpolation for an explicitly specified space.
-    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
+    /// Prepared interpolation for nonlegacy/explicit colors and transition hints.
+    pub interpolation: Option<Arc<Vec<GradientSegment>>>,
     /// `true` for `repeating-linear-gradient()`, whose stop list repeats
     /// infinitely in both directions along the gradient line.
     pub repeating: bool,
@@ -414,8 +469,8 @@ pub struct RadialGradient {
     pub radius_x: f32,
     pub radius_y: f32,
     pub stops: Vec<GradientStop>,
-    /// Prepared CSS Color interpolation for an explicitly specified space.
-    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
+    /// Prepared interpolation for nonlegacy/explicit colors and transition hints.
+    pub interpolation: Option<Arc<Vec<GradientSegment>>>,
     /// `true` for `repeating-radial-gradient()`, whose stop list repeats
     /// infinitely away from the center.
     pub repeating: bool,
@@ -428,8 +483,8 @@ pub struct ConicGradient {
     /// Rotation of the 0% stop, clockwise from up, in radians.
     pub from_angle: f32,
     pub stops: Vec<GradientStop>,
-    /// Prepared CSS Color interpolation for an explicitly specified space.
-    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
+    /// Prepared interpolation for nonlegacy/explicit colors and transition hints.
+    pub interpolation: Option<Arc<Vec<GradientSegment>>>,
     /// `true` for `repeating-conic-gradient()`, whose stop list repeats
     /// around the center.
     pub repeating: bool,
@@ -3543,10 +3598,40 @@ fn css_mask_image(
         tile_height,
     );
     let (repeat_x, repeat_y) = mask_repeat(style);
-    let image = match make_image {
-        MaskImageFactory::Linear(value) => {
-            MaskImage::Linear(parse_linear_gradient(&value, tile, palette, current_color)?)
-        }
+    let image = finish_mask_image(
+        make_image,
+        tile,
+        palette,
+        current_color,
+        font_size,
+        viewport,
+    )?;
+    Some(MaskLayer {
+        image,
+        tile,
+        clip: rect,
+        repeat_x,
+        repeat_y,
+    })
+}
+
+fn finish_mask_image(
+    make_image: MaskImageFactory,
+    tile: PhysicalRect,
+    palette: SystemPalette,
+    current_color: Color,
+    font_size: f32,
+    viewport: PhysicalSize,
+) -> Option<MaskImage> {
+    Some(match make_image {
+        MaskImageFactory::Linear(value) => MaskImage::Linear(parse_linear_gradient(
+            &value,
+            tile,
+            palette,
+            current_color,
+            font_size,
+            viewport,
+        )?),
         MaskImageFactory::Radial(value) => MaskImage::Radial(parse_radial_gradient(
             &value,
             tile,
@@ -3567,13 +3652,6 @@ fn css_mask_image(
             resource,
             destination: tile,
         },
-    };
-    Some(MaskLayer {
-        image,
-        tile,
-        clip: rect,
-        repeat_x,
-        repeat_y,
     })
 }
 
@@ -4419,7 +4497,8 @@ fn parse_background_gradient(
 ) -> Option<BackgroundGradient> {
     let lower = value.trim().to_ascii_lowercase();
     if lower.starts_with("linear-gradient(") || lower.starts_with("repeating-linear-gradient(") {
-        parse_linear_gradient(value, rect, palette, current_color).map(BackgroundGradient::Linear)
+        parse_linear_gradient(value, rect, palette, current_color, font_size, viewport)
+            .map(BackgroundGradient::Linear)
     } else if lower.starts_with("radial-gradient(")
         || lower.starts_with("repeating-radial-gradient(")
     {
@@ -4489,6 +4568,8 @@ fn parse_linear_gradient(
     rect: PhysicalRect,
     palette: SystemPalette,
     current_color: Color,
+    font_size: f32,
+    viewport: PhysicalSize,
 ) -> Option<LinearGradient> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
@@ -4504,7 +4585,7 @@ fn parse_linear_gradient(
     }
     let open = value.find('(')?;
     let arguments = split_gradient_arguments(&value[open + 1..value.len() - 1]);
-    if arguments.len() < 2 {
+    if arguments.is_empty() {
         return None;
     }
 
@@ -4521,14 +4602,6 @@ fn parse_linear_gradient(
     } else {
         parse_gradient_direction(arguments[0]).map_or((180.0, 0), |angle| (angle, 1))
     };
-    let (stops, interpolation) = parse_gradient_stops(
-        &arguments[first_stop..],
-        palette,
-        current_color,
-        false,
-        method,
-    )?;
-
     // Cardinal CSS angles are exact axis directions. Using a trigonometric
     // approximation for 90/180/etc. produces a spurious diagonal and misses
     // the rasterizer's exact row/column reuse path on real gradients.
@@ -4550,6 +4623,17 @@ fn parse_linear_gradient(
         x: rect.origin.x + rect.size.width / 2.0,
         y: rect.origin.y + rect.size.height / 2.0,
     };
+    let (stops, interpolation) = parse_gradient_stops(
+        &arguments[first_stop..],
+        palette,
+        current_color,
+        GradientStopBasis::Length {
+            basis: half_length * 2.0,
+            font_size,
+            viewport,
+        },
+        method,
+    )?;
     Some(LinearGradient {
         rect,
         start: PhysicalPoint {
@@ -4598,7 +4682,7 @@ fn parse_radial_gradient(
     }
     let open = value.find('(')?;
     let arguments = split_gradient_arguments(&value[open + 1..value.len() - 1]);
-    if arguments.len() < 2 {
+    if arguments.is_empty() {
         return None;
     }
 
@@ -4609,7 +4693,7 @@ fn parse_radial_gradient(
         (Vec::new(), None, 1)
     } else if first_lower.starts_with("at ") {
         (Vec::new(), Some(first[3..].trim()), 1)
-    } else if parse_gradient_stop_spec(first, palette, current_color).is_some() {
+    } else if starts_with_gradient_color(first, palette, current_color) {
         (Vec::new(), None, 0)
     } else {
         let (before, after) = first
@@ -4620,14 +4704,6 @@ fn parse_radial_gradient(
             });
         (clip_components(before), after, 1)
     };
-
-    let (stops, interpolation) = parse_gradient_stops(
-        &arguments[first_stop..],
-        palette,
-        current_color,
-        false,
-        method,
-    )?;
 
     let center = position_text.map_or(
         PhysicalPoint {
@@ -4723,6 +4799,17 @@ fn parse_radial_gradient(
     if radius_x <= 0.0 || radius_y <= 0.0 {
         return None;
     }
+    let (stops, interpolation) = parse_gradient_stops(
+        &arguments[first_stop..],
+        palette,
+        current_color,
+        GradientStopBasis::Length {
+            basis: radius_x,
+            font_size,
+            viewport,
+        },
+        method,
+    )?;
     Some(RadialGradient {
         rect,
         center,
@@ -4766,24 +4853,23 @@ fn parse_conic_gradient(
     }
     let open = value.find('(')?;
     let arguments = split_gradient_arguments(&value[open + 1..value.len() - 1]);
-    if arguments.len() < 2 {
+    if arguments.is_empty() {
         return None;
     }
 
     let (preamble, method) = gradient_interpolation_preamble(arguments[0])?;
-    let (from_angle, center, first_stop) = if method.is_none()
-        && parse_gradient_stop_spec(arguments[0], palette, current_color).is_some()
-    {
-        (0.0, gradient_center(rect), 0)
-    } else {
-        let (from_angle, center) = parse_conic_preamble(&preamble, rect, font_size, viewport)?;
-        (from_angle, center, 1)
-    };
+    let (from_angle, center, first_stop) =
+        if method.is_none() && starts_with_gradient_color(arguments[0], palette, current_color) {
+            (0.0, gradient_center(rect), 0)
+        } else {
+            let (from_angle, center) = parse_conic_preamble(&preamble, rect, font_size, viewport)?;
+            (from_angle, center, 1)
+        };
     let (stops, interpolation) = parse_gradient_stops(
         &arguments[first_stop..],
         palette,
         current_color,
-        true,
+        GradientStopBasis::Angular,
         method,
     )?;
 
@@ -4965,152 +5051,202 @@ fn parse_gradient_angle(value: &str) -> Option<f32> {
     (number.abs() <= f32::EPSILON).then_some(0.0)
 }
 
+/// A length stop is normalized against the actual used gradient line
+/// (linear corner projection or radial ending-shape x radius).
 #[derive(Clone, Copy)]
-enum StopPosition {
-    Percent(f32),
-    Angle(f32),
+enum GradientStopBasis {
+    Length {
+        basis: f32,
+        font_size: f32,
+        viewport: PhysicalSize,
+    },
+    Angular,
 }
 
-impl StopPosition {
-    /// Convert to a fraction of the gradient's parameter space. Angles are
-    /// only meaningful for conic gradients, where a full turn is 1.0.
-    fn offset(self, angular: bool) -> Option<f32> {
-        match self {
-            Self::Percent(percent) => Some(percent / 100.0),
-            Self::Angle(degrees) if angular => Some(degrees / 360.0),
-            Self::Angle(_) => None,
+impl GradientStopBasis {
+    fn offset(self, text: &str) -> Option<f32> {
+        let value = text.trim();
+        if let Some(percent) = value.strip_suffix('%')
+            && let Ok(percent) = percent.trim().parse::<f32>()
+        {
+            return percent.is_finite().then_some(percent / 100.0);
         }
+        match self {
+            Self::Angular => parse_gradient_angle(value).map(|degrees| degrees / 360.0),
+            Self::Length {
+                basis,
+                font_size,
+                viewport,
+            } => {
+                let length = resolve_clip_length(value, basis, font_size, viewport)?;
+                if !length.is_finite() {
+                    return None;
+                }
+                if basis > 0.0 {
+                    Some(length / basis)
+                } else {
+                    Some(0.0)
+                }
+            }
+        }
+        .filter(|offset| offset.is_finite())
     }
 }
 
-fn parse_stop_position(value: &str) -> Option<StopPosition> {
-    let value = value.trim().to_ascii_lowercase();
-    if let Some(percent) = value.strip_suffix('%') {
-        let percent = percent.trim().parse::<f32>().ok()?;
-        return percent
-            .is_finite()
-            .then_some(StopPosition::Percent(percent));
-    }
-    if value == "0" {
-        return Some(StopPosition::Percent(0.0));
-    }
-    parse_gradient_angle(&value).map(StopPosition::Angle)
+#[derive(Clone, Copy)]
+struct GradientColor {
+    color: Color,
+    source: SpaceColor,
+    legacy: bool,
 }
 
 #[derive(Clone, Copy)]
 struct GradientStopSpec {
-    color: Color,
-    source_color: SpaceColor,
-    positions: [Option<StopPosition>; 2],
+    color: GradientColor,
+    positions: [Option<f32>; 2],
 }
 
-/// Parse one color-stop. A stop may carry up to two positions
-/// (`red 10% 20%`), which expands into two stops with the same color.
+fn starts_with_gradient_color(value: &str, palette: SystemPalette, current_color: Color) -> bool {
+    clip_components(value.trim())
+        .first()
+        .is_some_and(|token| parse_gradient_color(token, palette, current_color).is_some())
+}
+
+/// A color-stop starts with a complete color followed by up to two
+/// length-percentage (or angular) positions. Never discard invalid tokens.
 fn parse_gradient_stop_spec(
     value: &str,
     palette: SystemPalette,
     current_color: Color,
+    basis: GradientStopBasis,
 ) -> Option<GradientStopSpec> {
-    let mut color = None;
-    let mut positions = [None; 2];
-    let mut position_count = 0;
-    for component in clip_components(value.trim()) {
-        if color.is_none()
-            && let Some(parsed) = parse_gradient_color(component, palette, current_color)
-        {
-            color = Some(parsed);
-            continue;
-        }
-        if position_count < positions.len()
-            && let Some(position) = parse_stop_position(component)
-        {
-            positions[position_count] = Some(position);
-            position_count += 1;
-        }
+    let tokens = clip_components(value.trim());
+    let color = parse_gradient_color(tokens.first()?, palette, current_color)?;
+    if tokens.len() > 3 {
+        return None;
     }
-    let (color, source_color) = color?;
-    Some(GradientStopSpec {
-        color,
-        source_color,
-        positions,
-    })
+    let mut positions = [None; 2];
+    for (index, token) in tokens.iter().skip(1).enumerate() {
+        positions[index] = Some(basis.offset(token)?);
+    }
+    Some(GradientStopSpec { color, positions })
 }
 
 fn parse_gradient_color(
-    value: &str,
+    text: &str,
     palette: SystemPalette,
     current_color: Color,
-) -> Option<(Color, SpaceColor)> {
-    let TypedPropertyValue::Color(color) = parse_typed_property("color", value)?.ok()? else {
-        return None;
-    };
+) -> Option<GradientColor> {
+    let color = crate::css::properties::parse_interpolation_color(text)?;
+    // CSS Color 4 §13.3: named/hex and RGB/HSL/HWB without missing
+    // components are sRGB-interpolating; explicit color() and relative
+    // colors, other spaces and color-mix() retain their computed space.
+    let legacy_syntax = text.split_once('(').is_none_or(|(function, body)| {
+        matches!(
+            function.trim().to_ascii_lowercase().as_str(),
+            "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
+        ) && !body
+            .trim_start()
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("from"))
+    });
     let source = palette
         .for_scheme(palette.dark)
         .resolve_space(color, current_color);
-    Some((super::color::rgba_to_color(source.to_rgba()), source))
+    Some(GradientColor {
+        color: super::color::rgba_to_color(source.to_rgba()),
+        source,
+        legacy: legacy_syntax && !source.has_missing(),
+    })
 }
 
-type ParsedGradientStops = (
-    Vec<GradientStop>,
-    Option<Arc<Vec<PreparedColorInterpolation>>>,
-);
+type ParsedGradientStops = (Vec<GradientStop>, Option<Arc<Vec<GradientSegment>>>);
 
-/// Build the normalized stop list for one gradient, applying the CSS Images 3
-/// default-position and monotonicity rules after expanding multi-position
-/// stops.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "gradient stop counts are bounded by display-list limits"
-)]
+/// CSS Images 4 color-stop fixup includes transition hints in source order.
+/// The used positions can be outside 0..1; clamping them would change the
+/// visible interpolation and repeating period.
 fn parse_gradient_stops(
     arguments: &[&str],
     palette: SystemPalette,
     current_color: Color,
-    angular: bool,
+    basis: GradientStopBasis,
     method: Option<GradientInterpolationMethod>,
 ) -> Option<ParsedGradientStops> {
-    let specs = arguments
-        .iter()
-        .filter_map(|argument| parse_gradient_stop_spec(argument, palette, current_color))
-        .collect::<Vec<_>>();
-    if specs.len() < 2 {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(specs.len().saturating_mul(2));
-    for spec in specs {
-        let mut positioned = false;
-        for position in spec.positions.iter().flatten() {
-            if let Some(offset) = position.offset(angular) {
-                entries.push(((spec.color, spec.source_color), Some(offset)));
+    let mut entries: Vec<(Option<GradientColor>, Option<f32>)> = Vec::new();
+    let mut all_legacy = true;
+    let mut has_hint = false;
+    let mut previous_was_color = false;
+    for argument in arguments {
+        if let Some(spec) = parse_gradient_stop_spec(argument, palette, current_color, basis) {
+            all_legacy &= spec.color.legacy;
+            let mut positioned = false;
+            for position in spec.positions.iter().flatten() {
+                entries.push((Some(spec.color), Some(*position)));
                 positioned = true;
             }
-        }
-        if !positioned {
-            entries.push(((spec.color, spec.source_color), None));
+            if !positioned {
+                entries.push((Some(spec.color), None));
+            }
+            previous_was_color = true;
+        } else if previous_was_color {
+            // A single transition hint is permitted only between colors.
+            let hint = basis.offset(argument)?;
+            entries.push((None, Some(hint)));
+            has_hint = true;
+            previous_was_color = false;
+        } else {
+            return None;
         }
     }
-    if entries.len() < 2 {
+    if entries.is_empty() || !previous_was_color {
         return None;
     }
     resolve_gradient_offsets(&mut entries);
-    let interpolation = method.map(|(space, hue)| {
-        // The thin shared pointer keeps legacy gradient commands compact and
-        // lets retained copies reuse their prepared explicit color segments.
-        Arc::new(
-            entries
-                .windows(2)
-                .map(|pair| PreparedColorInterpolation::new(space, hue, pair[0].0.1, pair[1].0.1))
-                .collect(),
-        )
+    // Preserve the legacy device-pixel fast path for ordinary sRGB stops;
+    // a modern color selects Oklab for the entire unqualified gradient.
+    let method = method.or_else(|| {
+        if !all_legacy {
+            Some((ColorSpace::Oklab, HueMethod::Shorter))
+        } else if has_hint
+            || entries
+                .iter()
+                .filter_map(|(color, _)| *color)
+                .any(|color| color.color.alpha != u8::MAX)
+        {
+            // Keep authored alpha and premultiplied interpolation in float
+            // until the final coverage/source-over composition.
+            Some((ColorSpace::Srgb, HueMethod::Shorter))
+        } else {
+            None
+        }
     });
-    let stops = entries
-        .into_iter()
-        .map(|((color, _), offset)| GradientStop {
-            offset: offset.unwrap_or(0.0).clamp(0.0, 1.0),
-            color,
-        })
-        .collect();
-    Some((stops, interpolation))
+    let mut stops = Vec::with_capacity(entries.len());
+    let mut segments = method.map(|_| Vec::with_capacity(entries.len().saturating_sub(1)));
+    let mut previous: Option<(GradientColor, f32)> = None;
+    let mut pending_hint = None;
+    for (color, offset) in entries {
+        let offset = offset?;
+        let Some(color) = color else {
+            pending_hint = Some(offset);
+            continue;
+        };
+        if let (Some((left, start)), Some((space, hue)), Some(segments)) =
+            (previous, method, segments.as_mut())
+        {
+            segments.push(GradientSegment {
+                color: PreparedColorInterpolation::new(space, hue, left.source, color.source),
+                hint: GradientHint::between(start, offset, pending_hint),
+            });
+        }
+        stops.push(GradientStop {
+            offset,
+            color: color.color,
+        });
+        pending_hint = None;
+        previous = Some((color, offset));
+    }
+    Some((stops, segments.map(Arc::new)))
 }
 
 #[allow(
@@ -7274,6 +7410,11 @@ mod tests {
             rect,
             palette,
             Color::BLACK,
+            16.0,
+            PhysicalSize {
+                width: 100.0,
+                height: 50.0,
+            },
         )
         .expect("repeating linear gradient");
         assert!(linear.repeating);
@@ -7310,6 +7451,11 @@ mod tests {
             rect,
             palette,
             Color::BLACK,
+            16.0,
+            PhysicalSize {
+                width: 100.0,
+                height: 50.0,
+            },
         )
         .expect("positional linear gradient");
         let offsets = positional
@@ -7355,6 +7501,95 @@ mod tests {
         .expect("at-only conic gradient");
         assert_eq!(at_only.center, PhysicalPoint { x: 10.0, y: 10.0 });
         assert!((at_only.from_angle - 0.0).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn gradient_stop_lengths_hints_and_single_colors_keep_their_used_values() {
+        let rect = PhysicalRect::new(0.0, 0.0, 100.0, 50.0);
+        let viewport = PhysicalSize {
+            width: 800.0,
+            height: 600.0,
+        };
+        let palette = SystemPalette::default();
+        let linear =
+            |value| parse_linear_gradient(value, rect, palette, Color::BLACK, 16.0, viewport);
+        let length_stops =
+            linear("linear-gradient(90deg, red -25px, yellow calc(25% + 25px), blue 150px)")
+                .expect("actual length-percentage stop positions");
+        assert_eq!(
+            length_stops
+                .stops
+                .iter()
+                .map(|stop| stop.offset)
+                .collect::<Vec<_>>(),
+            vec![-0.25, 0.5, 1.5]
+        );
+        let radial = parse_radial_gradient(
+            "radial-gradient(circle 40px, red -10px, blue 50px)",
+            rect,
+            palette,
+            Color::BLACK,
+            16.0,
+            viewport,
+        )
+        .unwrap();
+        assert_eq!(
+            radial
+                .stops
+                .iter()
+                .map(|stop| stop.offset)
+                .collect::<Vec<_>>(),
+            vec![-0.25, 1.25]
+        );
+        let conic = parse_conic_gradient(
+            "conic-gradient(red -90deg, blue 450deg)",
+            rect,
+            palette,
+            Color::BLACK,
+            16.0,
+            viewport,
+        )
+        .unwrap();
+        assert_eq!(
+            conic
+                .stops
+                .iter()
+                .map(|stop| stop.offset)
+                .collect::<Vec<_>>(),
+            vec![-0.25, 1.25]
+        );
+        let hint = linear("linear-gradient(90deg, red 0px, 25px, blue 100px)").unwrap();
+        assert_eq!(
+            super::super::color::rgba_to_color(
+                hint.interpolation.as_ref().unwrap()[0].sample(0.25)
+            ),
+            Color::rgb(128, 0, 128)
+        );
+        assert_eq!(linear("linear-gradient(red)").unwrap().stops.len(), 1);
+        assert!(linear("linear-gradient(red 0deg, blue)").is_none());
+        assert!(linear("linear-gradient(red, 20%, 30%, blue)").is_none());
+        assert!(linear("linear-gradient(red, 20%)").is_none());
+        assert!(linear("linear-gradient(red, garbage, blue)").is_none());
+        // Legacy opaque stops retain their compact integer raster path.
+        assert!(
+            linear("linear-gradient(red, hsl(240 100% 50%))")
+                .unwrap()
+                .interpolation
+                .is_none()
+        );
+        // The presence of any non-sRGB-interpolating color selects Oklab.
+        assert!(
+            linear("linear-gradient(rgb(none 255 0), red)")
+                .unwrap()
+                .interpolation
+                .is_some()
+        );
+        assert!(
+            linear("linear-gradient(color(srgb 1 0 0), blue)")
+                .unwrap()
+                .interpolation
+                .is_some()
+        );
     }
 
     #[test]

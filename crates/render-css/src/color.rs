@@ -855,7 +855,7 @@ impl ColorMix {
     #[must_use]
     pub fn to_css(&self) -> String {
         let hue = if self.space.is_polar() && self.hue != HueMethod::Shorter {
-            format!(" {}", self.hue.name())
+            format!(" {} hue", self.hue.name())
         } else {
             String::new()
         };
