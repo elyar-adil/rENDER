@@ -1065,3 +1065,20 @@ fn for_in_primitive_wrappers_enumerate_inherited_keys_and_ignore_nullish() {
         "0,1,extra,more,extra"
     );
 }
+
+#[test]
+fn suspended_for_in_reads_every_snapshot_key_once_in_order() {
+    assert_eq!(
+        ok(r"
+            let obj=Object.create(null);
+            for(let i=0;i<512;i++)obj['key'+i]=i;
+            async function f(){
+                let count=0,sum=0,last='';
+                for(const key in await obj){count++;sum+=obj[key];last=key;}
+                log.push(count,sum,last);
+            }
+            f();log.push('sync');
+        "),
+        "sync,512,130816,key511"
+    );
+}

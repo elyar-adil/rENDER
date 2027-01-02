@@ -1184,12 +1184,26 @@ impl JsRuntime {
                 let JsValue::Number(index) = co.hidden(&format!("%x{slot}")) else {
                     return Err(JsError::type_error("for-in lost its position"));
                 };
-                let values = self.array_elements_for(dom, list)?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let Some(value) = values.get(index as usize).cloned() else {
+                // The key list is an engine-created, fully populated Array held only
+                // by this coroutine. Read one internal element instead of rebuilding
+                // and cloning every key at every step (quadratic time and allocations).
+                let length = self.array_length(list)?;
+                if u64::from(length) > super::builtins::array::MAX_MATERIALIZED_ELEMENTS as u64 {
+                    return Err(JsError::resource(
+                        "array-like length exceeds the materialization bound",
+                    ));
+                }
+                if index >= f64::from(length) {
                     co.pc = done_pc;
                     return Ok(Flow::Next);
-                };
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let position = index as usize;
+                let value = self
+                    .realm
+                    .dense_array_data(list, position)
+                    .or_else(|| self.realm.get_property(list, &position.to_string()))
+                    .ok_or_else(|| JsError::type_error("for-in lost an enumerated key"))?;
                 co.set_hidden(&format!("%x{slot}"), JsValue::Number(index + 1.0));
                 if binding.temporary {
                     co.set_hidden(&binding.name, value);
