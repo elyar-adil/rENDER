@@ -3533,6 +3533,31 @@ impl<'a> Solver<'a> {
         widest.max(self.unbreakable_run_width(atoms, start, atoms.len()))
     }
 
+    /// CSS Text 3 §4.1: Unicode Zs except U+0020 and U+00A0. Other
+    /// separators retain their glyph advances in text runs; only their
+    /// trailing intrinsic contribution is omitted in hanging modes.
+    fn intrinsic_hanging_separator(&self, atom: &InlineAtom<'_>, minimum: bool) -> bool {
+        if atom.atomic.is_some()
+            || !matches!(
+                atom.character,
+                '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+        {
+            return false;
+        }
+        let mode = self
+            .formatting
+            .get(atom.formatting_node)
+            .and_then(|node| node.style_source)
+            .and_then(|source| self.styles.get(&source))
+            .and_then(|style| style.get("white-space"))
+            .map(|value| value.css_text())
+            .unwrap_or("normal");
+        // pre-wrap can conditionally hang before a forced line end: that
+        // contribution is excluded from min-content, not max-content.
+        matches!(mode, "normal" | "nowrap" | "pre-line") || (minimum && mode == "pre-wrap")
+    }
+
     /// The width of `atoms[start..end]`, with its trailing white space hanging.
     fn unbreakable_run_width(&mut self, atoms: &[InlineAtom<'a>], start: usize, end: usize) -> f32 {
         // CSS Text 3 §3: "end-of-line spaces hang", so the white space that
@@ -3542,7 +3567,8 @@ impl<'a> Solver<'a> {
         while trimmed > start
             && (atoms[trimmed - 1].forced_break
                 || (atoms[trimmed - 1].atomic.is_none()
-                    && collapsible_character(atoms[trimmed - 1].character)))
+                    && (collapsible_character(atoms[trimmed - 1].character)
+                        || self.intrinsic_hanging_separator(&atoms[trimmed - 1], true))))
         {
             trimmed -= 1;
         }
@@ -3596,9 +3622,10 @@ impl<'a> Solver<'a> {
         let mut previous: Option<PreviousUnit<'a>> = None;
         let mut pending_space: Option<InlineAtom<'a>> = None;
         let mut has_content = false;
+        let mut hanging_suffix_start = None;
         for atom in atoms {
             if atom.forced_break {
-                widest = widest.max(line);
+                widest = widest.max(hanging_suffix_start.take().unwrap_or(line));
                 line = 0.0;
                 previous = None;
                 pending_space = None;
@@ -3606,6 +3633,7 @@ impl<'a> Solver<'a> {
                 continue;
             }
             if let Some(node) = atom.atomic {
+                hanging_suffix_start = None;
                 // A pending collapsed separator still counts before an atomic
                 // inline, exactly as the line filler places it.
                 if let Some(space) = pending_space.take()
@@ -3631,6 +3659,11 @@ impl<'a> Solver<'a> {
                     pending_space = Some(atom);
                 }
                 continue;
+            }
+            if self.intrinsic_hanging_separator(&atom, false) {
+                hanging_suffix_start.get_or_insert(line);
+            } else {
+                hanging_suffix_start = None;
             }
             if let Some(space) = pending_space.take() {
                 // One collapsed separator stands for the whole run of white
@@ -3659,7 +3692,7 @@ impl<'a> Solver<'a> {
             });
             has_content = true;
         }
-        widest.max(line)
+        widest.max(hanging_suffix_start.unwrap_or(line))
     }
 
     /// A `<br>` forces a line break, which every inline intrinsic-width

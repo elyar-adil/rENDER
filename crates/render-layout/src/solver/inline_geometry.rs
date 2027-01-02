@@ -405,6 +405,64 @@ mod tests {
     }
 
     #[test]
+    fn normal_trailing_space_separators_hang_in_intrinsic_width_but_not_nbsp() {
+        let parsed = parse_document(
+            "<!doctype html><div id=min>A&#x3000;</div><div id=max class=max>A&#x3000;&#x2002;</div><div id=control>A</div><div id=only>&#x3000;</div><div id=nbsp>A&nbsp;</div><div id=preserve style='white-space:pre'>A&#x3000;</div><div id=break style='white-space:break-spaces'>A&#x3000;</div><div id=middle class=max>A&#x3000;B</div><div id=joined class=max>AB</div>",
+        );
+        let sheet = parse_stylesheet(
+            "html,body,div{display:block;margin:0;padding:0;font-size:16px;line-height:24px}div{width:min-content}.max{width:max-content}",
+        );
+        let styles = compute_document_styles(
+            &parsed.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let formatting = build_formatting_tree(&parsed.dom, &styles, &FormattingLimits::default());
+        let output = layout_formatting_tree(
+            &parsed.dom,
+            &formatting,
+            &styles,
+            LayoutOptions {
+                viewport: PhysicalSize {
+                    width: 320.0,
+                    height: 240.0,
+                },
+                ..LayoutOptions::default()
+            },
+            &SimpleTextMeasurer,
+        );
+        let width = |id: &str| {
+            let node = super::super::tests::find(&parsed.dom, id);
+            output
+                .fragments
+                .reachable_fragments()
+                .find_map(|fragment| {
+                    if fragment.source != Some(node) {
+                        return None;
+                    }
+                    if let crate::FragmentKind::Box(geometry) = &fragment.kind {
+                        Some(geometry.content_rect.size.width)
+                    } else {
+                        None
+                    }
+                })
+                .expect("actual box")
+        };
+        assert_eq!(width("#min").to_bits(), width("#control").to_bits());
+        assert_eq!(width("#max").to_bits(), width("#control").to_bits());
+        assert_eq!(width("#only").to_bits(), 0.0_f32.to_bits());
+        assert!(width("#nbsp") > width("#control"));
+        assert!(width("#preserve") > width("#control"));
+        assert!(width("#break") > width("#control"));
+        assert!(width("#middle") > width("#joined"));
+    }
+
+    #[test]
     fn actual_finalized_text_runs_publish_plain_inline_segments_in_content_order() {
         let parsed = parse_document(
             "<!doctype html><div><span id=outer>AB<span id=inner>CD</span></span></div><div style='width:32px'><span id=wrap>AA BB CC</span></div><div><span id=decorated style='padding:3px'>bad</span><span id=empty></span><span id=atomic>one<i style='display:inline-block;width:10px'></i>two</span></div><div dir=rtl><span id=rtl>abc אבג</span></div>",
