@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 65
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 8
       matrix:
-        shard: [27, 40, 43, 56, 59]
+        shard: [27, 91, 155, 219, 40, 104, 168, 232]
     env:
       ENGINE_COMMIT: d4c74cf20a88c3ea8da4db43058b977540dab9cc
       WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
@@ -63,22 +63,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
-          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "evidence/shard-$SHARD.jsonl" --commit "$ENGINE_COMMIT" --shards 64 --shard "$SHARD" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
+          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "evidence/shard-$SHARD.jsonl" --commit "$ENGINE_COMMIT" --shards 256 --shard "$SHARD" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
           python3 - "$SHARD" <<'PY'
           import importlib.util, json, os, pathlib, sys
           spec=importlib.util.spec_from_file_location('audit', 'tools/wpt/full-audit.py')
           sys.path.insert(0,'tools/wpt')
           audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
           plan=list(audit.read_rows(pathlib.Path('audit/plan.jsonl')))
-          shard=int(sys.argv[1]); expected={r['id']:r for r in audit.select_rows(plan,[],64,shard)}
+          shard=int(sys.argv[1]); expected={r['id']:r for r in audit.select_rows(plan,[],256,shard)}
           actual=audit.validate_records(expected,[pathlib.Path(f'evidence/shard-{shard}.jsonl')],os.environ['ENGINE_COMMIT'])
           assert actual.keys()==expected.keys(), 'all original IDs in this shard must have actual evidence'
-          pathlib.Path(f'evidence/shard-{shard}-identity.json').write_text(json.dumps({'engine':os.environ['ENGINE_COMMIT'],'wpt_revision':os.environ['WPT_REVISION'],'shard':shard,'count':len(actual),'denominator':len(plan)},indent=2)+'\n')
+          pathlib.Path(f'evidence/shard-{shard}-identity.json').write_text(json.dumps({'engine':os.environ['ENGINE_COMMIT'],'wpt_revision':os.environ['WPT_REVISION'],'shard':shard,'original_shard':shard%64,'shards':256,'count':len(actual),'denominator':len(plan)},indent=2)+'\n')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: recovery-original-wpt-shard-${{ matrix.shard }}
+          name: recovery-original-wpt-subshard-${{ matrix.shard }}
           path: evidence/
           if-no-files-found: error
           retention-days: 14
