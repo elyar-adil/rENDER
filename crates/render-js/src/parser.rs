@@ -2396,11 +2396,22 @@ impl<'src> Parser<'src> {
     fn declaration_after_binding(
         &mut self,
         kind: VariableKind,
+        binding: BindingPattern,
+    ) -> Result<Statement, JsError> {
+        self.declaration_after_binding_with_initializer(kind, binding, None)
+    }
+
+    fn declaration_after_binding_with_initializer(
+        &mut self,
+        kind: VariableKind,
         mut binding: BindingPattern,
+        mut first_initializer: Option<Expr>,
     ) -> Result<Statement, JsError> {
         let mut declarations = Vec::new();
         loop {
-            let value = if self.take(&TokenKind::Equal) {
+            let value = if let Some(value) = first_initializer.take() {
+                Some(value)
+            } else if self.take(&TokenKind::Equal) {
                 Some(self.assignment()?)
             } else if !matches!(binding, BindingPattern::Identifier(_)) {
                 return Err(self.error("destructuring declarations require an initializer"));
@@ -2812,6 +2823,18 @@ impl<'src> Parser<'src> {
         } else if let Some(kind) = self.take_for_head_declaration_kind()? {
             let declaration_start = self.cursor;
             let pattern = self.declaration_binding(kind)?;
+            // Annex B.3.5: only a simple var declaration in nonstrict for-in
+            // may have an initializer. Parse it once so ordinary for heads
+            // preserve the same expression and its observable evaluation.
+            let legacy_initializer = if !self.strict
+                && kind == VariableKind::Var
+                && matches!(pattern, BindingPattern::Identifier(_))
+                && self.take(&TokenKind::Equal)
+            {
+                Some(self.assignment()?)
+            } else {
+                None
+            };
             if self.take(&TokenKind::In) {
                 // `for (using x in …)` has no `for-in` form (ECMA-262 14.7.5.1).
                 if kind.is_disposable() {
@@ -2819,6 +2842,18 @@ impl<'src> Parser<'src> {
                 }
                 self.no_in = false;
                 let iterable = self.expression()?;
+                let iterable = match (&pattern, legacy_initializer) {
+                    (BindingPattern::Identifier(name), Some(value)) => {
+                        let initializer = Expr::Assignment {
+                            offset: self.previous_offset(),
+                            target: Box::new(Expr::Identifier(name.clone())),
+                            value: Box::new(value),
+                            parenthesized_target: false,
+                        };
+                        Expr::Sequence(vec![initializer, iterable])
+                    }
+                    _ => iterable,
+                };
                 self.require(&TokenKind::RightParen, "expected ')' after for-in clauses")?;
                 self.loop_depth = self.loop_depth.saturating_add(1);
                 let body = self.statement_in(BodyPosition::LoopBody);
@@ -2877,6 +2912,9 @@ impl<'src> Parser<'src> {
             }
             // An escaped `of` is not the contextual keyword (ECMA-262 12.7.2).
             if self.at_contextual("of") && !self.current().escaped {
+                if legacy_initializer.is_some() {
+                    return Err(self.error("for-of declarations cannot have initializers"));
+                }
                 self.advance();
                 self.no_in = false;
                 // `for (… of …)` takes an AssignmentExpression, so a comma is not
@@ -2943,7 +2981,8 @@ impl<'src> Parser<'src> {
                     is_await,
                 });
             }
-            let statement = self.declaration_after_binding(kind, pattern)?;
+            let statement =
+                self.declaration_after_binding_with_initializer(kind, pattern, legacy_initializer)?;
             self.require(&TokenKind::Semicolon, "expected ';' after for initializer")?;
             Some(Box::new(statement))
         } else {
@@ -3117,7 +3156,21 @@ impl<'src> Parser<'src> {
             };
             let body = self.required_block("expected '{' after catch")?;
             if let Some(target) = &parameter {
-                validate_catch_body(&target.names(), &body)?;
+                let names = target.names();
+                validate_catch_body(&names, &body)?;
+                // Annex B's var redeclaration exception applies only to a
+                // BindingIdentifier, not a destructuring catch parameter.
+                if matches!(target, BindingTarget::Pattern(_)) {
+                    let mut vars = BTreeSet::new();
+                    for statement in &body {
+                        collect_var_names(statement, &mut vars);
+                    }
+                    if names.iter().any(|name| vars.contains(name)) {
+                        return Err(self.error(
+                            "var declaration conflicts with a destructuring catch parameter",
+                        ));
+                    }
+                }
             }
             Some(CatchClause { parameter, body })
         } else {
@@ -3420,7 +3473,9 @@ impl<'src> Parser<'src> {
         parenthesized_target: bool,
     ) -> Result<Expr, JsError> {
         // Only a plain `=` takes a destructuring pattern (ECMA-262 13.15).
-        if operator.is_some() && !is_simple_target(&target) {
+        let simple_or_legacy =
+            is_simple_target(&target) || (!self.strict && matches!(&target, Expr::Call { .. }));
+        if operator.is_some() && !simple_or_legacy {
             return Err(self.error("invalid compound assignment target"));
         }
         // A parenthesized literal is a PrimaryExpression, not an ObjectLiteral or
@@ -3451,6 +3506,10 @@ impl<'src> Parser<'src> {
             Expr::Array { .. } | Expr::Object { .. } => {
                 self.validate_destructuring_target(target, false)
             }
+            // Annex B: a call expression is a web-compat assignment target
+            // only in sloppy code. Its evaluation throws a ReferenceError
+            // before RHS evaluation, after performing the original call.
+            Expr::Call { .. } if !self.strict => Ok(()),
             _ if is_simple_target(target) => self.validate_simple_target(target),
             _ => Err(self.error("invalid assignment target")),
         }
@@ -5620,6 +5679,12 @@ fn validate_strict_statement(statement: &Statement) -> Result<(), JsError> {
             body,
             ..
         } => {
+            if matches!(target, Expr::Call { .. }) {
+                return Err(JsError::syntax(
+                    "call expression is not a strict for-in target",
+                    0,
+                ));
+            }
             validate_strict_expression(target)?;
             validate_strict_expression(iterable)?;
             validate_strict_statement(body)
@@ -5694,6 +5759,12 @@ fn validate_strict_expression(expression: &Expr) -> Result<(), JsError> {
         Expr::Assignment { target, value, .. }
         | Expr::CompoundAssignment { target, value, .. }
         | Expr::LogicalAssignment { target, value, .. } => {
+            if matches!(target.as_ref(), Expr::Call { .. }) {
+                return Err(JsError::syntax(
+                    "call expression is not a strict assignment target",
+                    0,
+                ));
+            }
             if matches!(target.as_ref(), Expr::Identifier(name) if is_strict_reserved_word(name)) {
                 return Err(JsError::syntax(
                     "assignment to a strict mode reserved word",
@@ -5751,6 +5822,12 @@ fn validate_strict_expression(expression: &Expr) -> Result<(), JsError> {
             validate_strict_expression(alternate)
         }
         Expr::Update { target, .. } => {
+            if matches!(target.as_ref(), Expr::Call { .. }) {
+                return Err(JsError::syntax(
+                    "call expression is not a strict update target",
+                    0,
+                ));
+            }
             if matches!(target.as_ref(), Expr::Identifier(name) if is_strict_reserved_word(name)) {
                 return Err(JsError::syntax("update of a strict mode reserved word", 0));
             }
@@ -7448,6 +7525,12 @@ mod tests {
         assert!(!script_is_syntax_error("try {} catch (e) { var e; }"));
         assert!(!script_is_syntax_error("try {} catch ([a, b]) { let c; }"));
         assert!(script_is_syntax_error("try {} catch ([x, x]) {}"));
+        assert!(script_is_syntax_error(
+            "try {} catch ([x]) { for(var x in {}) {} }"
+        ));
+        assert!(!script_is_syntax_error(
+            "try {} catch (x) { for(var x in {}) {} }"
+        ));
         assert!(script_is_syntax_error("try {} catch (x) { let x; }"));
         assert!(script_is_syntax_error(
             "try {} catch (e) { function e() {} }"

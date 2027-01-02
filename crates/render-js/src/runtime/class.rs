@@ -666,6 +666,7 @@ impl JsRuntime {
                 ResolvedKey::Private(id, _) => self.realm.own_private_method(target, *id),
             };
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: getter.or(existing.as_ref().and_then(|d| d.getter)),
                 setter: setter.or(existing.as_ref().and_then(|d| d.setter)),
                 value: JsValue::Undefined,
@@ -675,6 +676,7 @@ impl JsRuntime {
             }
         } else {
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(method),

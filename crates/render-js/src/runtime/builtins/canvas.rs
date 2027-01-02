@@ -2088,6 +2088,7 @@ fn install_accessor(
     objects[target.0].properties.insert(
         name.to_owned(),
         PropertyDescriptor {
+            empty_accessor: false,
             value: JsValue::Undefined,
             writable: false,
             getter: Some(getter),
@@ -2114,6 +2115,7 @@ fn install_interface(
     objects[constructor.0].properties.insert(
         "prototype".to_owned(),
         PropertyDescriptor {
+            empty_accessor: false,
             getter: None,
             setter: None,
             value: JsValue::Object(prototype),
@@ -2134,6 +2136,7 @@ fn install_interface(
         prototype,
         &tag,
         PropertyDescriptor {
+            empty_accessor: false,
             getter: None,
             setter: None,
             value: JsValue::String((name.to_owned()).into()),
@@ -2145,6 +2148,7 @@ fn install_interface(
     objects[global.0].properties.insert(
         name.to_owned(),
         PropertyDescriptor {
+            empty_accessor: false,
             getter: None,
             setter: None,
             value: JsValue::Object(constructor),

@@ -1635,10 +1635,19 @@ impl Compiler {
                         }
                         _ => {
                             // `a ?? b` keeps `a` unless it is null or undefined.
-                            let not_nullish = Expr::Binary {
-                                operator: BinaryOp::NotEqual,
+                            // Annex B HTMLDDA is loosely equal to null, but
+                            // nullish coalescing short-circuits on the actual
+                            // Undefined and Null types only.
+                            let different = |value| Expr::Binary {
+                                operator: BinaryOp::StrictNotEqual,
                                 left: Box::new(identifier.clone()),
-                                right: Box::new(Expr::Literal(JsValue::Null)),
+                                right: Box::new(Expr::Literal(value)),
+                                offset: *offset,
+                            };
+                            let not_nullish = Expr::Binary {
+                                operator: BinaryOp::LogicalAnd,
+                                left: Box::new(different(JsValue::Null)),
+                                right: Box::new(different(JsValue::Undefined)),
                                 offset: *offset,
                             };
                             self.emit(Instr::JumpIfTrue(Rc::new(not_nullish), 0))

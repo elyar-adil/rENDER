@@ -25,6 +25,7 @@ use render_dom::Dom;
 /// `SetFunctionLength` and `SetFunctionName` define.
 fn function_metadata_property(value: JsValue) -> PropertyDescriptor {
     PropertyDescriptor {
+        empty_accessor: false,
         getter: None,
         setter: None,
         value,

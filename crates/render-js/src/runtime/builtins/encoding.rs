@@ -392,6 +392,7 @@ impl JsRuntime {
                 object,
                 name,
                 crate::PropertyDescriptor {
+                    empty_accessor: false,
                     value,
                     writable: false,
                     getter: None,

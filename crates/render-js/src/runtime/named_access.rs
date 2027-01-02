@@ -155,6 +155,7 @@ impl JsRuntime {
         Ok(self
             .named_access_value(dom, object, key)?
             .map(|value| PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value,

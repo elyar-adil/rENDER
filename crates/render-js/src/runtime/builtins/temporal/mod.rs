@@ -423,6 +423,7 @@ impl Realm {
             holder,
             name,
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter),
@@ -439,6 +440,7 @@ impl Realm {
             holder,
             &symbol,
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::String((tag.to_owned()).into()),
                 writable: false,
                 getter: None,
@@ -454,6 +456,7 @@ impl Realm {
 /// built-in method and of the namespace's members.
 fn builtin_data(value: JsValue) -> PropertyDescriptor {
     PropertyDescriptor {
+        empty_accessor: false,
         value,
         writable: true,
         getter: None,
@@ -467,6 +470,7 @@ fn builtin_data(value: JsValue) -> PropertyDescriptor {
 /// `prototype`.
 fn frozen_data(value: JsValue) -> PropertyDescriptor {
     PropertyDescriptor {
+        empty_accessor: false,
         value,
         writable: false,
         getter: None,

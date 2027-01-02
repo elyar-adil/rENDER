@@ -96,17 +96,21 @@ fn merge_partial_descriptor(
         // The current (getter, setter) pair, kept for each field the descriptor omits.
         let kept =
             current_accessor.map_or((None, None), |property| (property.getter, property.setter));
+        let getter = partial.get.or_current(kept.0);
+        let setter = partial.set.or_current(kept.1);
         return PropertyDescriptor {
+            empty_accessor: getter.is_none() && setter.is_none(),
             value: JsValue::Undefined,
             writable: false,
-            getter: partial.get.or_current(kept.0),
-            setter: partial.set.or_current(kept.1),
+            getter,
+            setter,
             enumerable,
             configurable,
         };
     }
     let current_data = current.filter(|property| !property.is_accessor());
     PropertyDescriptor {
+        empty_accessor: false,
         value: partial
             .value
             .or_else(|| current_data.map(|property| property.value.clone()))
@@ -124,7 +128,8 @@ fn merge_partial_descriptor(
 /// Whether two complete descriptors name the same attributes and value, which
 /// `ValidateAndApplyPropertyDescriptor` accepts even on a non-configurable slot.
 fn same_descriptor(left: &PropertyDescriptor, right: &PropertyDescriptor) -> bool {
-    left.enumerable == right.enumerable
+    left.is_accessor() == right.is_accessor()
+        && left.enumerable == right.enumerable
         && left.configurable == right.configurable
         && left.getter == right.getter
         && left.setter == right.setter
@@ -845,6 +850,7 @@ impl JsRuntime {
                 object,
                 "cause",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: cause,
@@ -913,6 +919,7 @@ impl JsRuntime {
             object,
             &symbol,
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String((stack).into()),
@@ -1696,6 +1703,7 @@ impl JsRuntime {
             && let Some(value) = self.indexed_list_member(dom, object, index)?
         {
             return Ok(Some(PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value,
@@ -1710,6 +1718,7 @@ impl JsRuntime {
             && let Some(member) = self.exotic_member(dom, object, name)?
         {
             return Ok(Some(PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: member.value,

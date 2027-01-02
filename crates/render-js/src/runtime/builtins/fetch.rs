@@ -179,6 +179,7 @@ impl JsRuntime {
                     promise_object,
                     "__renderAbortSignal",
                     PropertyDescriptor {
+                        empty_accessor: false,
                         value: JsValue::Object(signal),
                         writable: false,
                         enumerable: false,

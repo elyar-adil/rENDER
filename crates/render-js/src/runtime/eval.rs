@@ -1139,6 +1139,7 @@ impl JsRuntime {
                     function,
                     key,
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Null,
@@ -2861,6 +2862,13 @@ impl JsRuntime {
         target: &Expr,
     ) -> Result<AssignmentReference, JsError> {
         match target {
+            Expr::Call { .. } if !self.code_is_strict() => {
+                // Annex B runtime errors for function-call assignment targets:
+                // evaluate the call itself, but there is no reference to read
+                // or write, so neither value coercion nor the RHS executes.
+                self.evaluate(dom, target)?;
+                Err(JsError::reference("invalid assignment target: call result"))
+            }
             Expr::Identifier(name) => Ok(AssignmentReference::Binding {
                 name: name.clone(),
                 scope: self.resolve_name(dom, name)?,
@@ -3950,15 +3958,19 @@ impl JsRuntime {
                 TypedKey::Ordinary => {}
             }
         }
-        let inherited = self.realm.get_descriptor(object, key);
-        if let Some(descriptor) = inherited.filter(crate::value::PropertyDescriptor::is_accessor) {
-            return match descriptor.setter {
-                Some(setter) => {
-                    self.call_with_this(dom, setter, &[value], JsValue::Object(object))?;
-                    Ok(())
-                }
-                None => Self::failed_set(strict, key),
-            };
+        if let Some(descriptor) = self.realm.get_descriptor(object, key) {
+            if descriptor.is_accessor() {
+                return match descriptor.setter {
+                    Some(setter) => {
+                        self.call_with_this(dom, setter, &[value], JsValue::Object(object))?;
+                        Ok(())
+                    }
+                    None => Self::failed_set(strict, key),
+                };
+            }
+            if !descriptor.writable {
+                return Self::failed_set(strict, key);
+            }
         }
         if !self.realm.set_property(object, key.to_owned(), value) {
             return Self::failed_set(strict, key);
@@ -4707,6 +4719,7 @@ impl JsRuntime {
             template,
             "raw",
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Object(raw_object),
                 writable: false,
                 getter: None,
@@ -4967,6 +4980,7 @@ impl JsRuntime {
                     (ObjectAccessorKind::Setter, None) => (None, Some(function)),
                 };
                 let descriptor = PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter,
@@ -4990,6 +5004,7 @@ impl JsRuntime {
                     object,
                     &symbol,
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value,
@@ -5575,7 +5590,17 @@ impl JsRuntime {
     ) -> Result<(), JsError> {
         let name = &*key;
         let mutable = !kind.is_immutable();
-        if self.environment.is_empty() {
+        // A script's var environment is global even while a catch/block
+        // lexical scope is active. Module and function environments mark a
+        // distinct var scope. Do not declare a loop's var in its catch binding.
+        if self.environment.is_empty()
+            || (kind == VariableKind::Var
+                && !self
+                    .environment
+                    .iter()
+                    .rev()
+                    .any(|scope| scope.borrow().function_scope))
+        {
             match self.global_bindings().get(name) {
                 Some(GlobalBinding::Var) if kind == VariableKind::Var => return Ok(()),
                 Some(GlobalBinding::Lexical(_)) => {
@@ -5602,6 +5627,7 @@ impl JsRuntime {
                         global,
                         name,
                         PropertyDescriptor {
+                            empty_accessor: false,
                             value,
                             writable: true,
                             enumerable: true,
@@ -9388,6 +9414,7 @@ impl JsRuntime {
             .realm
             .bound_callable(target, bound_receiver, bound_arguments);
         let metadata = |value: JsValue| PropertyDescriptor {
+            empty_accessor: false,
             value,
             writable: false,
             getter: None,
