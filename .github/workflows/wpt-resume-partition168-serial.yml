@@ -1,0 +1,69 @@
+name: Finish WPT partition 168 serially in four independent subpartitions
+on:
+  push:
+    branches: [dot/wpt-resume-partition168-serial-jan2]
+permissions:
+  contents: read
+  actions: read
+env:
+  ENGINE_SHA: 73c97c8673432a4352cd6bb9cccc837d3664190c
+  ENGINE_TREE: 78cdef4361f87aca575ae309754ba017f730e54a
+  WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
+jobs:
+  partition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [168, 424, 680, 936]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 73c97c8673432a4352cd6bb9cccc837d3664190c
+      - uses: actions/download-artifact@v4
+        with:
+          name: wpt-audit-adapters
+          run-id: 53296400075
+          github-token: ${{ github.token }}
+          path: audit
+      - name: Verify exact source, original adapters and inventory
+        run: |
+          test "$(git log -1 --format='%H %T')" = "$ENGINE_SHA $ENGINE_TREE"
+          test "$(cat audit/engine-identity.txt)" = "$ENGINE_SHA $ENGINE_TREE"
+          grep ' audit/plan.jsonl$' audit/inventory.sha256 | sha256sum -c -
+          sha256sum -c audit/binaries.sha256
+          sudo apt-get update
+          sudo apt-get install -y libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          chmod +x audit/wpt-browser-reftest audit/wpt-manifest-case
+      - uses: actions/cache@v4
+        with:
+          path: wpt-checkout
+          key: wpt-full-${{ env.WPT_REVISION }}
+      - name: Verify pinned WPT checkout
+        run: |
+          if [ ! -d wpt-checkout/.git ]; then
+            git init wpt-checkout
+            git -C wpt-checkout remote add origin https://github.com/web-platform-tests/wpt.git
+            git -C wpt-checkout fetch --depth=1 origin "$WPT_REVISION"
+            git -C wpt-checkout checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C wpt-checkout rev-parse HEAD)" = "$WPT_REVISION"
+          git -C wpt-checkout diff --quiet HEAD --
+          printf '%s\n' "$WPT_REVISION" > wpt-checkout/.render-revision
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
+          RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_test262.py
+      - name: Execute a disjoint quarter of partition 168
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          [[ "$SHARD" =~ ^(168|424|680|936)$ ]]
+          test "$((SHARD % 256))" = 168
+          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/subpartition-$SHARD.jsonl" --commit "$ENGINE_SHA" --shards 1024 --shard "$SHARD" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --browser-test262 audit/wpt-browser-reftest --browser-crashtest audit/wpt-browser-reftest --browser-jobs 1 --harness audit/wpt-manifest-case
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wpt-subpartition-${{ matrix.shard }}
+          path: audit/subpartition-${{ matrix.shard }}.jsonl
+          if-no-files-found: error
+          retention-days: 14
