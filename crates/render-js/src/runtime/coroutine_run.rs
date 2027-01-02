@@ -1153,21 +1153,13 @@ impl JsRuntime {
                 binding,
             } => {
                 let value = self.evaluate(dom, &iterable)?;
-                let names = match value {
-                    JsValue::Object(object) => self
-                        .realm
-                        .enumerable_property_names(object)
-                        .ok_or_else(|| {
-                            JsError::type_error("could not enumerate object properties")
-                        })?,
-                    _ => Vec::new(),
-                };
+                let names = self.for_in_property_names(&value)?;
                 let names: Vec<JsValue> = names
                     .into_iter()
                     .map(|key| JsValue::String(crate::utf16::JsString::from_key(&key)))
                     .collect();
                 let list = self.create_array_from_values(&names)?;
-                if binding.kind == VariableKind::Var {
+                if binding.kind == VariableKind::Var && !binding.temporary {
                     self.create_binding(
                         &binding.name,
                         VariableKind::Var,
@@ -1199,7 +1191,11 @@ impl JsRuntime {
                     return Ok(Flow::Next);
                 };
                 co.set_hidden(&format!("%x{slot}"), JsValue::Number(index + 1.0));
-                self.bind_loop_value(dom, &binding, value)?;
+                if binding.temporary {
+                    co.set_hidden(&binding.name, value);
+                } else {
+                    self.bind_loop_value(dom, &binding, value)?;
+                }
                 co.pc += 1;
                 Ok(Flow::Next)
             }

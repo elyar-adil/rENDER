@@ -93,6 +93,8 @@ pub(super) fn awaited_result_name(slot: usize) -> String {
 pub(super) struct LoopBinding {
     pub(super) kind: VariableKind,
     pub(super) name: String,
+    /// A compiler-owned register used by an assignment head, not a JS binding.
+    pub(super) temporary: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1048,8 +1050,32 @@ impl Compiler {
                 body,
                 false,
             )?,
-            Statement::ForInExpr { offset, .. } => {
-                return Err(unsupported("a `for…in` with an assignment target", *offset));
+            Statement::ForInExpr {
+                target,
+                iterable,
+                body,
+                offset,
+            } => {
+                // Evaluate the RHS once, then assign each enumerated key to the
+                // original reference. The reference itself (including a computed
+                // key that suspends) is evaluated anew for each iteration.
+                let temporary = self.fresh_temp();
+                let assignment = Expr::Assignment {
+                    target: Box::new(target.clone()),
+                    value: Box::new(Expr::Identifier(temporary.to_string())),
+                    offset: *offset,
+                    parenthesized_target: false,
+                };
+                self.for_each(
+                    false,
+                    VariableKind::Var,
+                    &temporary,
+                    &[],
+                    Some(&assignment),
+                    iterable,
+                    body,
+                    false,
+                )?;
             }
             Statement::With { offset, .. } => {
                 return Err(unsupported("a `with` statement", *offset));
@@ -1062,6 +1088,7 @@ impl Compiler {
                         | Statement::DoWhile { .. }
                         | Statement::For { .. }
                         | Statement::ForIn { .. }
+                        | Statement::ForInExpr { .. }
                         | Statement::ForOf { .. }
                         | Statement::Labeled { .. }
                 ) {
@@ -1149,6 +1176,9 @@ impl Compiler {
         let binding = Rc::new(LoopBinding {
             kind,
             name: name.to_owned(),
+            // `%t…` can only be constructed by this compiler, never parsed as
+            // an identifier. It is a traced coroutine register, not a var.
+            temporary: name.starts_with('%'),
         });
         self.emit(if of {
             Instr::ForOfInit {
@@ -1194,6 +1224,9 @@ impl Compiler {
         let done = self.here();
         self.emit(Instr::ExitLoop);
         let after = self.here();
+        if binding.temporary {
+            self.emit(Instr::DropTemp(Rc::from(binding.name.as_str())));
+        }
         self.instrs[step] = match (of, is_await) {
             (true, true) => Instr::ForAwaitBind {
                 slot,

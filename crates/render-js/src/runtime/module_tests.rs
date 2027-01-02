@@ -379,6 +379,19 @@ fn top_level_await_completes_a_module_before_its_importers_run() {
 }
 
 #[test]
+fn top_level_await_for_in_assigns_each_key_before_importers() {
+    let log = run_with_loader(
+        &[(
+            "a.js",
+            "let key; for (key in await {a:1,b:2}) log.push(key); export {key};",
+        )],
+        "import {key} from 'a.js'; log.push(key);",
+    )
+    .expect("runs");
+    assert_eq!(log, "a,b,b");
+}
+
+#[test]
 fn a_repeated_import_attribute_key_is_an_early_error() {
     let error = CompiledScript::compile_module(
         "import x from 'x.js' with { type: 'json', type: 'json' };",

@@ -1018,3 +1018,50 @@ fn object_destructuring_getv_uses_primitive_receiver() {
         "number,number"
     );
 }
+
+#[test]
+fn for_in_assignment_head_resumes_rhs_and_each_reference_in_source_order() {
+    assert_eq!(
+        ok(r"
+            const target={}; let calls=0;
+            function* g(){
+                outer: for(target[yield 'key'] in yield 'rhs'){
+                    log.push(target.p,target.q);
+                    if(++calls===1) continue outer;
+                    break outer;
+                }
+            }
+            const it=g();log.push(it.next().value,it.next({a:1,b:2,c:3}).value);
+            log.push(it.next('p').value,it.next('q').done,calls,target.p,target.q);
+        "),
+        "rhs,key,a,,a,b,key,true,2,a,b"
+    );
+    assert_eq!(
+        ok(r"
+            let k='untouched';
+            async function f(){
+                for(k in await 'ab') log.push(k);
+                for(k in await null) log.push('wrong');
+                log.push(k);
+            }
+            f();log.push('sync');
+        "),
+        "sync,0,1,1"
+    );
+}
+
+#[test]
+fn for_in_primitive_wrappers_enumerate_inherited_keys_and_ignore_nullish() {
+    assert_eq!(
+        ok(r"
+            String.prototype.extra=1; Number.prototype.more=2;
+            let key='untouched';
+            for(key in 'ab')log.push(key);
+            for(const x in 7)log.push(x);
+            for(key in null)log.push('wrong');
+            for(key in undefined)log.push('wrong');
+            log.push(key);delete String.prototype.extra;delete Number.prototype.more;
+        "),
+        "0,1,extra,more,extra"
+    );
+}

@@ -1808,6 +1808,22 @@ impl JsRuntime {
         self.evaluate_statement(dom, body)
     }
 
+    /// Enumerate the object obtained by `for-in`'s RHS (ECMA-262 ForIn/OfHeadEvaluation).
+    /// Nullish inputs finish without enumeration; other primitives undergo `ToObject`,
+    /// which exposes string index keys and enumerable prototype properties.
+    pub(super) fn for_in_property_names(
+        &mut self,
+        iterable: &JsValue,
+    ) -> Result<Vec<String>, JsError> {
+        if matches!(iterable, JsValue::Null | JsValue::Undefined) {
+            return Ok(Vec::new());
+        }
+        let object = self.to_object(iterable)?;
+        self.realm
+            .enumerable_property_names(object)
+            .ok_or_else(|| JsError::type_error("could not enumerate object properties"))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the loop AST keeps head and body semantics separate"
@@ -1824,13 +1840,7 @@ impl JsRuntime {
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
         let iterable = self.evaluate_for_head(dom, head_tdz, iterable)?;
-        let names = match iterable {
-            JsValue::Object(object) => self
-                .realm
-                .enumerable_property_names(object)
-                .ok_or_else(|| JsError::type_error("could not enumerate object properties"))?,
-            _ => Vec::new(),
-        };
+        let names = self.for_in_property_names(&iterable)?;
         let mut value = JsValue::Undefined;
         if kind == VariableKind::Var {
             self.create_binding(name, kind, true, JsValue::Undefined)?;
@@ -1887,13 +1897,7 @@ impl JsRuntime {
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
         let iterable = self.evaluate(dom, iterable)?;
-        let names = match iterable {
-            JsValue::Object(object) => self
-                .realm
-                .enumerable_property_names(object)
-                .ok_or_else(|| JsError::type_error("could not enumerate object properties"))?,
-            _ => Vec::new(),
-        };
+        let names = self.for_in_property_names(&iterable)?;
         let mut value = JsValue::Undefined;
         for property in names {
             self.consume_step()?;
