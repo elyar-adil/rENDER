@@ -729,7 +729,25 @@ fn decode_viewport(
         &mut raster,
         &mut diagnostics,
     );
-    let image = DecodedImage::from_svg_pixels(width, height, raster.pixels)?;
+    // Raster fallback dimensions are not natural dimensions. SVG images
+    // have a preferred ratio from two definite root sizes or a positive
+    // viewBox; a dimensionless root has none.
+    let definite = |attribute_name| {
+        attribute(root, attribute_name)
+            .filter(|value| !value.trim().ends_with('%'))
+            .and_then(parse_length)
+            .filter(|value| *value > 0.0)
+    };
+    let ratio = definite("width")
+        .zip(definite("height"))
+        .or_else(|| {
+            view_box
+                .map(|(_, _, w, h)| (w, h))
+                .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+        })
+        .map(|(w, h)| w / h);
+    let image = DecodedImage::from_svg_pixels(width, height, raster.pixels)?
+        .with_natural_aspect_ratio(ratio);
     Ok((image, diagnostics))
 }
 
@@ -6639,6 +6657,32 @@ mod tests {
   </defs>
 </svg>
 "#;
+
+    #[test]
+    fn decoded_svg_ratio_distinguishes_raster_fallback_from_natural_geometry() {
+        let cases: &[(&[u8], Option<f32>)] = &[
+            (br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#, None),
+            (
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"/>"#,
+                None,
+            ),
+            (
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"/>"#,
+                Some(2.0),
+            ),
+            (
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75 25"/>"#,
+                Some(3.0),
+            ),
+        ];
+        for &(source, expected) in cases {
+            let image = decode_svg(source, ImageLimits::default()).unwrap();
+            assert_eq!(image.natural_aspect_ratio(), expected);
+        }
+        let fallback = decode_svg(cases[0].0, ImageLimits::default()).unwrap();
+        assert_eq!(fallback.intrinsic_size(), (300, 150));
+        assert_eq!(fallback.natural_aspect_ratio(), None);
+    }
 
     #[test]
     fn rect_fill_covers_exact_area() {

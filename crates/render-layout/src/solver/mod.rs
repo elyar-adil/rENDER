@@ -256,6 +256,23 @@ pub trait ImageResourceProvider: Sync {
     #[must_use]
     fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)>;
 
+    /// Natural aspect ratio of the resource, separate from its fallback
+    /// raster/viewport dimensions. A dimensionless SVG can have no ratio
+    /// even when decoded into a 300×150 surface.
+    #[must_use]
+    fn natural_image_aspect_ratio(&self, node: NodeId) -> Option<f32> {
+        let (width, height) = self.intrinsic_size_for_node(node)?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "CSS image dimensions use f32 physical geometry"
+        )]
+        let ratio = width as f32 / height as f32;
+        Some(ratio)
+    }
+
     /// Natural aspect ratio (width / height) for a ratio-only outer SVG
     /// whose normal-flow block layout is supported by the embedder. This is
     /// CSS geometry metadata, not the pixel size of the decoded raster.

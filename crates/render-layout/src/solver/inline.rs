@@ -2815,8 +2815,16 @@ impl<'a> Solver<'a> {
         let zoom = style.map_or(1.0, ComputedStyle::effective_zoom);
         let natural_width = image_dimension_to_f32(natural_width) * zoom;
         let natural_height = image_dimension_to_f32(natural_height) * zoom;
-        let ratio = natural_width / natural_height;
-        if !ratio.is_finite() || ratio <= 0.0 {
+        let ratio = self.images?.natural_image_aspect_ratio(source)?;
+        // This used-size transfer needs the actual natural ratio and paired
+        // intrinsic dimensions. If the raster has been resized to a
+        // synthetic viewport, it is not such a pair; keep the existing
+        // independent replaced sizing until full natural-size resolution.
+        let raster_ratio = natural_width / natural_height;
+        if !ratio.is_finite()
+            || ratio <= 0.0
+            || (ratio - raster_ratio).abs() > f32::EPSILON * ratio.max(raster_ratio)
+        {
             return None;
         }
         // A computed CSS length is a sizing-box length; a parent-forced
