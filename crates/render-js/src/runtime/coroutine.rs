@@ -20,7 +20,7 @@ use crate::JsError;
 use crate::JsValue;
 use crate::parser::{
     BinaryOp, BindingPattern, BindingTarget, CatchClause, ClassElement, Expr, ObjectProperty,
-    PropertyKey, Statement, VariableKind,
+    PropertyKey, SourceSpan, Statement, VariableKind,
 };
 use std::rc::Rc;
 
@@ -52,7 +52,7 @@ pub(super) struct LoopInfo {
     pub(super) iterator: Option<IteratorClose>,
     /// Internal for-in cursor to discard on any loop exit.
     pub(super) for_in_slot: Option<usize>,
-    pub(super) pattern: Option<PatternRegion>,
+    pub(super) cleanup: Option<CleanupRegion>,
 }
 
 /// An iterator held in a hidden binding that a loop closes on abrupt exit.
@@ -64,19 +64,19 @@ pub(super) struct IteratorClose {
     pub(super) is_async: bool,
 }
 
-/// A real destructuring cleanup region, with or without an iterator.
+/// A temporary-register cleanup region, with or without an iterator.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PatternRegion {
+pub(super) struct CleanupRegion {
     pub(super) slot: usize,
-    pub(super) temps: PatternTemps,
+    pub(super) temps: HiddenTemps,
 }
 
-/// Static hidden register lifetime of a destructuring region.
+/// Static hidden register lifetime of a resumable region.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PatternTemps {
+pub(super) struct HiddenTemps {
     pub(super) first: usize,
     pub(super) end: usize,
-    /// The RHS is the normal expression result, but not retained after abrupt exit.
+    /// The normal expression result is retained only on successful exit.
     pub(super) result: Option<usize>,
 }
 
@@ -99,6 +99,18 @@ pub(super) struct LoopBinding {
     pub(super) temporary: bool,
 }
 
+/// A class definition whose heritage has a real suspension point.
+/// Computed member names are still evaluated by the normal class evaluator,
+/// after the validated heritage and in the same inner class scope.
+#[derive(Debug)]
+pub(super) struct ResumableClass {
+    pub(super) binding: Option<Rc<str>>,
+    pub(super) function_name: Option<Rc<str>>,
+    pub(super) heritage: Rc<Expr>,
+    pub(super) elements: Rc<Vec<ClassElement>>,
+    pub(super) source: Rc<SourceSpan>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Instr {
     /// Run a statement that contains no suspension point.
@@ -114,6 +126,16 @@ pub(super) enum Instr {
         target: Rc<str>,
         expression: Rc<Expr>,
         name: Rc<str>,
+    },
+    /// Enter the normal class-name TDZ scope before evaluating its heritage.
+    ClassOpen {
+        binding: Option<Rc<str>>,
+        info: Rc<LoopInfo>,
+    },
+    /// Complete the normal class definition and leave its temporary region.
+    ClassFinish {
+        class: Rc<ResumableClass>,
+        target: Rc<str>,
     },
     /// Begin a real, synchronous iterator region for an array assignment.
     PatternOpen {
@@ -821,7 +843,7 @@ impl Compiler {
                 offset,
             } => {
                 let value = match value {
-                    Some(value) => Some(self.explode(value)?),
+                    Some(value) => Some(self.explode_named(value, name)?),
                     None => None,
                 };
                 self.emit(Instr::Exec(Rc::new(Statement::Variable {
@@ -856,9 +878,12 @@ impl Compiler {
                         }
                         continue;
                     }
-                    let value = match value {
-                        Some(value) => Some(self.explode(value)?),
-                        None => None,
+                    let value = match (target, value) {
+                        (BindingTarget::Name(name), Some(value)) => {
+                            Some(self.explode_named(value, name)?)
+                        }
+                        (_, Some(value)) => Some(self.explode(value)?),
+                        (_, None) => None,
                     };
                     self.emit(Instr::Exec(Rc::new(Statement::VariableList {
                         kind: *kind,
@@ -936,7 +961,7 @@ impl Compiler {
                     unlabeled_break: true,
                     iterator: None,
                     for_in_slot: None,
-                    pattern: None,
+                    cleanup: None,
                 }));
             }
             Statement::DoWhile {
@@ -958,7 +983,7 @@ impl Compiler {
                     unlabeled_break: true,
                     iterator: None,
                     for_in_slot: None,
-                    pattern: None,
+                    cleanup: None,
                 }));
             }
             Statement::For {
@@ -1031,7 +1056,7 @@ impl Compiler {
                     unlabeled_break: true,
                     iterator: None,
                     for_in_slot: None,
-                    pattern: None,
+                    cleanup: None,
                 }));
             }
             Statement::ForOf {
@@ -1128,7 +1153,7 @@ impl Compiler {
                     unlabeled_break: false,
                     iterator: None,
                     for_in_slot: None,
-                    pattern: None,
+                    cleanup: None,
                 }));
             }
             Statement::Switch {
@@ -1140,11 +1165,30 @@ impl Compiler {
                 finally,
                 ..
             } => self.try_statement(body, catch.as_ref(), finally.as_deref())?,
-            Statement::Class { offset, .. } => {
-                return Err(unsupported(
-                    "a class heritage or computed member name",
+            Statement::Class {
+                name,
+                super_class,
+                elements,
+                source,
+                offset,
+            } => {
+                let result = self.suspending_class(
+                    Some(name),
+                    Some(name),
+                    super_class.as_deref(),
+                    elements,
+                    source,
                     *offset,
-                ));
+                )?;
+                self.emit(Instr::Exec(Rc::new(Statement::Variable {
+                    kind: VariableKind::Let,
+                    name: name.clone(),
+                    value: Some(result.clone()),
+                    offset: *offset,
+                })));
+                if let Expr::Identifier(temp) = result {
+                    self.emit(Instr::DropTemp(Rc::from(temp)));
+                }
             }
             Statement::Function { .. }
             | Statement::Break(_)
@@ -1276,7 +1320,7 @@ impl Compiler {
                 is_async: is_await,
             }),
             for_in_slot: (!of).then_some(slot),
-            pattern: None,
+            cleanup: None,
         }));
         Ok(())
     }
@@ -1337,7 +1381,7 @@ impl Compiler {
             unlabeled_break: true,
             iterator: None,
             for_in_slot: None,
-            pattern: None,
+            cleanup: None,
         }));
         Ok(())
     }
@@ -1418,6 +1462,88 @@ impl Compiler {
             target: target.clone(),
         });
         Expr::Identifier(target.to_string())
+    }
+
+    fn explode_named(&mut self, expression: &Expr, name: &str) -> Result<Expr, JsError> {
+        if let Expr::Class {
+            name: None,
+            super_class,
+            elements,
+            source,
+            offset,
+        } = expression
+            && expr_has_suspend(expression)
+        {
+            let name = if name == crate::module::DEFAULT_BINDING {
+                "default"
+            } else {
+                name
+            };
+            return self.suspending_class(
+                None,
+                Some(name),
+                super_class.as_deref(),
+                elements,
+                source,
+                *offset,
+            );
+        }
+        self.explode(expression)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn suspending_class(
+        &mut self,
+        binding: Option<&str>,
+        function_name: Option<&str>,
+        heritage: Option<&Expr>,
+        elements: &[ClassElement],
+        source: &SourceSpan,
+        offset: usize,
+    ) -> Result<Expr, JsError> {
+        // A computed key executes in the class's private scope after heritage
+        // validation. It needs its own resumable phase, not eager hoisting.
+        if elements_have_suspend(elements) {
+            return Err(unsupported("a computed class member name", offset));
+        }
+        let heritage = heritage.ok_or_else(|| unsupported("a class heritage", offset))?;
+        let slot = self.fresh_slot();
+        let result_index = self.next_temp;
+        let result = self.fresh_temp();
+        let first_temp = self.next_temp;
+        let open = self.emit(Instr::Jump(0));
+        let heritage = self.explode(heritage)?;
+        let class = Rc::new(ResumableClass {
+            binding: binding.map(Rc::from),
+            function_name: function_name.map(Rc::from),
+            heritage: Rc::new(heritage),
+            elements: Rc::new(elements.to_vec()),
+            source: Rc::new(source.clone()),
+        });
+        self.emit(Instr::ClassFinish {
+            class,
+            target: result.clone(),
+        });
+        self.instrs[open] = Instr::ClassOpen {
+            binding: binding.map(Rc::from),
+            info: Rc::new(LoopInfo {
+                labels: Vec::new(),
+                break_pc: self.here(),
+                continue_pc: None,
+                unlabeled_break: false,
+                iterator: None,
+                for_in_slot: None,
+                cleanup: Some(CleanupRegion {
+                    slot,
+                    temps: HiddenTemps {
+                        first: first_temp,
+                        end: self.next_temp,
+                        result: Some(result_index),
+                    },
+                }),
+            }),
+        };
+        Ok(Expr::Identifier(result.to_string()))
     }
 
     /// Rewrite `expression` into instructions plus a suspension-free residual
@@ -1653,7 +1779,11 @@ impl Compiler {
                         }
                         other => other.clone(),
                     };
-                    let mut value = self.explode(&property.value)?;
+                    let mut value = if let PropertyKey::Static(name) = &property.key {
+                        self.explode_named(&property.value, name.as_str())?
+                    } else {
+                        self.explode(&property.value)?
+                    };
                     if index < last_suspending && property.accessor.is_none() && !property.method {
                         value = self.spill(value);
                     }
@@ -1688,7 +1818,11 @@ impl Compiler {
                     return Ok(rhs);
                 }
                 let target = self.explode_target(target, expr_has_suspend(value))?;
-                let value = self.explode(value)?;
+                let value = if let Expr::Identifier(name) = &target {
+                    self.explode_named(value, name)?
+                } else {
+                    self.explode(value)?
+                };
                 Ok(Expr::Assignment {
                     target: Box::new(target),
                     value: Box::new(value),
@@ -1751,7 +1885,20 @@ impl Compiler {
             Expr::PrivateMember { offset, .. } | Expr::PrivateIn { offset, .. } => {
                 Err(unsupported("a private-name expression", *offset))
             }
-            Expr::Class { offset, .. } => Err(unsupported("a class heritage", *offset)),
+            Expr::Class {
+                name,
+                super_class,
+                elements,
+                source,
+                offset,
+            } => self.suspending_class(
+                name.as_deref(),
+                name.as_deref(),
+                super_class.as_deref(),
+                elements,
+                source,
+                *offset,
+            ),
             Expr::Literal(_)
             | Expr::Elision
             | Expr::RegexLiteral { .. }
@@ -1887,9 +2034,9 @@ impl Compiler {
                     is_async: false,
                 }),
                 for_in_slot: None,
-                pattern: Some(PatternRegion {
+                cleanup: Some(CleanupRegion {
                     slot,
-                    temps: PatternTemps {
+                    temps: HiddenTemps {
                         first: first_temp,
                         end: self.next_temp,
                         result: result_temp,
@@ -1934,7 +2081,11 @@ impl Compiler {
                     offset,
                 };
                 let skip = self.emit(Instr::JumpIfFalse(Rc::new(condition), 0));
-                let fallback = self.explode(fallback)?;
+                let fallback = if let BindingPattern::Identifier(name) = pattern.as_ref() {
+                    self.explode_named(fallback, name)?
+                } else {
+                    self.explode(fallback)?
+                };
                 if let BindingPattern::Identifier(name) = pattern.as_ref() {
                     self.emit(Instr::SetTempNamed {
                         target: value.clone(),
@@ -2006,9 +2157,9 @@ impl Compiler {
                     is_async: false,
                 }),
                 for_in_slot: None,
-                pattern: Some(PatternRegion {
+                cleanup: Some(CleanupRegion {
                     slot,
-                    temps: PatternTemps {
+                    temps: HiddenTemps {
                         first: first_temp,
                         end: self.next_temp,
                         result: result_temp,
@@ -2065,9 +2216,9 @@ impl Compiler {
                 unlabeled_break: false,
                 iterator: None,
                 for_in_slot: None,
-                pattern: Some(PatternRegion {
+                cleanup: Some(CleanupRegion {
                     slot,
-                    temps: PatternTemps {
+                    temps: HiddenTemps {
                         first: first_temp,
                         end: self.next_temp,
                         result: result_temp,
@@ -2137,9 +2288,9 @@ impl Compiler {
                 unlabeled_break: false,
                 iterator: None,
                 for_in_slot: None,
-                pattern: Some(PatternRegion {
+                cleanup: Some(CleanupRegion {
                     slot,
-                    temps: PatternTemps {
+                    temps: HiddenTemps {
                         first: first_temp,
                         end: self.next_temp,
                         result: result_temp,

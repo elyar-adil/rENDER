@@ -3002,6 +3002,103 @@ fn an_inline_svg_with_an_auto_width_takes_its_intrinsic_size() {
 }
 
 #[test]
+fn loaded_images_preserve_intrinsic_ratio_under_dominant_axis_constraints() {
+    let cases = [
+        ("auto", "", 400.0, 200.0),
+        ("width-cap", "max-width:200px", 200.0, 100.0),
+        ("width-floor", "min-width:600px", 600.0, 300.0),
+        ("height-cap", "max-height:80px", 160.0, 80.0),
+        ("height-floor", "min-height:300px", 600.0, 300.0),
+        (
+            "conflict-width-min",
+            "min-width:600px;max-height:80px",
+            600.0,
+            80.0,
+        ),
+        (
+            "conflict-height-min",
+            "max-width:200px;min-height:300px",
+            200.0,
+            300.0,
+        ),
+        ("fixed-width", "width:300px;max-height:80px", 300.0, 80.0),
+        ("fixed-height", "height:80px;max-width:100px", 100.0, 80.0),
+        (
+            "specified-height-cap",
+            "height:180px;max-height:80px",
+            160.0,
+            80.0,
+        ),
+        (
+            "border-width",
+            "box-sizing:border-box;width:224px;padding:10px;border:2px solid black",
+            224.0,
+            124.0,
+        ),
+        (
+            "border-height-cap",
+            "box-sizing:border-box;max-height:104px;padding:10px;border:2px solid black",
+            184.0,
+            104.0,
+        ),
+        ("pct-height", "height:50%;max-height:100px", 200.0, 100.0),
+    ];
+    let mut errors = Vec::new();
+    for (mode, rule) in [
+        ("block", "display:block"),
+        ("inline-block", "display:inline-block"),
+        ("float", "float:left"),
+        ("absolute", "position:absolute;top:0;left:0"),
+    ] {
+        for (name, css, width, height) in cases {
+            let output = parse_document(
+                "<!doctype html><body><div id='parent'><img id='image'></div></body>",
+            );
+            let image = find(&output.dom, "#image");
+            let sheet = parse_stylesheet(&format!(
+                "html,body,div{{display:block;margin:0}} #parent{{width:800px;height:320px;position:relative}} img{{width:auto;height:auto;{rule};{css}}}"
+            ));
+            let styles = compute_document_styles(
+                &output.dom,
+                &[CascadeInput {
+                    sheet: &sheet,
+                    origin: CascadeOrigin::Author,
+                }],
+                &PropertyRegistry::standard_baseline(),
+                &ComputationLimits::default(),
+                &MatchContext::default(),
+            );
+            let formatting =
+                build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+            let layout = layout_formatting_tree_with_images(
+                &output.dom,
+                &formatting,
+                &styles,
+                LayoutOptions {
+                    viewport: crate::PhysicalSize {
+                        width: 1180.0,
+                        height: 780.0,
+                    },
+                    ..LayoutOptions::default()
+                },
+                &SimpleTextMeasurer,
+                Some(&OneIntrinsicSize(image, (400, 200))),
+            );
+            let size = fragment(&layout, image).rect.size;
+            eprintln!("IMAGE_RATIO {mode}-{name} {} {}", size.width, size.height);
+            if size.width.to_bits() != f32::to_bits(width)
+                || size.height.to_bits() != f32::to_bits(height)
+            {
+                errors.push(format!(
+                    "{mode}-{name}: got {}x{}, expected {width}x{height}",
+                    size.width, size.height
+                ));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+#[test]
 fn an_inline_block_sums_its_atomic_children_and_their_margins() {
     // CSS 2.1 §10.3.9 / §10.3.5: an inline-block's max-content width includes
     // each inline-level child's margin box. Bing's scope bar is six
