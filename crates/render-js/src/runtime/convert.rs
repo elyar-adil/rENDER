@@ -553,7 +553,9 @@ pub(super) fn required_argument<'a>(
 /// `ToIntegerOrInfinity` for an already-numeric value.
 #[must_use]
 pub(crate) fn integer_or_infinity(number: f64) -> f64 {
-    if number.is_nan() {
+    // The mathematical integer zero is converted back to Number as +0,
+    // including negative zero and negative fractional values above -1.
+    if number.is_nan() || number.abs() < 1.0 {
         return 0.0;
     }
     number.trunc()

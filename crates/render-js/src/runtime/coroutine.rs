@@ -20,7 +20,7 @@ use crate::JsError;
 use crate::JsValue;
 use crate::parser::{
     BinaryOp, BindingPattern, BindingTarget, CatchClause, ClassElement, Expr, ObjectProperty,
-    PropertyKey, SourceSpan, Statement, VariableKind,
+    PropertyKey, SourceSpan, Statement, UnaryOp, VariableKind,
 };
 use std::rc::Rc;
 
@@ -205,6 +205,29 @@ pub(super) enum Instr {
     Jump(usize),
     JumpIfFalse(Rc<Expr>, usize),
     JumpIfTrue(Rc<Expr>, usize),
+    /// Optional chaining uses the actual Null/Undefined types, not truthiness
+    /// or Annex B's loose-equality special case.
+    JumpIfNullish(Rc<Expr>, usize),
+    /// Resolve a call reference (including its getter and receiver) before
+    /// evaluating arguments, and keep both alive in the call environment.
+    PrepareCallReference {
+        expression: Rc<Expr>,
+        value: Rc<str>,
+        receiver: Rc<str>,
+    },
+    BeginCallArguments(Rc<str>),
+    CaptureCallArgument {
+        list: Rc<str>,
+        expression: Rc<Expr>,
+    },
+    InvokePreparedCall {
+        value: Rc<str>,
+        receiver: Rc<str>,
+        arguments: Rc<str>,
+        target: Rc<str>,
+        direct_eval: bool,
+        strict: bool,
+    },
     /// Push a block scope and create its lexical declarations.
     PushScope(Rc<Vec<Statement>>),
     PopScope,
@@ -813,7 +836,8 @@ impl Compiler {
         match &mut self.instrs[at] {
             Instr::Jump(destination)
             | Instr::JumpIfFalse(_, destination)
-            | Instr::JumpIfTrue(_, destination) => *destination = target,
+            | Instr::JumpIfTrue(_, destination)
+            | Instr::JumpIfNullish(_, destination) => *destination = target,
             other => unreachable!("patching a non-jump instruction: {other:?}"),
         }
     }
@@ -1700,6 +1724,16 @@ impl Compiler {
                 Ok(Expr::Identifier(result.to_string()))
             }
             Expr::Unary {
+                operator: UnaryOp::Delete,
+                operand,
+                offset,
+            } if matches!(operand.as_ref(), Expr::OptionalChain(_)) => {
+                let Expr::OptionalChain(inner) = operand.as_ref() else {
+                    unreachable!()
+                };
+                self.explode_optional_chain(inner, Some(*offset))
+            }
+            Expr::Unary {
                 operator,
                 operand,
                 offset,
@@ -1736,18 +1770,9 @@ impl Compiler {
             Expr::Call {
                 callee,
                 arguments,
-                offset,
                 strict,
-            } => {
-                let callee = self.explode_callee(callee, arguments.iter().any(expr_has_suspend))?;
-                let arguments = self.explode_list(arguments)?;
-                Ok(Expr::Call {
-                    callee: Box::new(callee),
-                    arguments,
-                    offset: *offset,
-                    strict: *strict,
-                })
-            }
+                ..
+            } => self.explode_prepared_call(callee, arguments, *strict, &mut Vec::new()),
             Expr::New {
                 constructor,
                 arguments,
@@ -1907,9 +1932,8 @@ impl Compiler {
             Expr::LogicalAssignment { offset, .. } => {
                 Err(unsupported("a logical assignment", *offset))
             }
-            Expr::OptionalChain(_) | Expr::OptionalGuard(_) => {
-                Err(unsupported("an optional chain", 0))
-            }
+            Expr::OptionalChain(inner) => self.explode_optional_chain(inner, None),
+            Expr::OptionalGuard(_) => Err(unsupported("an unbounded optional guard", 0)),
             Expr::SuperCall { offset, .. } | Expr::SuperMember { offset, .. } => {
                 Err(unsupported("a `super` expression", *offset))
             }
@@ -1942,6 +1966,227 @@ impl Compiler {
             | Expr::Arrow { .. }
             | Expr::NewTarget => unreachable!("these contain no suspension point"),
         }
+    }
+
+    /// Lower one complete optional-chain region. Every guard on its spine
+    /// branches to the same short-circuit result, before property keys or
+    /// call arguments are evaluated. Nested parentheses form another region.
+    fn explode_optional_chain(
+        &mut self,
+        inner: &Expr,
+        delete_offset: Option<usize>,
+    ) -> Result<Expr, JsError> {
+        let target = self.fresh_temp();
+        let first_temp = self.next_temp;
+        let mut guards = Vec::new();
+        let expression = self.explode_chain_expression(inner, &mut guards)?;
+        let expression = if let Some(offset) = delete_offset {
+            // A call result is a value, never a Reference. A successful
+            // property access must instead run the ordinary delete operation.
+            if matches!(
+                expression,
+                Expr::Member { .. } | Expr::ComputedMember { .. }
+            ) {
+                Expr::Unary {
+                    operator: UnaryOp::Delete,
+                    operand: Box::new(expression),
+                    offset,
+                }
+            } else {
+                if !is_hidden(&expression) {
+                    self.emit(Instr::Eval(Rc::new(expression)));
+                }
+                Expr::Literal(JsValue::Boolean(true))
+            }
+        } else {
+            expression
+        };
+        self.emit(Instr::SetTemp(target.clone(), Rc::new(expression)));
+        self.finish_chain_guards(
+            guards,
+            &[(
+                target.clone(),
+                if delete_offset.is_some() {
+                    JsValue::Boolean(true)
+                } else {
+                    JsValue::Undefined
+                },
+            )],
+        );
+        // The short-circuit branch can skip instructions that normally
+        // discard its call intermediates. Either branch clears the whole
+        // temporary region once its result is retained.
+        self.drop_temp_range(first_temp, &[]);
+        Ok(Expr::Identifier(target.to_string()))
+    }
+
+    fn drop_temp_range(&mut self, first: usize, except: &[&str]) {
+        for index in first..self.next_temp {
+            let name = temp_name(index);
+            if !except.contains(&name.as_str()) {
+                self.emit(Instr::DropTemp(Rc::from(name)));
+            }
+        }
+    }
+
+    fn finish_chain_guards(&mut self, guards: Vec<usize>, short_values: &[(Rc<str>, JsValue)]) {
+        if guards.is_empty() {
+            return;
+        }
+        let end_jump = self.emit(Instr::Jump(0));
+        let short_pc = self.here();
+        for guard in guards {
+            self.patch(guard, short_pc);
+        }
+        for (name, value) in short_values {
+            self.emit(Instr::SetTemp(
+                name.clone(),
+                Rc::new(Expr::Literal(value.clone())),
+            ));
+        }
+        self.patch(end_jump, self.here());
+    }
+
+    fn explode_chain_expression(
+        &mut self,
+        expression: &Expr,
+        guards: &mut Vec<usize>,
+    ) -> Result<Expr, JsError> {
+        match expression {
+            Expr::OptionalGuard(inner) => {
+                let base = self.explode_chain_expression(inner, guards)?;
+                let base = self.spill(base);
+                guards.push(self.emit(Instr::JumpIfNullish(Rc::new(base.clone()), 0)));
+                Ok(base)
+            }
+            Expr::Member {
+                object,
+                property,
+                offset,
+            } => Ok(Expr::Member {
+                object: Box::new(self.explode_chain_expression(object, guards)?),
+                property: property.clone(),
+                offset: *offset,
+            }),
+            Expr::ComputedMember {
+                object,
+                property,
+                offset,
+            } => {
+                let mut object = self.explode_chain_expression(object, guards)?;
+                if expr_has_suspend(property) {
+                    object = self.spill(object);
+                }
+                Ok(Expr::ComputedMember {
+                    object: Box::new(object),
+                    property: Box::new(self.explode(property)?),
+                    offset: *offset,
+                })
+            }
+            Expr::PrivateMember {
+                object,
+                name,
+                offset,
+            } => Ok(Expr::PrivateMember {
+                object: Box::new(self.explode_chain_expression(object, guards)?),
+                name: name.clone(),
+                offset: *offset,
+            }),
+            Expr::Call {
+                callee,
+                arguments,
+                strict,
+                ..
+            } => self.explode_prepared_call(callee, arguments, *strict, guards),
+            // An OptionalChain node here is a parenthesized inner chain,
+            // not an extension of the caller's short-circuit region.
+            _ => self.explode(expression),
+        }
+    }
+
+    fn prepare_chain_callee(
+        &mut self,
+        callee: &Expr,
+        guards: &mut Vec<usize>,
+    ) -> Result<(Rc<str>, Rc<str>), JsError> {
+        match callee {
+            Expr::OptionalGuard(inner) => {
+                let (value, receiver) = self.prepare_chain_callee(inner, guards)?;
+                guards.push(self.emit(Instr::JumpIfNullish(
+                    Rc::new(Expr::Identifier(value.to_string())),
+                    0,
+                )));
+                Ok((value, receiver))
+            }
+            Expr::OptionalChain(inner) => {
+                // (obj?.m)() retains the successful reference's receiver;
+                // if the inner chain short-circuits, only the inner chain
+                // ends and the surrounding call can still evaluate its args.
+                let first_temp = self.next_temp;
+                let mut inner_guards = Vec::new();
+                let (value, receiver) = self.prepare_chain_callee(inner, &mut inner_guards)?;
+                self.finish_chain_guards(
+                    inner_guards,
+                    &[
+                        (value.clone(), JsValue::Undefined),
+                        (receiver.clone(), JsValue::Undefined),
+                    ],
+                );
+                self.drop_temp_range(first_temp, &[&value, &receiver]);
+                Ok((value, receiver))
+            }
+            _ => {
+                let first_temp = self.next_temp;
+                let callee = self.explode_chain_expression(callee, guards)?;
+                let value = self.fresh_temp();
+                let receiver = self.fresh_temp();
+                self.emit(Instr::PrepareCallReference {
+                    expression: Rc::new(callee),
+                    value: value.clone(),
+                    receiver: receiver.clone(),
+                });
+                self.drop_temp_range(first_temp, &[&value, &receiver]);
+                Ok((value, receiver))
+            }
+        }
+    }
+
+    /// A call's reference and every argument including an earlier spread
+    /// must be evaluated before any later suspension. Capturing the actual
+    /// values avoids invoking getters twice or replaying a spread iterator.
+    fn explode_prepared_call(
+        &mut self,
+        callee: &Expr,
+        arguments: &[Expr],
+        strict: bool,
+        guards: &mut Vec<usize>,
+    ) -> Result<Expr, JsError> {
+        let direct_eval = matches!(callee, Expr::Identifier(name) if name == "eval");
+        let (value, receiver) = self.prepare_chain_callee(callee, guards)?;
+        let list = self.fresh_temp();
+        self.emit(Instr::BeginCallArguments(list.clone()));
+        for argument in arguments {
+            let first_temp = self.next_temp;
+            let expression = self.explode(argument)?;
+            self.emit(Instr::CaptureCallArgument {
+                list: list.clone(),
+                expression: Rc::new(expression),
+            });
+            self.drop_temp_range(first_temp, &[]);
+        }
+        let target = self.fresh_temp();
+        self.emit(Instr::InvokePreparedCall {
+            value: value.clone(),
+            receiver: receiver.clone(),
+            arguments: list.clone(),
+            target: target.clone(),
+            direct_eval,
+            strict,
+        });
+        for name in [list, value, receiver] {
+            self.emit(Instr::DropTemp(name));
+        }
+        Ok(Expr::Identifier(target.to_string()))
     }
 
     /// Explode a call's callee, keeping a method call's receiver intact.

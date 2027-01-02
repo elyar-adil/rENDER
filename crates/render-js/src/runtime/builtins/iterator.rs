@@ -20,9 +20,11 @@ use crate::JsError;
 use crate::JsSymbol;
 use crate::JsValue;
 use crate::ObjectId;
+use crate::PropertyDescriptor;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::convert::same_value_zero;
+use crate::utf16::JsString;
 use crate::value::IteratorHelperKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
@@ -371,15 +373,18 @@ impl JsRuntime {
             }
         };
         self.with_transient_roots(&[object], |runtime| {
-            let method =
-                runtime.get_symbol_value(dom, object, &JsSymbol::well_known("@@iterator"))?;
+            let key = PropertyName::Symbol(JsSymbol::well_known("@@iterator"));
+            let method = runtime.get_property_from(dom, object, &key, value.clone())?;
             let iterator = match method {
-                JsValue::Undefined | JsValue::Null => object,
+                JsValue::Undefined | JsValue::Null if matches!(value, JsValue::Object(_)) => object,
+                JsValue::Undefined | JsValue::Null => {
+                    return Err(JsError::type_error("iterator is not an object"));
+                }
                 method => {
                     let method = runtime
                         .callable_object(&method)
                         .ok_or_else(|| JsError::type_error("Symbol.iterator is not callable"))?;
-                    match runtime.call_with_this(dom, method, &[], JsValue::Object(object))? {
+                    match runtime.call_with_this(dom, method, &[], value.clone())? {
                         JsValue::Object(iterator) => iterator,
                         _ => return Err(JsError::type_error("iterator is not an object")),
                     }
@@ -778,22 +783,39 @@ impl JsRuntime {
     /// `%Iterator.prototype%` is returned as is; anything else is wrapped.
     fn iterator_from(&mut self, dom: &mut Dom, value: &JsValue) -> Result<JsValue, JsError> {
         let record = self.get_iterator_flattenable(dom, value, true)?;
-        if self.inherits_from_iterator_prototype(record.iterator) {
-            return Ok(JsValue::Object(record.iterator));
-        }
-        self.create_helper(IteratorHelperKind::Wrap, record, None, 0)
+        let roots: Vec<_> = [Some(record.iterator), record.next]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.with_transient_roots(&roots, |runtime| {
+            if runtime.inherits_from_iterator_prototype(dom, record.iterator)? {
+                return Ok(JsValue::Object(record.iterator));
+            }
+            runtime.create_helper(IteratorHelperKind::Wrap, record, None, 0)
+        })
     }
 
-    fn inherits_from_iterator_prototype(&self, object: ObjectId) -> bool {
+    fn inherits_from_iterator_prototype(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+    ) -> Result<bool, JsError> {
         let target = self.realm.iterator_prototype_id();
-        let mut current = self.realm.get_prototype(object);
+        let mut current = self.prototype_of(dom, object)?;
+        let mut visited = 0_usize;
         while let Some(prototype) = current {
             if prototype == target {
-                return true;
+                return Ok(true);
             }
-            current = self.realm.get_prototype(prototype);
+            if visited >= self.limits.max_heap_objects {
+                return Err(JsError::resource(
+                    "prototype chain exceeds the heap object limit",
+                ));
+            }
+            visited += 1;
+            current = self.prototype_of(dom, prototype)?;
         }
-        false
+        Ok(false)
     }
 
     /// `Iterator.concat(...items)`: each item must have a callable
@@ -949,15 +971,21 @@ impl JsRuntime {
         // Open the inputs, each paired with its key (`undefined` for zip).
         let mut inputs: Vec<(Record, JsValue)> = Vec::new();
         if keyed {
-            for key in self.proxy_own_keys(dom, iterables)? {
-                let enumerable = self
-                    .realm
-                    .own_property(iterables, &key)
-                    .is_some_and(|descriptor| descriptor.enumerable);
+            for key in self.own_property_keys(dom, iterables)? {
+                // Each own descriptor is observed through [[GetOwnProperty]],
+                // then [[Get]] only for an enumerable property. Both can
+                // execute proxy traps and throw after earlier inputs opened.
+                let enumerable = match self.own_descriptor(dom, iterables, &key) {
+                    Ok(descriptor) => descriptor.is_some_and(|descriptor| descriptor.enumerable),
+                    Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
+                };
                 if !enumerable {
                     continue;
                 }
-                let value = match self.get_member(dom, iterables, &key) {
+                let value = match match &key {
+                    PropertyName::String(name) => self.get_member(dom, iterables, name),
+                    PropertyName::Symbol(symbol) => self.get_symbol_value(dom, iterables, symbol),
+                } {
                     Ok(value) => value,
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 };
@@ -967,7 +995,13 @@ impl JsRuntime {
                 match self.get_iterator_flattenable(dom, &value, false) {
                     Ok(record) => {
                         self.root_iterator_record(record);
-                        inputs.push((record, JsValue::String((key).into())));
+                        let key = match key {
+                            PropertyName::String(name) => {
+                                JsValue::String(JsString::from_key(&name))
+                            }
+                            PropertyName::Symbol(symbol) => JsValue::Symbol(symbol),
+                        };
+                        inputs.push((record, key));
                     }
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 }
@@ -1053,8 +1087,11 @@ impl JsRuntime {
         if keyed {
             let mut padding = Vec::with_capacity(inputs.len());
             for (_, key) in inputs {
-                let key = key.to_js_string();
-                let value = self.get_member(dom, *option, &(key).to_key())?;
+                let value = match key {
+                    JsValue::String(name) => self.get_member(dom, *option, &name.to_key())?,
+                    JsValue::Symbol(symbol) => self.get_symbol_value(dom, *option, symbol)?,
+                    _ => return Err(JsError::type_error("invalid keyed zip input")),
+                };
                 self.root_iterator_value(&value);
                 padding.push(value);
             }
@@ -1178,8 +1215,18 @@ impl JsRuntime {
             let object = self.realm.create_ordinary_object();
             self.realm.set_prototype(object, None);
             for (index, result) in results.into_iter().enumerate() {
-                let key = state.buffer[index * ZIP_STRIDE + 3].to_js_string();
-                self.realm.set_property(object, (key).to_key(), result);
+                let defined = match &state.buffer[index * ZIP_STRIDE + 3] {
+                    JsValue::String(name) => self.realm.set_property(object, name.to_key(), result),
+                    JsValue::Symbol(symbol) => self.realm.define_symbol_property(
+                        object,
+                        symbol,
+                        PropertyDescriptor::data(result),
+                    ),
+                    _ => return Err(JsError::type_error("invalid keyed zip input")),
+                };
+                if !defined {
+                    return Err(JsError::type_error("cannot define keyed zip result"));
+                }
             }
             JsValue::Object(object)
         } else {

@@ -52,8 +52,8 @@ impl JsRuntime {
 
 /// One parsed JSON value. A primitive keeps the code-unit range of its source
 /// text, which the reviver's `context.source` reports.
-#[derive(Debug)]
-pub(in crate::runtime) enum JsonNode {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JsonNode {
     Primitive(JsValue, Range<usize>),
     Array(Vec<JsonNode>),
     /// The members in source order. A name is code units, so a lone surrogate

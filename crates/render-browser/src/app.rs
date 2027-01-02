@@ -143,7 +143,7 @@ use render_core::import_map::ImportMapMiss;
 use render_core::js::{DynamicModuleUnit, HistoryRequest, PendingFetch};
 use render_core::js::{JsValue, RuntimeLimits};
 use render_core::layout::PhysicalPoint;
-use render_core::module_graph::{ModuleGraph, module_key};
+use render_core::module_graph::{ModuleGraph, typed_module_key};
 use render_core::page::PageDomEvent;
 use render_core::paint::DisplayCommand;
 use render_core::script::ScriptDiscoveryLimits;
@@ -5280,14 +5280,28 @@ impl BrowserApp {
                         load.id, load.specifier, load.referrer
                     );
                 }
+                let kind = match render_core::js::ModuleType::from_attributes(&load.attributes) {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        page.page.reject_dynamic_import(load.id, error.to_string());
+                        continue;
+                    }
+                };
                 let referrer = Url::parse(&load.referrer)
                     .unwrap_or_else(|_| page.navigation.committed().target.history_url());
                 match page.module_import_map.resolve(&referrer, &load.specifier) {
                     Ok(url) => {
                         let mut graph = ModuleGraph::new();
                         graph.set_import_map(page.module_import_map.clone());
+                        graph.request_root(&url, kind);
                         let request = FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT);
-                        new_states.push((*tab, load.id, module_key(&url), graph, vec![request]));
+                        new_states.push((
+                            *tab,
+                            load.id,
+                            typed_module_key(&url, kind),
+                            graph,
+                            vec![request],
+                        ));
                     }
                     Err(ImportMapMiss::Blocked) => page.page.reject_dynamic_import(
                         load.id,
@@ -5362,15 +5376,17 @@ impl BrowserApp {
                     )),
                     Ok(response) => Ok((
                         response.final_url,
-                        String::from_utf8_lossy(&response.body).into_owned(),
+                        response.body,
+                        response.content_type.map(|content| content.media_type),
                     )),
                     Err(error) => Err(error.to_string()),
                 };
-                pending.graph.complete(&request.url, outcome, &limits);
+                pending.graph.complete_bytes(&request.url, outcome, &limits);
             }
             let dependencies = pending.graph.take_pending();
             if dependencies.is_empty() {
                 let graph_diagnostics = pending.graph.take_diagnostics();
+                let attribute_error = pending.graph.take_import_attribute_error();
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!(
                         "render-browser dynamic import graph complete id={request_id} diagnostics={graph_diagnostics:?}"
@@ -5389,7 +5405,14 @@ impl BrowserApp {
                         .collect::<Vec<_>>()
                 });
                 page.pending_dynamic_imports.remove(index);
-                declarations.push((tab, request_id, entry_key, units, graph_diagnostics));
+                declarations.push((
+                    tab,
+                    request_id,
+                    entry_key,
+                    units,
+                    graph_diagnostics,
+                    attribute_error,
+                ));
             } else {
                 let requests = dependencies
                     .into_iter()
@@ -5415,11 +5438,13 @@ impl BrowserApp {
                 handle.cancel();
             }
         }
-        for (tab, request_id, entry_key, units, diagnostics) in declarations {
+        for (tab, request_id, entry_key, units, diagnostics, attribute_error) in declarations {
             let Some(page) = self.pages.get_mut(&tab) else {
                 continue;
             };
-            if let Some(units) = units {
+            if let Some(error) = attribute_error {
+                page.page.reject_dynamic_import_error(request_id, &error);
+            } else if let Some(units) = units {
                 if let Err(error) = page
                     .page
                     .resolve_dynamic_import(request_id, &entry_key, &units)

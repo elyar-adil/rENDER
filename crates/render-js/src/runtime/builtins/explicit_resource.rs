@@ -526,8 +526,14 @@ impl JsRuntime {
         new_target: &JsValue,
         kind: DisposeStackKind,
     ) -> Result<JsValue, JsError> {
-        let fallback = self.realm.intrinsic_disposable_stack_prototype(kind);
-        let prototype = self.prototype_from_new_target(dom, new_target, fallback)?;
+        let JsValue::Object(target) = new_target else {
+            return Err(JsError::type_error(
+                "DisposableStack requires a constructor",
+            ));
+        };
+        let prototype = self.get_constructor_prototype(dom, *target, |realm| {
+            realm.disposable_stack_intrinsic_prototype(kind)
+        })?;
         self.with_transient_roots(&[prototype], |runtime| runtime.ensure_heap_capacity(1))?;
         let state = DisposeStackState {
             kind,
@@ -548,8 +554,16 @@ impl JsRuntime {
         new_target: &JsValue,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let fallback = self.realm.intrinsic_suppressed_error_prototype();
-        let prototype = self.prototype_from_new_target(dom, new_target, fallback)?;
+        let JsValue::Object(target) = new_target else {
+            return Err(JsError::type_error(
+                "SuppressedError requires a constructor",
+            ));
+        };
+        let prototype = self.get_constructor_prototype(
+            dom,
+            *target,
+            crate::value::RealmRecord::suppressed_error_intrinsic_prototype,
+        )?;
         let error = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         let suppressed = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
         let message =

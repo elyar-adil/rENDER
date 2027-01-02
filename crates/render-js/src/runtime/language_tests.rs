@@ -4922,6 +4922,107 @@ fn sloppy_for_in_initializer_runs_once_before_enumeration_and_var_is_global() {
 }
 
 #[test]
+fn unicode_line_continuations_in_string_and_template_literals_are_empty() {
+    assert_eq!(
+        ok("['a\\\u{2028}b','a\\\u{2029}b',`a\\\u{2028}b`,`a\\\u{2029}b`].join(',')"),
+        "ab,ab,ab,ab"
+    );
+    // Unescaped Unicode separators are valid string characters.
+    assert_eq!(ok("'a\u{2028}b'.length"), "3");
+}
+
+#[test]
+fn proper_tail_calls_replace_strict_frames_and_keep_reference_semantics() {
+    assert_eq!(
+        ok(r"
+            function f(n,v){'use strict';return n===0?v:f(n-1,v+1)}
+            f(100000,0)
+        "),
+        "100000"
+    );
+    assert_eq!(
+        ok(r"
+            const obj={base:17,run(n){'use strict';return n===0?this.base:obj.run(n-1)}};
+            obj.run(12000)
+        "),
+        "17"
+    );
+    assert_eq!(
+        ok(r"
+            function f(_,n){'use strict';return n===0?29:f`${n-1}`}
+            f(null,12000)
+        "),
+        "29"
+    );
+    assert_eq!(
+        ok(r"
+            function f(n){'use strict';return n===0?31:f.call(undefined,n-1)}
+            f(12000)
+        "),
+        "31"
+    );
+    assert_eq!(
+        ok(r"
+            function f(n){'use strict';return n===0?37:proxy(n-1)}
+            const proxy=new Proxy(f,{apply(t,r,a){'use strict';return Reflect.apply(t,r,a)}});
+            proxy(12000)
+        "),
+        "37"
+    );
+}
+
+#[test]
+fn proper_tail_call_does_not_discard_try_handlers_or_direct_eval_scope() {
+    assert_eq!(
+        ok(r"
+            let log=[];
+            function fail(){throw 5}
+            function inner(){'use strict';try{return fail()}catch(e){log.push(e);return 7}finally{log.push(9)}}
+            function evaluate(){'use strict';let local=11;return eval('local')}
+            [inner(),log.join('/'),evaluate()].join('|')
+        "),
+        "7|5/9|11"
+    );
+}
+
+#[test]
+fn dynamic_source_retains_isolated_utf16_units_in_literals_and_template_substitutions() {
+    assert_eq!(
+        ok(r#"
+            let lone=String.fromCharCode(0xd834);
+            let replacement=String.fromCharCode(0xfffd);
+            let direct=eval("'"+lone+replacement+"'");
+            let regex=eval('/'+lone+'/');
+            let escaped=eval('/\\'+lone+'/');
+            let cooked=eval('`'+lone+'${"'+replacement+'"}`');
+            let raw=eval('String.raw`'+lone+'${"'+replacement+'"}`');
+            let func=new Function("return '"+lone+"'");
+            let nested=eval('(function(){return "'+lone+'";})');
+            [direct.charCodeAt(0),direct.charCodeAt(1),
+             regex.source.charCodeAt(0),regex.test(lone),regex.test(replacement),
+             escaped.source.charCodeAt(1),cooked.charCodeAt(0),cooked.charCodeAt(1),
+             raw.charCodeAt(0),raw.charCodeAt(1),func().charCodeAt(0),
+             func.toString().includes(lone),nested.toString().includes(lone)].join()
+        "#),
+        "55348,65533,55348,true,false,55348,55348,65533,55348,65533,55348,true,true"
+    );
+}
+
+#[test]
+fn super_symbol_assignment_and_update_use_the_real_property_key_and_receiver() {
+    assert_eq!(
+        ok(r"
+            const key=Symbol('k');
+            class A {get [key](){return this.n}set [key](v){this.n=v}}
+            class B extends A {constructor(){super();this.n=1;super[key]=5;super[key]++}}
+            const b=new B();
+            [b.n,Object.hasOwn(b,'Symbol(k)'),Object.hasOwn(b,key)].join()
+        "),
+        "6,false,false"
+    );
+}
+
+#[test]
 fn annex_b_call_assignment_does_not_admit_import_calls_or_logical_assignment() {
     for source in [
         "f() &&= 1;",
@@ -4955,5 +5056,68 @@ fn super_set_skips_the_receivers_unrelated_inherited_readonly_property() {
             [a.x,Object.hasOwn(a,'x')].join()
         "),
         "8,true"
+    );
+}
+
+#[test]
+fn auto_accessors_have_real_private_storage_and_prototype_descriptors() {
+    assert_eq!(
+        ok(r"
+            const symbol=Symbol('s');
+            class A {
+                accessor value=3;
+                accessor [symbol]=4;
+                accessor #private=5;
+                static accessor count=10;
+                getPrivate(){return this.#private}
+                setPrivate(v){this.#private=v}
+            }
+            const a=new A(), b=new A();
+            const d=Object.getOwnPropertyDescriptor(A.prototype,'value');
+            let invalid=false;try{d.get.call({})}catch(e){invalid=e instanceof TypeError}
+            a.value=7;a[symbol]=8;a.setPrivate(9);
+            A.count=11;
+            [Object.hasOwn(a,'value'),d.get.name,d.set.length,d.enumerable,
+             invalid,a.value,b.value,a[symbol],b[symbol],a.getPrivate(),b.getPrivate(),A.count].join()
+        "),
+        "false,get value,1,false,true,7,3,8,4,9,5,11"
+    );
+}
+
+#[test]
+fn collection_aliases_and_resizable_integer_indices_have_native_invariants() {
+    assert_eq!(
+        ok(r"
+        const out=[Set.prototype.keys===Set.prototype.values,
+            Set.prototype.keys===Set.prototype[Symbol.iterator],
+            Set.prototype.keys.name,Map.prototype.keys!==Map.prototype.values];
+        const rab=new ArrayBuffer(8,{maxByteLength:16});
+        for(const v of [new Uint8Array(rab),new Uint8Array(rab,0,0),new Uint8Array(rab,0,2)]){
+            out.push(Reflect.preventExtensions(v),Object.isExtensible(v));
+            try{Object.freeze(v);out.push('bad')}catch(e){out.push(e.name)}
+        }
+        const fixed=new Uint8Array(0);out.push(Reflect.preventExtensions(fixed),Object.isExtensible(fixed));
+        const sab=new SharedArrayBuffer(8,{maxByteLength:16});
+        out.push(Reflect.preventExtensions(new Uint8Array(sab,0,2)),Reflect.preventExtensions(new Uint8Array(sab)));
+        out.join('|')
+    "),
+        "true|true|values|true|false|true|TypeError|false|true|TypeError|false|true|TypeError|true|false|true|false"
+    );
+}
+
+#[test]
+fn iterator_from_preserves_primitive_receiver_and_proxy_get_prototype() {
+    assert_eq!(
+        ok(r"
+        const out=[], original=String.prototype[Symbol.iterator];
+        Object.defineProperty(String.prototype,Symbol.iterator,{get:function(){'use strict';out.push(typeof this);return original}});
+        out.push(Array.from(Iterator.from('a')).join(''));
+        out.push(Array.from(Iterator.from(new String('b'))).join(''));
+        const i=new Proxy({next(){return {done:true}}},{getPrototypeOf(t){out.push('proto');return Reflect.getPrototypeOf(t)}});
+        out.push(Iterator.from(i)!==i);
+        try{Iterator.from(new Proxy({next(){}},{getPrototypeOf(){throw 42}}))}catch(e){out.push(e)}
+        out.join('|')
+    "),
+        "string|a|object|b|proto|true|42"
     );
 }

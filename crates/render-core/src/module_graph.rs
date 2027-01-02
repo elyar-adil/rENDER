@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 use crate::import_map::{ImportMap, ImportMapMiss};
-use crate::js::{CompiledScript, RuntimeLimits};
+use crate::js::{CompiledScript, JsError, ModuleType, RuntimeLimits};
 
 /// Upper bound on distinct modules one graph will accept.
 pub const MAX_GRAPH_MODULES: usize = 2_048;
@@ -47,8 +47,12 @@ pub struct ModuleEntry {
 pub struct ModuleGraph {
     modules: BTreeMap<String, GraphModule>,
     requested: BTreeSet<String>,
+    /// Distinct requested source types for each current URL fetch. Multiple
+    /// interpretations can share the response bytes without sharing bindings.
+    pending_types: BTreeMap<String, BTreeSet<ModuleType>>,
     import_map: ImportMap,
     diagnostics: Vec<String>,
+    import_attribute_error: Option<JsError>,
 }
 
 /// The key a fetched module is stored under: its URL without a fragment.
@@ -57,6 +61,12 @@ pub fn module_key(url: &Url) -> String {
     let mut url = url.clone();
     url.set_fragment(None);
     url.to_string()
+}
+
+/// The HTML module map distinguishes the requested module type from its URL.
+#[must_use]
+pub fn typed_module_key(url: &Url, kind: ModuleType) -> String {
+    kind.key(&module_key(url))
 }
 
 impl ModuleGraph {
@@ -92,19 +102,40 @@ impl ModuleGraph {
         );
     }
 
+    /// Register the already scheduled root fetch of a dynamic import.
+    pub fn request_root(&mut self, url: &Url, kind: ModuleType) {
+        self.requested.insert(typed_module_key(url, kind));
+        self.pending_types
+            .entry(module_key(url))
+            .or_default()
+            .insert(kind);
+    }
+
     /// Resolve the specifiers of every module and return the URLs that have
     /// not been requested yet. Each URL is returned once.
     pub fn take_pending(&mut self) -> Vec<Url> {
         let mut pending = Vec::new();
         let keys: Vec<String> = self.modules.keys().cloned().collect();
         for key in keys {
-            let requests: Vec<String> = self.modules[&key].compiled.module_requests().to_vec();
+            let requests = self.modules[&key].compiled.module_requests().to_vec();
             let base = self.modules[&key].base.clone();
             for request in requests {
-                if self.modules[&key].resolutions.contains_key(&request) {
+                let request_key = request.key();
+                if self.modules[&key].resolutions.contains_key(&request_key) {
                     continue;
                 }
-                let target = match self.import_map.resolve(&base, &request) {
+                let kind = match ModuleType::from_static_attributes(&request.attributes) {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        self.diagnostics.push(format!(
+                            "module specifier {:?} in {key}: {error}",
+                            request.specifier
+                        ));
+                        self.import_attribute_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let target = match self.import_map.resolve(&base, &request.specifier) {
                     Ok(target) => target,
                     Err(ImportMapMiss::Blocked) => {
                         self.diagnostics.push(format!(
@@ -119,16 +150,21 @@ impl ModuleGraph {
                         continue;
                     }
                 };
-                let target_key = module_key(&target);
+                let target_key = typed_module_key(&target, kind);
                 if let Some(module) = self.modules.get_mut(&key) {
-                    module.resolutions.insert(request, target_key.clone());
+                    module.resolutions.insert(request_key, target_key.clone());
                 }
                 if self.requested.len() >= MAX_GRAPH_MODULES {
                     self.diagnostics.push(format!(
                         "module graph exceeds {MAX_GRAPH_MODULES} modules; {target_key} was not requested"
                     ));
                 } else if self.requested.insert(target_key) {
-                    pending.push(target);
+                    let types = self.pending_types.entry(module_key(&target)).or_default();
+                    let first = types.is_empty();
+                    types.insert(kind);
+                    if first {
+                        pending.push(target);
+                    }
                 }
             }
         }
@@ -143,27 +179,61 @@ impl ModuleGraph {
         outcome: Result<(Url, String), String>,
         limits: &RuntimeLimits,
     ) {
-        let key = module_key(requested);
+        self.complete_bytes(
+            requested,
+            outcome.map(|(url, source)| (url, source.into_bytes(), None)),
+            limits,
+        );
+    }
+
+    /// Interpret the received bytes as each requested source type. HTML JSON
+    /// modules require a JSON MIME type; raw text/bytes are not run as script.
+    pub fn complete_bytes(
+        &mut self,
+        requested: &Url,
+        outcome: Result<(Url, Vec<u8>, Option<String>), String>,
+        limits: &RuntimeLimits,
+    ) {
+        let url_key = module_key(requested);
+        let kinds = self
+            .pending_types
+            .remove(&url_key)
+            .unwrap_or_else(|| BTreeSet::from([ModuleType::JavaScript]));
         match outcome {
-            Ok((final_url, source)) => match CompiledScript::compile_module(&source, limits) {
-                Ok(mut compiled) => {
-                    compiled.set_source_name(final_url.as_str());
-                    self.modules.insert(
-                        key,
-                        GraphModule {
-                            compiled,
-                            base: final_url,
-                            resolutions: BTreeMap::new(),
-                        },
-                    );
+            Ok((final_url, bytes, mime)) => {
+                for kind in kinds {
+                    let key = kind.key(&url_key);
+                    if kind == ModuleType::Json
+                        && !mime.as_deref().is_some_and(|mime| {
+                            matches!(mime, "application/json" | "text/json")
+                                || mime.ends_with("+json")
+                        })
+                    {
+                        self.diagnostics
+                            .push(format!("JSON module {requested} requires a JSON MIME type"));
+                        continue;
+                    }
+                    match CompiledScript::compile_module_bytes(&bytes, kind, limits) {
+                        Ok(mut compiled) => {
+                            compiled.set_source_name(final_url.as_str());
+                            self.modules.insert(
+                                key,
+                                GraphModule {
+                                    compiled,
+                                    base: final_url.clone(),
+                                    resolutions: BTreeMap::new(),
+                                },
+                            );
+                        }
+                        Err(error) => self.diagnostics.push(format!(
+                            "module {requested} ({kind:?}) failed to compile: {error}"
+                        )),
+                    }
                 }
-                Err(error) => self
-                    .diagnostics
-                    .push(format!("module {key} failed to compile: {error}")),
-            },
+            }
             Err(message) => self
                 .diagnostics
-                .push(format!("module {key} failed to load: {message}")),
+                .push(format!("module {requested} failed to load: {message}")),
         }
     }
 
@@ -175,6 +245,12 @@ impl ModuleGraph {
     /// Drain the problems found so far.
     pub fn take_diagnostics(&mut self) -> Vec<String> {
         std::mem::take(&mut self.diagnostics)
+    }
+
+    /// The first typed import-attribute failure encountered during graph loading.
+    #[must_use]
+    pub fn take_import_attribute_error(&mut self) -> Option<JsError> {
+        self.import_attribute_error.take()
     }
 
     /// The entry module and everything reachable from it.
@@ -215,6 +291,32 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).expect("url")
+    }
+
+    #[test]
+    fn static_attribute_errors_retain_their_typed_failure_without_a_fetch() {
+        for (source, kind) in [
+            (
+                "import './data' with { extra: 'key' };",
+                crate::js::JsErrorKind::Syntax,
+            ),
+            (
+                "import './data' with { type: 'unknown' };",
+                crate::js::JsErrorKind::Type,
+            ),
+        ] {
+            let mut graph = ModuleGraph::new();
+            graph.add("entry", url("https://example.test/entry"), compile(source));
+            assert!(graph.take_pending().is_empty());
+            assert_eq!(
+                graph
+                    .take_import_attribute_error()
+                    .expect("typed failure")
+                    .kind(),
+                kind
+            );
+            assert_eq!(graph.take_diagnostics().len(), 1);
+        }
     }
 
     #[test]
@@ -351,5 +453,59 @@ mod tests {
             ]
         );
         assert_eq!(graph.take_diagnostics().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod typed_module_tests {
+    use super::*;
+
+    #[test]
+    fn fetched_bytes_can_be_distinct_json_text_and_byte_modules() {
+        let url = Url::parse("https://test.invalid/page").unwrap();
+        let limits = RuntimeLimits::default();
+        let script=CompiledScript::compile_module(
+            "import j from './data' with {type:'json'}; import t from './data' with {type:'text'}; import b from './data' with {type:'bytes'};",
+            &limits,
+        ).unwrap();
+        let mut graph = ModuleGraph::new();
+        graph.add("main", url, script);
+        let pending = graph.take_pending();
+        assert_eq!(pending.len(), 1);
+        let data_url = &pending[0];
+        graph.complete_bytes(
+            data_url,
+            Ok((
+                data_url.clone(),
+                b"{\"hello\":5}".to_vec(),
+                Some("application/json".to_owned()),
+            )),
+            &limits,
+        );
+        assert_eq!(graph.take_pending(), [] as [Url; 0]);
+        let entry = graph.entry("main").unwrap();
+        assert_eq!(entry.units.len(), 4);
+        for kind in [ModuleType::Json, ModuleType::Text, ModuleType::Bytes] {
+            assert!(graph.contains(&typed_module_key(data_url, kind)));
+        }
+        assert_eq!(graph.take_diagnostics(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_json_module_rejects_a_non_json_mime_type() {
+        let url = Url::parse("https://test.invalid/data").unwrap();
+        let mut graph = ModuleGraph::new();
+        graph.request_root(&url, ModuleType::Json);
+        graph.complete_bytes(
+            &url,
+            Ok((
+                url.clone(),
+                b"{\"x\":5}".to_vec(),
+                Some("text/plain".into()),
+            )),
+            &RuntimeLimits::default(),
+        );
+        assert!(!graph.contains(&typed_module_key(&url, ModuleType::Json)));
+        assert_eq!(graph.take_diagnostics().len(), 1);
     }
 }

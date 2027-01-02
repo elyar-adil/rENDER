@@ -206,7 +206,8 @@ const FROM_ASYNC_SOURCE: &str = r"(async function (C, asyncItems, mapfn, thisArg
     return result;
   }
   var arrayLike = Object(asyncItems);
-  var length = Number(arrayLike.length);
+  // LengthOfArrayLike uses ToNumber, not the BigInt-accepting Number().
+  var length = +arrayLike.length;
   length = length !== length || length <= 0 ? 0 : Math.min(Math.floor(length), 9007199254740991);
   var built = isConstructor ? new C(length) : new ArrayConstructor(length);
   for (var k = 0; k < length; k++) {
@@ -474,18 +475,29 @@ impl JsRuntime {
         if let Some(ObjectHost::ClassList(node)) = self.realm.host(object) {
             return Ok(index < Self::class_list_tokens(dom, node)?.len() as f64);
         }
-        Ok(match self.realm.host(object) {
+        match self.realm.host(object) {
             Some(ObjectHost::TypedArray {
                 buffer,
                 kind,
                 start,
                 length,
-            }) => buffer
+            }) => Ok(buffer
                 .view_length(kind.element_size(), start, length)
-                .is_some_and(|current| index < current as f64),
-            Some(ObjectHost::StringPrimitive(text)) => index < text.len() as f64,
-            _ => self.realm.get_property(object, &index_key(index)).is_some(),
-        })
+                .is_some_and(|current| index < current as f64)),
+            Some(ObjectHost::StringPrimitive(text)) if index < text.len() as f64 => Ok(true),
+            _ => {
+                let key = index_key(index);
+                // Dense/ordinary own elements need no prototype walk. Holes
+                // must use actual HasProperty: a proxy may be anywhere on
+                // the prototype chain, including one installed by a side
+                // effect during fromIndex conversion.
+                if self.realm.own_property(object, &key).is_some() {
+                    Ok(true)
+                } else {
+                    self.has_property_value(dom, object, &PropertyName::String(key))
+                }
+            }
+        }
     }
 
     /// [[Get]] for an integral index; accessors and proxies run.
@@ -539,8 +551,14 @@ impl JsRuntime {
     /// end of an array whose `length` is read-only.
     fn ordinary_set_allowed(&self, object: ObjectId, key: &str) -> bool {
         match self.realm.host(object) {
-            // Out-of-range typed array writes are ignored, not refused.
-            Some(ObjectHost::TypedArray { .. }) => return true,
+            // Only canonical numeric properties use the integer-indexed
+            // exotic write semantics. Named properties (including the inherited
+            // read-only length accessor) use the ordinary descriptor checks.
+            Some(ObjectHost::TypedArray { .. })
+                if crate::value::canonical_numeric_key(key).is_some() =>
+            {
+                return true;
+            }
             Some(ObjectHost::StringPrimitive(text)) => {
                 if let Ok(index) = key.parse::<usize>()
                     && index < text.len()
@@ -694,6 +712,19 @@ impl JsRuntime {
         }
         let mut constructor = self.get_member(dom, original, "constructor")?;
         if let JsValue::Object(candidate) = constructor {
+            // ArraySpeciesCreate ignores only the foreign realm's intrinsic
+            // %Array% itself, not subclasses, bound functions, or proxies.
+            // Its unforgeable native host identifies that intrinsic even
+            // after script overwrites the foreign global's Array property.
+            if self.is_constructor(candidate)
+                && self.function_realm(candidate)? != self.realm.current_realm()
+                && matches!(
+                    self.realm.host_ref(candidate),
+                    Some(ObjectHost::ArrayConstructor)
+                )
+            {
+                return self.create_array_with_length(length);
+            }
             constructor =
                 self.get_symbol_value(dom, candidate, &JsSymbol::well_known("@@species"))?;
             if matches!(constructor, JsValue::Null) {
@@ -2627,6 +2658,46 @@ mod tests {
             Ok(outcome) => outcome.value.to_js_string().to_lossy(),
             Err(error) => format!("<threw {}>", error.message()),
         }
+    }
+
+    #[test]
+    fn generic_array_methods_always_throw_for_readonly_typed_array_length() {
+        assert_eq!(
+            run(r"
+            const out=[];
+            for (const f of [
+                ()=>Array.from.call(Uint8Array, []),
+                function(){'use strict'; return Array.from.call(Uint8Array, [])},
+                ()=>Array.prototype.push.call(new Uint8Array(0)),
+                ()=>Array.of.call(Uint8Array)
+            ]) {
+                try { f();out.push('bad') } catch(e) {out.push(e.name)}
+            }
+            out.join('|')
+        "),
+            "TypeError|TypeError|TypeError|TypeError"
+        );
+    }
+
+    #[test]
+    fn from_async_length_conversion_rejects_bigint_and_symbol() {
+        assert_eq!(
+            settled(
+                r"
+            var log=[];
+            Number=function(){throw new Error('must not use public Number')};
+            async function exercise(){
+              for(const length of [1n,Symbol(),{valueOf(){return 2n}}]){
+                try{await Array.fromAsync({length});log.push('bad')}catch(e){log.push(e.name)}
+              }
+              log.push((await Array.fromAsync({0:'x',length:{valueOf(){return 1}}})).join());
+            }
+            exercise();
+        ",
+                "log.join('|')"
+            ),
+            "TypeError|TypeError|TypeError|x"
+        );
     }
 
     /// `Array.fromAsync` settles a promise with the array built from an
