@@ -1,0 +1,124 @@
+name: Independent loaded-image ratio validation
+
+on:
+  push:
+    branches: [validation/image-ratio-class-jan2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.ref == 'refs/heads/validation/image-ratio-class-jan2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BASELINE: 78b8006b5ecc51bbb995ac4a093493455318b081
+      ENGINE_CRATES_TREE: cd539303bf230c0f96dcc6e8895a2fc57c70fb9c
+      ENGINE_CARGO_MANIFEST: 0632ef2f46c2bfa9a4f7b07db5c7de10640fb42f
+      ENGINE_CARGO_LOCK: 9c97dbbfefe6729fb34a9a1a399f4761d999a175
+      WPT_REVISION: c7fdee80f3f17b4e9813964916afdfd57ace863f
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install real native browser and WPT dependencies
+        run: |
+          mkdir -p evidence
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          google-chrome --version | tee evidence/chrome-version.txt
+          rustc --version --verbose | tee evidence/rust-version.txt
+      - name: Verify exact source identities and build disjoint actual native binaries
+        id: build
+        run: |
+          test "$(git rev-parse HEAD:crates)" = "$ENGINE_CRATES_TREE"
+          test "$(git rev-parse HEAD:Cargo.toml)" = "$ENGINE_CARGO_MANIFEST"
+          test "$(git rev-parse HEAD:Cargo.lock)" = "$ENGINE_CARGO_LOCK"
+          git log -1 --format='%H %T' "$BASELINE" | tee evidence/baseline-identity.txt
+          printf '%s\n' "$ENGINE_CRATES_TREE" "$ENGINE_CARGO_MANIFEST" "$ENGINE_CARGO_LOCK" | tee evidence/candidate-source-identity.txt
+          git log -1 --format='%H %T' HEAD | tee evidence/validation-identity.txt
+          git worktree add --detach "$RUNNER_TEMP/float-baseline" "$BASELINE"
+          baseline_target="$RUNNER_TEMP/float-baseline-target"
+          (
+            cd "$RUNNER_TEMP/float-baseline"
+            CARGO_TARGET_DIR="$baseline_target" cargo build --locked --release -p render-browser --bin render-headless
+          ) 2>&1 | tee evidence/baseline-build.log
+          cp "$baseline_target/release/render-headless" "$RUNNER_TEMP/render-headless-baseline"
+          sha256sum "$RUNNER_TEMP/render-headless-baseline" | tee evidence/baseline-binary-sha256.txt
+          rm -rf -- "$baseline_target"
+          cargo build --locked --release -p render-browser --bin render-headless 2>&1 | tee evidence/candidate-build.log
+          sha256sum target/release/render-headless | tee evidence/candidate-binary-sha256.txt
+          test "$(cut -d' ' -f1 evidence/baseline-binary-sha256.txt)" != "$(cut -d' ' -f1 evidence/candidate-binary-sha256.txt)"
+      - name: Independent loaded-image geometry via real native binaries
+        if: steps.build.outcome == 'success'
+        run: |
+          python3 tools/wpt/ratio_validation.py \
+            --baseline "$RUNNER_TEMP/render-headless-baseline" \
+            --candidate target/release/render-headless \
+            --chrome "$(command -v google-chrome)" --output evidence/real-layout 2>&1 | tee evidence/real-layout.log
+      - name: Unchanged optimized layout and original exact Core gate
+        if: always()
+        run: |
+          cargo test --locked --release -p render-layout --lib -- --show-output --test-threads=1 2>&1 | tee evidence/layout-full.log
+          cargo test --locked --release -p render-core --lib document::tests::cached_cssom_and_layout_resolve_responsive_fonts_after_each_viewport_change -- --exact --nocapture 2>&1 | tee evidence/original-exact-core.log
+          grep -F 'test result: ok. 1 passed; 0 failed' evidence/original-exact-core.log
+          cargo test --locked --release -p render-core --lib -- --show-output --test-threads=1 2>&1 | tee evidence/core-full.log
+      - name: Pinned official inventory and complete CSS2 sizing, CSS sizing and Flexbox blocks
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          python3 tools/wpt/full-audit.py index --browser-profile --browser-harness-profile --fetch --manifest "$RUNNER_TEMP/MANIFEST.json" --out "$RUNNER_TEMP/plan.jsonl" | tee evidence/full-inventory.log
+          sha256sum "$RUNNER_TEMP/MANIFEST.json" "$RUNNER_TEMP/plan.jsonl" > evidence/full-inventory.sha256
+          python3 - "$RUNNER_TEMP/plan.jsonl" <<'PY'
+          import collections,json,sys
+          from pathlib import Path
+          records=[json.loads(line) for line in open(sys.argv[1])]
+          blocks=("css/CSS2/visudet/","css/css-sizing/","css/css-flexbox/")
+          chosen=[r for r in records if r["source"].startswith(blocks)]
+          assert chosen and all(r["adapter"] in {None,"browser-reftest","browser-testharness"} for r in chosen), "unconnected selected adapter"
+          Path("evidence/real-layout-plan.jsonl").write_text("".join(json.dumps(r)+"\n" for r in chosen))
+          print("Full official manifest denominator:",len(records))
+          print("All official variants in selected complete blocks:",len(chosen),dict(collections.Counter(r["kind"] for r in chosen)))
+          PY
+          git init "$RUNNER_TEMP/wpt"
+          git -C "$RUNNER_TEMP/wpt" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$RUNNER_TEMP/wpt" fetch --depth=1 origin "$WPT_REVISION"
+          git -C "$RUNNER_TEMP/wpt" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/wpt" rev-parse HEAD)" = "$WPT_REVISION"
+          git -C "$RUNNER_TEMP/wpt" diff --quiet HEAD --
+          printf '%s\n' "$WPT_REVISION" > "$RUNNER_TEMP/wpt/.render-revision"
+          for kind in baseline candidate; do
+            if [ "$kind" = baseline ]; then bin="$RUNNER_TEMP/render-headless-baseline"; sha="$BASELINE"; else bin="$PWD/target/release/render-headless"; sha="$GITHUB_SHA"; fi
+            python3 tools/wpt/full-audit.py run --plan evidence/real-layout-plan.jsonl --root "$RUNNER_TEMP/wpt" --out "evidence/$kind-floats.jsonl" --commit "$sha" --browser-reftest "$bin" --browser-testharness "$bin" 2>&1 | tee "evidence/$kind-floats.log"
+            python3 tools/wpt/full-audit.py summarize --plan evidence/real-layout-plan.jsonl --commit "$sha" --out "evidence/$kind-summary.json" --require-records "evidence/$kind-floats.jsonl"
+          done
+          python3 tools/wpt/float_layout_validation.py compare \
+            --plan evidence/real-layout-plan.jsonl --baseline evidence/baseline-floats.jsonl --candidate evidence/candidate-floats.jsonl \
+            --baseline-sha "$BASELINE" --candidate-sha "$GITHUB_SHA" --revision "$WPT_REVISION" \
+            --output evidence/wpt-comparison.json
+      - name: Unchanged optimized browser unit and timing gate
+        if: always()
+        run: |
+          cargo test --locked --release -p render-browser --lib -- --show-output --test-threads=1 2>&1 | tee evidence/browser-full.log
+      - name: Strict all-target source checks
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | tee evidence/fmt.log
+          cargo clippy --locked --release -p render-layout -p render-core -p render-browser --all-targets -- -D warnings 2>&1 | tee evidence/clippy.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-ratio-raw-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error

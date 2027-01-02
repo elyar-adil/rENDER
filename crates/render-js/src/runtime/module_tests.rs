@@ -483,3 +483,15 @@ fn top_level_await_initializes_exported_binding_patterns_in_order() {
     .expect("runs");
     assert_eq!(log, "7,8,8,7,8,8");
 }
+
+#[test]
+fn top_level_await_class_heritage_keeps_exported_constructor_identity() {
+    let log = run_with_loader(
+        &[(
+            "a.js",
+            "class Base {}; export class C extends (await Base) { static x=7; } export default class extends (await C) {}",
+        )],
+        "import D,{C} from 'a.js';log.push(D.name,C.name,D.x,new D() instanceof C);",
+    ).expect("class module runs");
+    assert_eq!(log, "default,C,7,true");
+}
