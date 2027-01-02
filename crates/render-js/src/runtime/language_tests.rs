@@ -5121,3 +5121,159 @@ fn iterator_from_preserves_primitive_receiver_and_proxy_get_prototype() {
         "string|a|object|b|proto|true|42"
     );
 }
+
+#[test]
+fn reflect_missing_property_key_is_undefined_and_present_new_target_is_checked() {
+    assert_eq!(
+        ok(r"
+        const o={undefined:17};
+        const log=[Reflect.get(o),Reflect.has(o),Reflect.getOwnPropertyDescriptor(o).value,
+            Reflect.set(o),Object.hasOwn(o,'undefined'),o.undefined===undefined,
+            Reflect.deleteProperty(o),Reflect.has(o)];
+        const seen=[];
+        const proxy=new Proxy({},{
+            get(t,k){seen.push(k);return 3},
+            has(t,k){seen.push(k);return false},
+            set(t,k,v){seen.push(k,typeof v);return true},
+            deleteProperty(t,k){seen.push(k);return true}
+        });
+        Reflect.get(proxy);Reflect.has(proxy);Reflect.set(proxy);Reflect.deleteProperty(proxy);
+        log.push(seen.join('/'));
+        function C(){this.target=new.target}
+        log.push(Reflect.construct(C,[]).target===C);
+        let reads=0;const args={get length(){reads++;return 0}};
+        try {Reflect.construct(C,args,undefined);log.push('bad')} catch(e) {log.push(e.name)}
+        try {Reflect.construct(1,args);log.push('bad')} catch(e) {log.push(e.name)}
+        log.push(reads);
+        log.join('|')
+    "),
+        "17|true|17|true|true|true|true|false|undefined/undefined/undefined/undefined/undefined|true|TypeError|TypeError|0"
+    );
+}
+
+#[test]
+fn dynamic_functions_have_an_anonymous_metadata_name_but_no_self_binding() {
+    assert_eq!(
+        ok(r#"
+        const results=[];
+        const f=Function('return typeof anonymous');
+        const g=Function('return ()=>typeof anonymous');
+        const h=Function('return function(){eval("");return typeof anonymous}');
+        results.push(f.name,f(),g()(),h()(),f.toString().startsWith('function anonymous('));
+        globalThis.anonymous=17;
+        results.push(f(),g()(),h()(),new Function('return anonymous')());
+        const p=Function('anonymous','return anonymous');results.push(p(21),p.name);
+        delete globalThis.anonymous;
+        results.push((function anonymous(){return typeof anonymous})());
+        results.join('|')
+    "#),
+        "anonymous|undefined|undefined|undefined|true|number|number|number|17|21|anonymous|function"
+    );
+}
+
+#[test]
+fn dynamic_function_parameter_and_body_regions_cannot_consume_delimiters() {
+    assert_eq!(
+        ok(r"
+        const log=[];
+        for (const [params,body] of [
+          ['/*','*/) {'],
+          ['//',') {'],
+          ['a = `','` ) {'],
+          [') { var x = function (','} '],
+          ['x = function (','}) {'],
+          ['x','return x; /*'],
+        ]) {
+          try {Function(params,body);log.push('bad')}catch(e){log.push(e.name)}
+        }
+        log.push(Function('x = (() => 3)()', 'return x')());
+        log.push(Function('π', 'return π + 1')(7));
+        log.push(Function('x = '+JSON.stringify(String.fromCharCode(0xd800)), 'return x.charCodeAt(0)')());
+        log.join('|')
+    "),
+        "SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|3|8|55296"
+    );
+}
+
+#[test]
+fn sloppy_contextual_formal_parameters_are_distinct_from_strict_parameters() {
+    assert_eq!(
+        ok(r"
+        const log=[((...let)=>let.join())(1,2), ((...yield)=>yield[0])(3),
+            ((...eval)=>eval[0])(4), Function('let','return let')(5),
+            (function(...let){return let[0]})(6)];
+        for(const name of ['let','yield','eval']){
+            try{eval(`'use strict'; (function(...${name}){})`);log.push('bad')}catch(e){log.push(e.name)}
+        }
+        log.join('|')
+    "),
+        "1,2|3|4|5|6|SyntaxError|SyntaxError|SyntaxError"
+    );
+}
+
+#[test]
+fn set_operations_use_live_serials_or_the_initial_difference_snapshot() {
+    assert_eq!(
+        ok(r"
+        const out=[];
+        let set=new Set([1,2,3]),seen=[];
+        const other={size:100,has(v){seen.push(v);if(v===1){set.delete(2);set.add(4)}return true},keys(){throw 42}};
+        out.push(Array.from(set.intersection(other)).join('/'),seen.join('/'));
+        set=new Set([1,2,3]);seen=[];out.push(set.isSubsetOf(other),seen.join('/'));
+        set=new Set([1,2,3]);seen=[];out.push(set.isDisjointFrom({size:100,has(v){
+            seen.push(v);if(v===1){set.delete(2);set.add(4)}return false},keys(){throw 42}}),seen.join('/'));
+        set=new Set([1,2,3]);seen=[];
+        const result=set.difference({size:100,has(v){seen.push(v);if(v===1){set.clear();set.add(9)}return v===2},keys(){throw 42}});
+        out.push(Array.from(result).join('/'),seen.join('/'),Array.from(set).join('/'));
+        const Saved=Set;globalThis.Set=function(){throw 42};
+        out.push(Object.getPrototypeOf(result.union(new Saved([2])))===Saved.prototype);
+        out.join('|')
+    "),
+        "1/3/4|1/3/4|true|1/3/4|true|1/3/4|1/3|1/2/3|9|true"
+    );
+}
+
+#[test]
+fn revoked_new_target_prototype_getter_cannot_fall_back_for_native_errors() {
+    assert_eq!(
+        ok(r"
+        const out=[];
+        for(const C of [Error,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError]){
+            let reads=0;const rev=Proxy.revocable(function(){},{get(t,k,r){if(k==='prototype'){reads++;rev.revoke();return undefined}return Reflect.get(t,k,r)}});
+            try { Reflect.construct(C,[],rev.proxy);out.push('bad') }catch(e){out.push(e.name)}
+            out.push(reads);
+        }
+        out.join('|')
+    "),
+        "TypeError|1|TypeError|1|TypeError|1|TypeError|1|TypeError|1|TypeError|1|TypeError|1"
+    );
+}
+
+#[test]
+fn native_capture_stack_trace_uses_real_frames_and_lazy_own_stack_accessors() {
+    assert_eq!(
+        ok(r"
+        const out=[];
+        function inner(){const o={name:'Before',message:'first'};Error.captureStackTrace(o);return o}
+        function outer(){return inner()}
+        const o=outer();o.name='After';o.message='changed';
+        const desc=Object.getOwnPropertyDescriptor(o,'stack');
+        out.push(Error.captureStackTrace.name,Error.captureStackTrace.length,
+            Function.prototype.toString.call(Error.captureStackTrace).includes('[native code]'),
+            typeof desc.get,typeof desc.set,desc.enumerable,desc.configurable);
+        out.push(o.stack.startsWith('After: changed'),o.stack.includes('at inner'),o.stack.includes('at outer'));
+        o.name='Later';out.push(o.stack.startsWith('After: changed'));
+        o.stack=42;out.push(o.stack,desc.get.call({})===undefined);
+        function skip(){const o={};Error.captureStackTrace(o,skip);return o.stack}
+        function caller(){return skip()}
+        const filtered=caller();out.push(!filtered.includes('at skip'),filtered.includes('at caller'));
+        const absent={};Error.captureStackTrace(absent,function notLive(){});out.push(absent.stack);
+        for(const value of [null,1,Object.preventExtensions({})]){
+            try {Error.captureStackTrace(value);out.push('bad')}catch(e){out.push(e.name)}
+        }
+        try{new Error.captureStackTrace({});out.push('bad')}catch(e){out.push(e.name)}
+        out.join('|')
+    "),
+        "captureStackTrace|2|true|function|function|false|true|true|true|true|true|42|true|true|true|Error|TypeError|TypeError|TypeError|TypeError"
+    );
+}

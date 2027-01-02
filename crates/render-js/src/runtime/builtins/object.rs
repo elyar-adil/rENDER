@@ -495,6 +495,9 @@ impl JsRuntime {
             NativeFunction::ErrorStackGetter => Ok(self.error_stack_getter(receiver)),
             NativeFunction::ErrorStackSetter => self.error_stack_setter(dom, receiver, arguments),
             NativeFunction::ErrorIsError => Ok(Self::error_is_error(arguments, &self.realm)),
+            NativeFunction::ErrorCaptureStackTrace => {
+                self.error_capture_stack_trace(dom, arguments)
+            }
             other => self.dispatch_math_native(dom, other, receiver, arguments),
         }
     }
@@ -816,76 +819,50 @@ impl JsRuntime {
         kind: ErrorKind,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let fallback = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(prototype) => Some(prototype),
-                _ => None,
-            })
-            .ok_or_else(|| JsError::type_error("Error constructor prototype is not an object"))?;
-        let prototype = match new_target {
-            JsValue::Object(target) => match self.get_member(dom, *target, "prototype")? {
-                JsValue::Object(prototype) => prototype,
-                // 10.1.14 step 4: a non-object `prototype` falls back to the
-                // intrinsic of the *new target's* realm, not the constructor's.
-                _ => self
-                    .error_prototype_of_new_target_realm(*target, kind)
-                    .unwrap_or(fallback),
-            },
-            _ => fallback,
+        let target = match new_target {
+            JsValue::Object(target) => *target,
+            _ => constructor,
         };
-        let message = match arguments.first() {
-            None | Some(JsValue::Undefined) => None,
-            Some(value) => Some(self.to_string_value(dom, value)?.to_lossy()),
-        };
-        self.ensure_heap_capacity(1)?;
-        let object = self.realm.create_error(prototype, message.clone());
-        if let Some(&JsValue::Object(options)) = arguments.get(1)
-            && self.has_property_value(dom, options, &PropertyName::String("cause".to_owned()))?
-        {
-            let cause = self.get_member(dom, options, "cause")?;
-            self.realm.define_property(
-                object,
-                "cause",
-                PropertyDescriptor {
-                    empty_accessor: false,
-                    getter: None,
-                    setter: None,
-                    value: cause,
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-        }
-        self.attach_error_stack(object, message.as_deref());
-        Ok(JsValue::Object(object))
-    }
-
-    /// `GetFunctionRealm(newTarget)`'s intrinsic `%<kind>.prototype%`: the
-    /// default `Error`/`NativeError` prototype for a `new.target` from another
-    /// realm whose own `prototype` is not an object.
-    fn error_prototype_of_new_target_realm(
-        &self,
-        target: ObjectId,
-        kind: ErrorKind,
-    ) -> Option<ObjectId> {
-        let realm = self.function_realm(target).ok()?;
-        if kind == ErrorKind::Error {
-            return Some(self.realm.record(realm).error_prototype());
-        }
-        let global = self.realm.global_of(realm);
-        match self.realm.get_property(global, kind.name())? {
-            JsValue::Object(constructor) => {
-                match self.realm.get_property(constructor, "prototype")? {
-                    JsValue::Object(prototype) => Some(prototype),
-                    _ => None,
+        // OrdinaryCreateFromConstructor uses the realm of the effective
+        // newTarget if its prototype is not an object. GetFunctionRealm can
+        // throw (notably when a prototype getter revokes its own proxy).
+        let prototype = self.get_constructor_prototype(dom, target, |realm| {
+            realm.error_intrinsic_prototype(kind)
+        })?;
+        self.with_transient_roots(&[prototype], |runtime| {
+            let message = match arguments.first() {
+                None | Some(JsValue::Undefined) => None,
+                Some(value) => Some(runtime.to_string_value(dom, value)?.to_lossy()),
+            };
+            runtime.ensure_heap_capacity(1)?;
+            let object = runtime.realm.create_error(prototype, message.clone());
+            runtime.with_transient_roots(&[object], |runtime| {
+                if let Some(&JsValue::Object(options)) = arguments.get(1)
+                    && runtime.has_property_value(
+                        dom,
+                        options,
+                        &PropertyName::String("cause".to_owned()),
+                    )?
+                {
+                    let cause = runtime.get_member(dom, options, "cause")?;
+                    runtime.realm.define_property(
+                        object,
+                        "cause",
+                        PropertyDescriptor {
+                            empty_accessor: false,
+                            getter: None,
+                            setter: None,
+                            value: cause,
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    );
                 }
-            }
-            _ => None,
-        }
+                runtime.attach_error_stack(object, message.as_deref());
+                Ok(JsValue::Object(object))
+            })
+        })
     }
 
     /// The own `stack` property of a new error: the engine-captured header
@@ -1005,6 +982,165 @@ impl JsRuntime {
             JsValue::Undefined => Ok(JsString::from(fallback)),
             value => self.to_string_value(dom, &value),
         }
+    }
+
+    /// The internal private slot index zero is reserved for captured stack
+    /// state; language `PrivateNames` start at one and are never this slot.
+    const CAPTURED_STACK_SLOT: u64 = 0;
+
+    /// Capture the actual active frames, omitting the capture call and, when
+    /// requested, the frames through the supplied constructor function.
+    fn error_capture_stack_trace(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let Some(JsValue::Object(target)) = arguments.first() else {
+            return Err(JsError::type_error(
+                "Error.captureStackTrace needs an object target",
+            ));
+        };
+        let target = *target;
+        let cutoff = arguments
+            .get(1)
+            .and_then(|value| Self::require_callable_object(value, &self.realm).ok());
+        let cutoff_host = cutoff.and_then(|function| self.realm.host(function));
+        let mut include = cutoff.is_none();
+        let mut frames = String::new();
+        for frame in self.call_stack.iter().rev() {
+            use crate::runtime::types::CallFrame;
+            if matches!(
+                frame,
+                CallFrame::Native(NativeFunction::ErrorCaptureStackTrace)
+            ) {
+                continue;
+            }
+            if !include {
+                let matches = match (&cutoff_host, frame) {
+                    (
+                        Some(ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index)),
+                        CallFrame::Function(active),
+                    ) => index == active,
+                    (Some(ObjectHost::NativeFunction(function)), CallFrame::Native(active)) => {
+                        function == active
+                    }
+                    _ => false,
+                };
+                if matches {
+                    include = true;
+                }
+                continue;
+            }
+            frames.push_str("\n    at ");
+            frames.push_str(&self.frame_label(frame));
+        }
+        self.with_transient_roots(&[target], |runtime| {
+            runtime.ensure_heap_capacity(3)?;
+            let prototype = runtime.realm.function_prototype();
+            let getter = runtime.realm.allocate_host(
+                Some(prototype),
+                ObjectHost::CapturedStackAccessor { setter: false },
+            );
+            runtime
+                .realm
+                .install_function_metadata(getter, "get stack", 0);
+            let setter = runtime.realm.allocate_host(
+                Some(prototype),
+                ObjectHost::CapturedStackAccessor { setter: true },
+            );
+            runtime
+                .realm
+                .install_function_metadata(setter, "set stack", 1);
+            let state = runtime.realm.allocate_host(
+                None,
+                ObjectHost::CapturedStackState {
+                    frames: Some(JsString::from(frames)),
+                    value: JsValue::Undefined,
+                },
+            );
+            runtime.with_transient_roots(&[getter, setter, state], |runtime| {
+                runtime.define_property_or_throw(
+                    dom,
+                    target,
+                    &PropertyName::String("stack".to_owned()),
+                    PartialDescriptor {
+                        get: AccessorField::Present(Some(getter)),
+                        set: AccessorField::Present(Some(setter)),
+                        configurable: Some(true),
+                        enumerable: Some(false),
+                        ..PartialDescriptor::default()
+                    },
+                )?;
+                runtime.realm.set_private_field(
+                    target,
+                    Self::CAPTURED_STACK_SLOT,
+                    JsValue::Object(state),
+                );
+                Ok(JsValue::Undefined)
+            })
+        })
+    }
+
+    /// Captured stack strings format their header on first access and cache
+    /// it, while a setter may explicitly replace the string with any value.
+    pub(in crate::runtime) fn captured_stack_accessor(
+        &mut self,
+        dom: &mut Dom,
+        setter: bool,
+        receiver: &JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(receiver) = receiver else {
+            return Ok(JsValue::Undefined);
+        };
+        let Some(JsValue::Object(state)) = self
+            .realm
+            .private_field(*receiver, Self::CAPTURED_STACK_SLOT)
+            .cloned()
+        else {
+            return Ok(JsValue::Undefined);
+        };
+        let receiver = *receiver;
+        if setter {
+            if let Some(ObjectHost::CapturedStackState { frames, value }) =
+                self.realm.host_mut(state)
+            {
+                *frames = None;
+                *value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+            }
+            return Ok(JsValue::Undefined);
+        }
+        let frames = match self.realm.host_mut(state) {
+            Some(ObjectHost::CapturedStackState { frames, value }) => match frames.take() {
+                Some(frames) => frames,
+                None => return Ok(value.clone()),
+            },
+            _ => return Ok(JsValue::Undefined),
+        };
+        self.with_transient_roots(&[receiver, state], |runtime| {
+            let header = runtime.error_to_string(dom, receiver);
+            let header = match header {
+                Ok(JsValue::String(header)) => header,
+                Ok(_) => unreachable!("Error.prototype.toString returns a string"),
+                Err(error) => {
+                    if let Some(ObjectHost::CapturedStackState { frames: stored, .. }) =
+                        runtime.realm.host_mut(state)
+                    {
+                        *stored = Some(frames);
+                    }
+                    return Err(error);
+                }
+            };
+            let mut units = header.units().to_vec();
+            units.extend_from_slice(frames.units());
+            let result = JsValue::String(JsString::from_unit_vec(units));
+            if let Some(ObjectHost::CapturedStackState { value, .. }) =
+                runtime.realm.host_mut(state)
+            {
+                *value = result.clone();
+            }
+            Ok(result)
+        })
     }
 
     /// `get Error.prototype.stack`: a string for an object with the

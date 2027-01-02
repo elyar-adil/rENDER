@@ -702,6 +702,21 @@ pub(super) fn parse(
     Parser::new(source, tokens, limits).program()
 }
 
+/// `CreateDynamicFunction` parses the supplied parameters and body as distinct
+/// grammar regions. The synthesized source retains their exact delimiters;
+/// comments, literals or nested constructs may not consume those delimiters.
+pub(super) fn parse_dynamic_function(
+    source: Arc<str>,
+    tokens: Tokens<'_>,
+    limits: &RuntimeLimits,
+    parameters_end: usize,
+    body_end: usize,
+) -> Result<(Vec<Statement>, bool), JsError> {
+    let mut parser = Parser::new(source, tokens, limits);
+    parser.dynamic_boundaries = Some((parameters_end, body_end));
+    parser.program()
+}
+
 /// Parse a module body: `import`/`export` become tables in the returned
 /// [`ModuleInfo`] and the declarations they wrap stay in the statement list.
 pub(super) fn parse_module(
@@ -1389,6 +1404,7 @@ impl<'src> Parser<'src> {
             strict: false,
             pattern_candidate: false,
             pending_covers: 0,
+            dynamic_boundaries: None,
         }
     }
 }
@@ -1464,6 +1480,9 @@ struct Parser<'src> {
     /// that makes them a pattern. An expression's own unresolved members are
     /// the difference of this count across its parse.
     pending_covers: usize,
+    /// Byte positions of the supplied dynamic function's synthesized closing
+    /// delimiters. Consumed by the outer function tail, never nested functions.
+    dynamic_boundaries: Option<(usize, usize)>,
 }
 
 impl<'src> Parser<'src> {
@@ -4915,6 +4934,19 @@ impl<'src> Parser<'src> {
         Ok((parameters, body, strict))
     }
 
+    /// Formal `BindingIdentifier` is distinct from a lexical declaration:
+    /// sloppy parameters may use the contextual token `let`. A strict
+    /// function body subsequently validates its complete parameter list.
+    fn parameter_identifier(&mut self) -> Result<String, JsError> {
+        let name = match self.advance().kind {
+            TokenKind::Identifier(name) => name.into_owned(),
+            TokenKind::Let if !self.strict => "let".to_owned(),
+            _ => return Err(self.error("expected a parameter name")),
+        };
+        self.check_contextual_binding(&name)?;
+        Ok(name)
+    }
+
     /// Parse the shared parenthesized parameter grammar of functions, methods
     /// and arrows. Initializers always allow `in`, including in a for-head.
     fn formal_parameters(&mut self) -> Result<FormalParameters, JsError> {
@@ -4939,10 +4971,7 @@ impl<'src> Parser<'src> {
                         parameters.push(format!("{PARAMETER_REST_MARKER}{temporary}"));
                         break;
                     }
-                    let TokenKind::Identifier(parameter) = self.advance().kind else {
-                        return Err(self.error("expected a rest parameter name"));
-                    };
-                    self.check_contextual_binding(&parameter)?;
+                    let parameter = self.parameter_identifier()?;
                     parameters.push(format!("{PARAMETER_REST_MARKER}{parameter}"));
                     break;
                 }
@@ -4956,11 +4985,7 @@ impl<'src> Parser<'src> {
                         patterns.push((parameters.len(), temporary.clone(), pattern));
                         temporary
                     } else {
-                        let TokenKind::Identifier(parameter) = self.advance().kind else {
-                            return Err(self.error("expected a parameter name"));
-                        };
-                        self.check_contextual_binding(&parameter)?;
-                        parameter.into_owned()
+                        self.parameter_identifier()?
                     };
                 let has_default = self.take(&TokenKind::Equal);
                 if has_default {
@@ -5010,11 +5035,21 @@ impl<'src> Parser<'src> {
         &mut self,
         super_call: bool,
     ) -> Result<(Vec<String>, Vec<Statement>, bool), JsError> {
+        let dynamic_boundaries = self.dynamic_boundaries.take();
         let FormalParameters {
             names: parameters,
             patterns,
             mut markers,
         } = self.formal_parameters()?;
+        if let Some((parameters_end, _)) = dynamic_boundaries
+            && self
+                .tokens
+                .get(self.cursor.saturating_sub(1))
+                .map(|token| token.offset)
+                != Some(parameters_end)
+        {
+            return Err(self.error("dynamic function parameter list crosses its boundary"));
+        }
         self.super_call_allowed = super_call;
         self.require(&TokenKind::LeftBrace, "expected '{' before function body")?;
         let previous_function_depth = self.function_depth;
@@ -5034,6 +5069,15 @@ impl<'src> Parser<'src> {
         self.strict = previous_strict;
         let mut body = body?;
         self.require(&TokenKind::RightBrace, "expected '}' after function body")?;
+        if let Some((_, body_end)) = dynamic_boundaries
+            && self
+                .tokens
+                .get(self.cursor.saturating_sub(1))
+                .map(|token| token.offset)
+                != Some(body_end)
+        {
+            return Err(self.error("dynamic function body crosses its boundary"));
+        }
         // Checked before the lowering below moves the parameter defaults ahead
         // of the body, which would hide the directive prologue.
         if !is_simple_parameter_list(&parameters) && has_use_strict_directive(&body) {

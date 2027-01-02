@@ -606,7 +606,7 @@ impl JsRuntime {
 
     /// Only strong collections expose iteration. The derived serial order is
     /// initialized when needed, and a fresh cursor starts before every entry.
-    fn prepare_collection_order(
+    pub(in crate::runtime) fn prepare_collection_order(
         &mut self,
         receiver: ObjectId,
         brand: CollectionKind,
@@ -621,7 +621,7 @@ impl JsRuntime {
 
     /// Read the next currently-live entry in insertion order, without a
     /// snapshot and without holding a borrow across JavaScript callbacks.
-    fn next_ordered_entry(
+    pub(in crate::runtime) fn next_ordered_entry(
         &self,
         receiver: ObjectId,
         cursor: &mut usize,

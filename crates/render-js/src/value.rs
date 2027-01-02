@@ -1578,6 +1578,7 @@ pub(crate) enum NativeFunction {
     DateValueOf,
     DateToString,
     ErrorIsError,
+    ErrorCaptureStackTrace,
     ErrorPrototypeToString,
     /// The `get`/`set` pair of the `Error.prototype.stack` accessor
     /// (error-stack-accessor proposal).
@@ -3260,6 +3261,14 @@ pub(crate) enum ObjectHost {
         storage: u64,
         setter: bool,
     },
+    /// The V8-compatible captured stack accessor and its private lazy state.
+    CapturedStackAccessor {
+        setter: bool,
+    },
+    CapturedStackState {
+        frames: Option<JsString>,
+        value: JsValue,
+    },
     /// A module namespace object (ECMA-262 10.4.6); the index names its export
     /// table in the realm.
     ModuleNamespace(usize),
@@ -3558,6 +3567,7 @@ impl ObjectHost {
                 | Self::BoundFunction { .. }
                 | Self::BoundCallable { .. }
                 | Self::AutoAccessor { .. }
+                | Self::CapturedStackAccessor { .. }
                 | Self::UserFunction(_)
                 | Self::ArrowFunction(_)
                 | Self::FunctionConstructor(_)
@@ -4015,6 +4025,8 @@ pub struct RealmRecord {
     /// (the error-stack-accessor proposal's
     /// `SetterThatIgnoresPrototypeProperties`).
     error_prototype: ObjectId,
+    /// The realm's original native-error prototypes, indexed by `ErrorKind`.
+    error_prototypes: [ObjectId; ErrorKind::ALL.len()],
     function_prototype: ObjectId,
     /// One `WebIDL` getter per realm; Event instances expose it as an own
     /// non-configurable accessor rather than a script-writable data property.
@@ -4618,8 +4630,9 @@ impl Realm {
         {
             objects[object_constructor.0].prototype = Some(function_prototype);
         }
-        let error_prototype =
+        let error_prototypes =
             Self::install_errors(objects, global, object_prototype, function_prototype);
+        let error_prototype = error_prototypes[ErrorKind::Error as usize];
         let string_prototype =
             Self::install_string(objects, global, object_prototype, function_prototype);
         let (regexp_constructor, regexp_prototype) =
@@ -4862,6 +4875,7 @@ impl Realm {
             current_window_event: None,
             object_prototype,
             error_prototype,
+            error_prototypes,
             function_prototype,
             event_is_trusted_getter,
             throw_type_error,
@@ -11727,8 +11741,9 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> ObjectId {
+    ) -> [ObjectId; ErrorKind::ALL.len()] {
         let error_prototype = ObjectId(objects.len());
+        let mut error_prototypes = [error_prototype; ErrorKind::ALL.len()];
         objects.push(JsObject {
             prototype: Some(object_prototype),
             ..JsObject::default()
@@ -11787,6 +11802,7 @@ impl Realm {
                 });
                 prototype
             };
+            error_prototypes[kind as usize] = prototype;
             let constructor = ObjectId(objects.len());
             objects.push(JsObject {
                 prototype: Some(error_constructor),
@@ -11806,6 +11822,20 @@ impl Realm {
                 objects[constructor.0].properties.insert(
                     "isError",
                     PropertyDescriptor::builtin(JsValue::Object(method)),
+                );
+                let capture = Self::install_native_method(
+                    objects,
+                    function_prototype,
+                    NativeFunction::ErrorCaptureStackTrace,
+                    2.0,
+                );
+                objects[capture.0].properties.insert(
+                    "name",
+                    Self::function_metadata_slot(JsValue::String("captureStackTrace".into())),
+                );
+                objects[constructor.0].properties.insert(
+                    "captureStackTrace",
+                    PropertyDescriptor::builtin(JsValue::Object(capture)),
                 );
             }
             objects[constructor.0].properties.insert(
@@ -11857,7 +11887,7 @@ impl Realm {
                 },
             );
         }
-        error_prototype
+        error_prototypes
     }
 
     /// `DOMException` (`WebIDL` §4.4) and the `Error` prototype it hangs off.
@@ -14465,6 +14495,10 @@ impl RealmRecord {
         self.error_prototype
     }
 
+    pub(crate) const fn error_intrinsic_prototype(&self, kind: ErrorKind) -> ObjectId {
+        self.error_prototypes[kind as usize]
+    }
+
     pub(crate) const fn string_prototype(&self) -> ObjectId {
         self.string_prototype
     }
@@ -14508,6 +14542,7 @@ impl RealmRecord {
         );
         roots.push(self.global);
         roots.extend(self.template_objects.values().map(|(_, object)| *object));
+        roots.extend(self.error_prototypes);
         roots.push(self.document);
         roots.extend(self.window_location);
         roots.push(self.window_parent);

@@ -149,14 +149,14 @@ impl JsRuntime {
             NativeFunction::ReflectGet => {
                 let target = Self::require_object(required_argument(arguments, 0, "Reflect.get")?)?;
                 let key =
-                    self.to_property_name(dom, required_argument(arguments, 1, "Reflect.get")?)?;
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 let receiver = arguments.get(2).cloned().unwrap_or(JsValue::Object(target));
                 self.get_property_from(dom, target, &key, receiver)
             }
             NativeFunction::ReflectSet => {
                 let target = Self::require_object(required_argument(arguments, 0, "Reflect.set")?)?;
                 let key =
-                    self.to_property_name(dom, required_argument(arguments, 1, "Reflect.set")?)?;
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 let value = arguments.get(2).cloned().unwrap_or(JsValue::Undefined);
                 let receiver = arguments.get(3).cloned().unwrap_or(JsValue::Object(target));
                 Ok(JsValue::Boolean(self.set_value_with_receiver(
@@ -166,7 +166,7 @@ impl JsRuntime {
             NativeFunction::ReflectHas => {
                 let target = Self::require_object(required_argument(arguments, 0, "Reflect.has")?)?;
                 let key =
-                    self.to_property_name(dom, required_argument(arguments, 1, "Reflect.has")?)?;
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 Ok(JsValue::Boolean(
                     self.has_property_value(dom, target, &key)?,
                 ))
@@ -177,10 +177,8 @@ impl JsRuntime {
                     0,
                     "Reflect.deleteProperty",
                 )?)?;
-                let key = self.to_property_name(
-                    dom,
-                    required_argument(arguments, 1, "Reflect.deleteProperty")?,
-                )?;
+                let key =
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 Ok(JsValue::Boolean(
                     self.delete_property_on(dom, target, &key)?,
                 ))
@@ -201,10 +199,8 @@ impl JsRuntime {
                     0,
                     "Reflect.getOwnPropertyDescriptor",
                 )?)?;
-                let key = self.to_property_name(
-                    dom,
-                    required_argument(arguments, 1, "Reflect.getOwnPropertyDescriptor")?,
-                )?;
+                let key =
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 match self.own_descriptor(dom, target, &key)? {
                     Some(descriptor) => {
                         Ok(JsValue::Object(self.from_property_descriptor(&descriptor)))
@@ -218,10 +214,8 @@ impl JsRuntime {
                     0,
                     "Reflect.defineProperty",
                 )?)?;
-                let key = self.to_property_name(
-                    dom,
-                    required_argument(arguments, 1, "Reflect.defineProperty")?,
-                )?;
+                let key =
+                    self.to_property_name(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
                 let JsValue::Object(descriptor) =
                     required_argument(arguments, 2, "Reflect.defineProperty")?
                 else {
@@ -1174,18 +1168,18 @@ impl JsRuntime {
         dom: &mut Dom,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        // §27.1.5 step 1: `ToObject(target)`. The `newTarget` check below
-        // does stay a strict object test.
-        let target = self.to_object(required_argument(arguments, 0, "Reflect.construct")?)?;
+        // IsConstructor requires the target itself to be a constructor;
+        // neither target nor an explicitly supplied newTarget is coerced.
+        let target = Self::require_object(arguments.first().unwrap_or(&JsValue::Undefined))?;
         if !self.is_constructor(target) {
             return Err(JsError::type_error(
                 "Reflect.construct target must be a constructor",
             ));
         }
         let new_target = match arguments.get(2) {
-            None | Some(JsValue::Undefined) => target,
+            None => target,
             Some(value) => {
-                // §27.1.5 step 5: a present `newTarget` must be an Object; a
+                // A present `newTarget`, even undefined, must be an Object; a
                 // primitive is not coerced.
                 let new_target = Self::require_object(value).map_err(|_| {
                     JsError::type_error("Reflect.construct newTarget must be a constructor")

@@ -192,6 +192,9 @@ pub(super) fn mark_host(
     host: &ObjectHost,
 ) {
     match host {
+        ObjectHost::CapturedStackState { value, .. } => {
+            mark_value(runtime, marked, work, value);
+        }
         ObjectHost::SymbolInstance(_)
         | ObjectHost::Ordinary
         | ObjectHost::Array
@@ -211,6 +214,7 @@ pub(super) fn mark_host(
         | ObjectHost::CssRule { .. }
         | ObjectHost::NativeFunction(_)
         | ObjectHost::AutoAccessor { .. }
+        | ObjectHost::CapturedStackAccessor { .. }
         | ObjectHost::Generator(_)
         | ObjectHost::AsyncResume { .. }
         | ObjectHost::ModuleNamespace(_)

@@ -61,18 +61,6 @@
     return groups;
   });
 
-  // ----------------------------------------------------------------- Error
-  define(Error, 'captureStackTrace', function captureStackTrace(target) {
-    if (target !== null && (typeof target === 'object' || typeof target === 'function')) {
-      defineProperty(target, 'stack', {
-        value: String(target.name || 'Error') + (target.message ? ': ' + target.message : ''),
-        writable: true,
-        configurable: true,
-        enumerable: false
-      });
-    }
-  });
-
   // ---------------------------------------------------------------- timers
   // `setImmediate`/`clearImmediate` are deliberately absent: the web platform
   // (Chrome, Firefox, Safari) does not expose them. Sites feature-detect them;

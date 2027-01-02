@@ -3,10 +3,9 @@
 //! `isDisjointFrom`. Each takes a set-like `other`, which `GetSetRecord` reads
 //! once: its `size`, `has` and `keys`, in that order.
 //!
-//! The receiver's entries are walked by position. A callback that deletes an
-//! entry can make the walk skip the entry after it, because stored entries
-//! have no holes to keep positions fixed. The collection iterators here behave
-//! the same way.
+//! Live receiver walks use the same stable insertion serials as Set iterators.
+//! The difference algorithm instead walks its initial independent result copy.
+//! Callback-visible mutation and the identity of result intrinsics are preserved.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -19,11 +18,11 @@ use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
-use crate::runtime::convert::same_value_zero;
-use crate::value::CollectionKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
+use crate::value::{CollectionKey, CollectionKind};
 use render_dom::Dom;
+use std::collections::HashMap;
 
 /// A set-like argument, read once (ECMA-262 24.2.1.2 `GetSetRecord`).
 struct SetRecord {
@@ -43,10 +42,34 @@ fn normalize_zero(value: JsValue) -> JsValue {
     value
 }
 
-fn contains(values: &[JsValue], value: &JsValue) -> bool {
-    values
-        .iter()
-        .any(|candidate| same_value_zero(candidate, value))
+/// An ordered, independently mutated result list. Removed positions are
+/// tombstones and the derived `SameValueZero` index prevents quadratic scans.
+#[derive(Default)]
+struct SetResult {
+    values: Vec<Option<JsValue>>,
+    positions: HashMap<CollectionKey, usize>,
+}
+
+impl SetResult {
+    fn insert(&mut self, value: JsValue) -> bool {
+        let key = CollectionKey::from(&value);
+        let std::collections::hash_map::Entry::Vacant(entry) = self.positions.entry(key) else {
+            return false;
+        };
+        entry.insert(self.values.len());
+        self.values.push(Some(value));
+        true
+    }
+
+    fn remove(&mut self, value: &JsValue) {
+        if let Some(position) = self.positions.remove(&CollectionKey::from(value)) {
+            self.values[position] = None;
+        }
+    }
+
+    fn into_values(self) -> Vec<JsValue> {
+        self.values.into_iter().flatten().collect()
+    }
 }
 
 impl JsRuntime {
@@ -68,15 +91,6 @@ impl JsRuntime {
         match self.realm.host_ref(set) {
             Some(ObjectHost::Collection { entries, .. }) => entries.len(),
             _ => 0,
-        }
-    }
-
-    fn set_value_at(&self, set: ObjectId, index: usize) -> Option<JsValue> {
-        match self.realm.host_ref(set) {
-            Some(ObjectHost::Collection { entries, .. }) => {
-                entries.get(index).map(|(key, _)| key.clone())
-            }
-            _ => None,
         }
     }
 
@@ -104,6 +118,7 @@ impl JsRuntime {
         };
         let object = *object;
         let raw_size = self.get_member(dom, object, "size")?;
+        self.pin_value(&raw_size);
         let number = self.to_number_value(dom, &raw_size)?;
         if number.is_nan() {
             return Err(JsError::type_error("set-like size is not a number"));
@@ -113,7 +128,9 @@ impl JsRuntime {
             return Err(self.range_error("set-like size is negative"));
         }
         let has = self.set_like_method(dom, object, "has")?;
+        self.transient_roots.push(has);
         let keys = self.set_like_method(dom, object, "keys")?;
+        self.transient_roots.push(keys);
         Ok(SetRecord {
             object,
             size,
@@ -149,7 +166,9 @@ impl JsRuntime {
                 "set-like keys() did not return an object",
             ));
         };
+        self.transient_roots.push(iterator);
         let next = self.set_like_method(dom, iterator, "next")?;
+        self.transient_roots.push(next);
         Ok((iterator, next))
     }
 
@@ -170,22 +189,42 @@ impl JsRuntime {
             .is_truthy())
     }
 
-    /// Creates a Set holding `values`, which the caller has kept distinct.
-    fn create_set(&mut self, values: Vec<JsValue>) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let prototype = match self.realm.global("Set") {
-            Some(JsValue::Object(constructor)) => self
-                .realm
-                .get_property(constructor, "prototype")
-                .and_then(|value| match value {
-                    JsValue::Object(object) => Some(object),
-                    _ => None,
-                }),
-            _ => None,
+    /// Copy the receiver's present contents and root each value across calls
+    /// to user-defined Set-like methods.
+    fn snapshot_set_result(&mut self, set: ObjectId) -> SetResult {
+        let mut result = SetResult::default();
+        for value in self.set_values(set) {
+            self.pin_value(&value);
+            result.insert(value);
+        }
+        result
+    }
+
+    fn insert_set_result(&mut self, result: &mut SetResult, value: JsValue) {
+        let root = if let JsValue::Object(object) = &value {
+            Some(*object)
+        } else {
+            None
         };
-        let set = self.realm.collection(CollectionKind::Set, prototype);
+        if result.insert(value) {
+            self.transient_roots.extend(root);
+        }
+    }
+
+    /// Allocate with the actual intrinsic, not a replaceable global binding.
+    fn create_set(&mut self, result: SetResult) -> Result<JsValue, JsError> {
+        self.ensure_heap_capacity(1)?;
+        let prototype = self
+            .realm
+            .collection_intrinsic_prototype(CollectionKind::Set);
+        let set = self.realm.collection(CollectionKind::Set, Some(prototype));
         if let Some(ObjectHost::Collection { entries, index, .. }) = self.realm.host_mut(set) {
-            entries.extend(values.into_iter().map(|value| (value.clone(), value)));
+            entries.extend(
+                result
+                    .into_values()
+                    .into_iter()
+                    .map(|value| (value.clone(), value)),
+            );
             *index = crate::value::CollectionIndex::build(entries);
         }
         Ok(JsValue::Object(set))
@@ -201,7 +240,10 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let set = self.set_receiver(receiver)?;
         let other = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        match function {
+        let pinned = self.transient_roots.len();
+        self.transient_roots.push(set);
+        self.pin_value(&other);
+        let result = match function {
             NativeFunction::CollectionUnion => self.set_union(dom, set, &other),
             NativeFunction::CollectionIntersection => self.set_intersection(dom, set, &other),
             NativeFunction::CollectionDifference => self.set_difference(dom, set, &other),
@@ -212,7 +254,9 @@ impl JsRuntime {
             NativeFunction::CollectionIsSupersetOf => self.set_is_superset_of(dom, set, &other),
             NativeFunction::CollectionIsDisjointFrom => self.set_is_disjoint_from(dom, set, &other),
             _ => Err(JsError::type_error("not a Set method")),
-        }
+        };
+        self.transient_roots.truncate(pinned);
+        result
     }
 
     /// ECMA-262 24.2.4.14 `Set.prototype.union`.
@@ -224,12 +268,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let record = self.get_set_record(dom, other)?;
         let (iterator, next) = self.set_keys_iterator(dom, &record)?;
-        let mut result = self.set_values(set);
+        let mut result = self.snapshot_set_result(set);
         while let Some(value) = self.iterator_next(dom, iterator, next)? {
-            let value = normalize_zero(value);
-            if !contains(&result, &value) {
-                result.push(value);
-            }
+            self.insert_set_result(&mut result, normalize_zero(value));
         }
         self.create_set(result)
     }
@@ -243,24 +284,25 @@ impl JsRuntime {
         other: &JsValue,
     ) -> Result<JsValue, JsError> {
         let record = self.get_set_record(dom, other)?;
-        let mut result = Vec::new();
+        let mut result = SetResult::default();
         if (self.set_size(set) as f64) <= record.size {
-            let mut index = 0;
-            while index < self.set_size(set) {
-                let Some(value) = self.set_value_at(set, index) else {
-                    break;
-                };
-                index += 1;
-                if self.set_record_has(dom, &record, &value)? && !contains(&result, &value) {
-                    result.push(value);
+            self.prepare_collection_order(set, CollectionKind::Set)?;
+            let mut cursor = 0;
+            while let Some((value, _)) = self.next_ordered_entry(set, &mut cursor)? {
+                let roots = self.transient_roots.len();
+                self.pin_value(&value);
+                let in_other = self.set_record_has(dom, &record, &value)?;
+                self.transient_roots.truncate(roots);
+                if in_other {
+                    self.insert_set_result(&mut result, value);
                 }
             }
         } else {
             let (iterator, next) = self.set_keys_iterator(dom, &record)?;
             while let Some(value) = self.iterator_next(dom, iterator, next)? {
                 let value = normalize_zero(value);
-                if self.set_has(set, &value) && !contains(&result, &value) {
-                    result.push(value);
+                if self.set_has(set, &value) {
+                    self.insert_set_result(&mut result, value);
                 }
             }
         }
@@ -275,23 +317,21 @@ impl JsRuntime {
         other: &JsValue,
     ) -> Result<JsValue, JsError> {
         let record = self.get_set_record(dom, other)?;
-        let mut result = self.set_values(set);
+        let mut result = self.snapshot_set_result(set);
         if (self.set_size(set) as f64) <= record.size {
-            let mut index = 0;
-            while index < self.set_size(set) {
-                let Some(value) = self.set_value_at(set, index) else {
-                    break;
-                };
-                index += 1;
-                if self.set_record_has(dom, &record, &value)? {
-                    result.retain(|candidate| !same_value_zero(candidate, &value));
+            // The algorithm calls has on the original copy, not the receiver
+            // as mutated by those calls.
+            for position in 0..result.values.len() {
+                if let Some(value) = result.values[position].clone()
+                    && self.set_record_has(dom, &record, &value)?
+                {
+                    result.remove(&value);
                 }
             }
         } else {
             let (iterator, next) = self.set_keys_iterator(dom, &record)?;
             while let Some(value) = self.iterator_next(dom, iterator, next)? {
-                let value = normalize_zero(value);
-                result.retain(|candidate| !same_value_zero(candidate, &value));
+                result.remove(&normalize_zero(value));
             }
         }
         self.create_set(result)
@@ -306,18 +346,13 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let record = self.get_set_record(dom, other)?;
         let (iterator, next) = self.set_keys_iterator(dom, &record)?;
-        let mut result = self.set_values(set);
+        let mut result = self.snapshot_set_result(set);
         while let Some(value) = self.iterator_next(dom, iterator, next)? {
             let value = normalize_zero(value);
-            let position = result
-                .iter()
-                .position(|candidate| same_value_zero(candidate, &value));
             if self.set_has(set, &value) {
-                if let Some(position) = position {
-                    result.remove(position);
-                }
-            } else if position.is_none() {
-                result.push(value);
+                result.remove(&value);
+            } else {
+                self.insert_set_result(&mut result, value);
             }
         }
         self.create_set(result)
@@ -334,12 +369,9 @@ impl JsRuntime {
         if (self.set_size(set) as f64) > record.size {
             return Ok(JsValue::Boolean(false));
         }
-        let mut index = 0;
-        while index < self.set_size(set) {
-            let Some(value) = self.set_value_at(set, index) else {
-                break;
-            };
-            index += 1;
+        self.prepare_collection_order(set, CollectionKind::Set)?;
+        let mut cursor = 0;
+        while let Some((value, _)) = self.next_ordered_entry(set, &mut cursor)? {
             if !self.set_record_has(dom, &record, &value)? {
                 return Ok(JsValue::Boolean(false));
             }
@@ -378,12 +410,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let record = self.get_set_record(dom, other)?;
         if (self.set_size(set) as f64) <= record.size {
-            let mut index = 0;
-            while index < self.set_size(set) {
-                let Some(value) = self.set_value_at(set, index) else {
-                    break;
-                };
-                index += 1;
+            self.prepare_collection_order(set, CollectionKind::Set)?;
+            let mut cursor = 0;
+            while let Some((value, _)) = self.next_ordered_entry(set, &mut cursor)? {
                 if self.set_record_has(dom, &record, &value)? {
                     return Ok(JsValue::Boolean(false));
                 }

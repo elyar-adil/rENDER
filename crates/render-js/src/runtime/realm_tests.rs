@@ -497,3 +497,37 @@ fn disposal_constructors_use_the_original_new_target_realm_intrinsics() {
         "true|true|true"
     );
 }
+
+#[test]
+fn native_error_prototype_fallback_uses_foreign_original_intrinsics_after_rebinding() {
+    let (mut dom, mut runtime) = page();
+    let foreign = runtime.create_realm(&mut dom);
+    let global = runtime.realm.global_of(foreign);
+    runtime
+        .realm
+        .set_global("foreign", crate::JsValue::Object(global));
+    run_in(
+        &mut dom,
+        &mut runtime,
+        foreign,
+        r"
+        globalThis.protos=[Error,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError].map(C=>C.prototype);
+        globalThis.target=function(){};
+        target.prototype=undefined;
+        for(const n of ['Error','EvalError','RangeError','ReferenceError','SyntaxError','TypeError','URIError'])
+            globalThis[n]=function Replacement(){};
+    ",
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+        [Error,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError].every((C,i)=>
+            Object.getPrototypeOf(Reflect.construct(C,[],foreign.target))===foreign.protos[i]
+        )
+    "
+        ),
+        "true"
+    );
+}

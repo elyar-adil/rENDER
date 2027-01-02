@@ -1203,6 +1203,12 @@ impl JsRuntime {
             NativeFunction::ErrorIsError => {
                 self.dispatch_object_native(dom, NativeFunction::ErrorIsError, receiver, arguments)
             }
+            NativeFunction::ErrorCaptureStackTrace => self.dispatch_object_native(
+                dom,
+                NativeFunction::ErrorCaptureStackTrace,
+                receiver,
+                arguments,
+            ),
             NativeFunction::ErrorPrototypeToString => self.dispatch_object_native(
                 dom,
                 NativeFunction::ErrorPrototypeToString,

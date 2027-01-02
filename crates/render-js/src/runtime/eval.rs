@@ -8235,14 +8235,56 @@ impl JsRuntime {
             }
             source.extend_from_slice(parameter.units());
         }
-        source.extend("\n) {\n".encode_utf16());
+        // The lexer normalizes isolated UTF-16 surrogates to U+FFFD for
+        // byte offsets, keeping their original units in a separate side table.
+        // Measure each synthesized delimiter in that same coordinate space.
+        let byte_length = |units: &[u16]| {
+            char::decode_utf16(units.iter().copied())
+                .map(|item| item.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8())
+                .sum::<usize>()
+        };
+        source.push(u16::from(b'\n'));
+        let parameters_end = byte_length(&source);
+        source.extend(") {\n".encode_utf16());
         source.extend_from_slice(body.units());
-        source.extend("\n})".encode_utf16());
-        let script = crate::CompiledScript::compile_utf16_script(
+        source.push(u16::from(b'\n'));
+        let body_end = byte_length(&source);
+        source.extend("})".encode_utf16());
+        let script = crate::CompiledScript::compile_utf16_dynamic_script(
             &JsString::from_unit_vec(source),
             &self.limits,
+            parameters_end,
+            body_end,
         )?;
-        self.evaluate_compiled_function_source(dom, &script)
+        // CreateDynamicFunction creates a function with the metadata name
+        // "anonymous", not a syntactic named FunctionExpression environment.
+        // The synthesized source span nevertheless contains that exact name.
+        let [
+            Statement::Expression(Expr::Function {
+                name: Some(name),
+                parameters,
+                body,
+                kind,
+                strict,
+                source,
+                ..
+            }),
+        ] = script.statements.as_slice()
+        else {
+            return Err(JsError::syntax("invalid dynamic function source", 0));
+        };
+        if name != "anonymous" {
+            return Err(JsError::syntax("invalid dynamic function name", 0));
+        }
+        let suspended = self.suspend_scopes();
+        let environment = std::mem::take(&mut self.environment);
+        let result = self.create_function(Some(name), parameters, body, *kind, *strict);
+        if let Ok(value) = &result {
+            self.attach_function_source(value, source);
+        }
+        self.environment = environment;
+        self.resume_scopes(suspended);
+        result
     }
 
     /// Evaluate `source` in the global scope, which must produce a function
@@ -9399,6 +9441,9 @@ impl JsRuntime {
                 }
                 Some(ObjectHost::AutoAccessor { storage, setter }) => {
                     self.call_auto_accessor(storage, setter, &receiver, arguments)
+                }
+                Some(ObjectHost::CapturedStackAccessor { setter }) => {
+                    self.captured_stack_accessor(dom, setter, &receiver, arguments)
                 }
                 Some(ObjectHost::AsyncModuleStep { module, rejected }) => {
                     let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);

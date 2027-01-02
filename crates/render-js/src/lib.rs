@@ -336,14 +336,22 @@ impl CompiledScript {
         })
     }
 
-    pub(crate) fn compile_utf16_script(
+    pub(crate) fn compile_utf16_dynamic_script(
         source: &utf16::JsString,
         limits: &RuntimeLimits,
+        parameters_end: usize,
+        body_end: usize,
     ) -> Result<Self, JsError> {
         let text = lexer::SourceText::from_js(source);
         let tokens = lexer::tokenize_source_text(&text, limits, false, true)?;
         let source = Arc::from(text.as_str());
-        let (statements, strict) = parser::parse(Arc::clone(&source), tokens, limits)?;
+        let (statements, strict) = parser::parse_dynamic_function(
+            Arc::clone(&source),
+            tokens,
+            limits,
+            parameters_end,
+            body_end,
+        )?;
         Ok(Self {
             source,
             statements: Arc::new(statements),
