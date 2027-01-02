@@ -1423,6 +1423,9 @@ impl JsRuntime {
                 receiver,
                 arguments,
             ),
+            NativeFunction::ObjectSameValue | NativeFunction::ObjectFromEntries => {
+                self.dispatch_object_native(dom, function, receiver, arguments)
+            }
             NativeFunction::ObjectEntries => {
                 self.dispatch_object_native(dom, NativeFunction::ObjectEntries, receiver, arguments)
             }

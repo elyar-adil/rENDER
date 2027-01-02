@@ -8909,16 +8909,16 @@ impl JsRuntime {
                 Some(ObjectHost::DomExceptionConstructor) => {
                     self.dom_exception_constructor(callee, arguments)
                 }
-                // Annex B.2.2.1.2 `RequireObjectCoercible(this)` runs before the
-                // argument, so a nullish receiver throws; a native call would
-                // otherwise see the global object in its place.
-                Some(ObjectHost::NativeFunction(NativeFunction::ObjectProtoSetter))
-                    if matches!(receiver, JsValue::Null | JsValue::Undefined) =>
-                {
-                    Err(JsError::type_error(
-                        "Object.prototype.__proto__ setter called on null or undefined",
-                    ))
-                }
+                Some(ObjectHost::NativeFunction(
+                    function @ (NativeFunction::ObjectPrototypeHasOwnProperty
+                    | NativeFunction::ObjectProtoGetter
+                    | NativeFunction::ObjectProtoSetter
+                    | NativeFunction::ObjectDefineGetter
+                    | NativeFunction::ObjectDefineSetter
+                    | NativeFunction::ObjectLookupGetter
+                    | NativeFunction::ObjectLookupSetter
+                    | NativeFunction::ObjectPrototypeToLocaleString),
+                )) => self.object_method_receiver(dom, function, &receiver, arguments),
                 Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeToString)) => {
                     // `toString.call(primitive)` never materializes an object.
                     Ok(JsValue::String(JsString::from(

@@ -1504,6 +1504,8 @@ pub(crate) enum NativeFunction {
     ObjectKeys,
     ObjectValues,
     ObjectEntries,
+    ObjectSameValue,
+    ObjectFromEntries,
     ObjectCreate,
     ObjectDefineProperty,
     ObjectDefineProperties,
@@ -10113,6 +10115,8 @@ impl Realm {
             ("keys", NativeFunction::ObjectKeys),
             ("values", NativeFunction::ObjectValues),
             ("entries", NativeFunction::ObjectEntries),
+            ("is", NativeFunction::ObjectSameValue),
+            ("fromEntries", NativeFunction::ObjectFromEntries),
             ("create", NativeFunction::ObjectCreate),
             ("defineProperty", NativeFunction::ObjectDefineProperty),
             ("defineProperties", NativeFunction::ObjectDefineProperties),
@@ -10150,6 +10154,17 @@ impl Realm {
                 },
                 ..JsObject::default()
             });
+            let length = match function {
+                NativeFunction::ObjectKeys
+                | NativeFunction::ObjectValues
+                | NativeFunction::ObjectEntries
+                | NativeFunction::ObjectFromEntries => Some(1.0),
+                NativeFunction::ObjectSameValue => Some(2.0),
+                _ => None,
+            };
+            if let Some(length) = length {
+                Self::install_length(objects, method, length);
+            }
             objects[object.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor::builtin(JsValue::Object(method)),
@@ -13897,6 +13912,11 @@ impl Realm {
         if target.prototype == prototype {
             return true;
         }
+        // %Object.prototype% is an immutable-prototype exotic in every realm
+        // (ECMA-262 20.1.3). Only a SameValue change is accepted.
+        if object == self.realms[target.realm.0].object_prototype {
+            return false;
+        }
         // A changed Array prototype, or a changed default prototype shared by
         // every Array, can introduce inherited indexed properties; dense
         // element fast paths must then check the chain.
@@ -15819,19 +15839,6 @@ impl Realm {
     #[must_use]
     pub(crate) fn object_prototype_id(&self) -> ObjectId {
         self.object_prototype
-    }
-
-    /// The intrinsic prototypes `Object.prototype.__proto__` reports for a
-    /// primitive wrapper (Annex B.2.2.1), keyed by the host the wrapper carries.
-    pub(crate) fn intrinsic_prototype_for_host(&self, object: ObjectId) -> Option<ObjectId> {
-        match self.objects.get(object.0)?.host {
-            ObjectHost::StringPrimitive(_) => Some(self.string_prototype),
-            ObjectHost::NumberPrimitive(_) => Some(self.number_primitive_prototype),
-            ObjectHost::BooleanPrimitive(_) => Some(self.boolean_primitive_prototype),
-            ObjectHost::SymbolInstance(_) => Some(self.symbol_prototype),
-            ObjectHost::BigIntPrimitive(_) => Some(self.bigint_prototype),
-            _ => None,
-        }
     }
 
     pub(crate) fn native_object(&mut self, function: NativeFunction) -> ObjectId {
