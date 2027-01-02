@@ -78,15 +78,27 @@ jobs:
         run: |
           cargo test --locked --release -p render-html --lib -- --show-output 2>&1 | tee evidence/html-full.log
           for test in tentative_late_meta_restart_reuses_only_verified_ascii_prefix_resources ordinary_legacy_fallback_still_discovers_ascii_head_before_eof late_meta_restart_rejects_unverified_replacement_prefix byte_at_a_time_handles_bom_legacy_encodings_and_incomplete_scalars changed_source_is_discarded_and_dropping_the_navigation_cancels_unclaimed_work; do
-            cargo test --locked --release -p render-browser --lib "pipeline::tests::$test" -- --exact --nocapture 2>&1 | tee "evidence/$test.log"
-            grep -F 'test result: ok. 1 passed; 0 failed' "evidence/$test.log"
+            # Keep libtest's stdout apart from asynchronous transport stderr:
+            # combined output can split an otherwise successful result line.
+            status=0
+            cargo test --locked --release -p render-browser --lib "pipeline::tests::$test" -- --exact --show-output >"evidence/$test.log" 2>"evidence/$test.stderr.log" || status=$?
+            cat "evidence/$test.stderr.log" >&2
+            cat "evidence/$test.log"
+            test "$status" -eq 0
+            grep -E '^test result: ok\. 1 passed; 0 failed;' "evidence/$test.log"
           done
       - name: Actual application loopback resource ownership and existing streaming
         if: always()
         run: |
           for test in late_meta_navigation_decodes_text_and_applies_resources_once streaming_prepares_css_script_and_image_before_document_eof; do
-            cargo test --locked --release -p render-browser --bin render-browser "app_tests::$test" -- --exact --nocapture 2>&1 | tee "evidence/$test.log"
-            grep -F 'test result: ok. 1 passed; 0 failed' "evidence/$test.log"
+            # Keep libtest's stdout apart from asynchronous transport stderr:
+            # combined output can split an otherwise successful result line.
+            status=0
+            cargo test --locked --release -p render-browser --bin render-browser "app_tests::$test" -- --exact --show-output >"evidence/$test.log" 2>"evidence/$test.stderr.log" || status=$?
+            cat "evidence/$test.stderr.log" >&2
+            cat "evidence/$test.log"
+            test "$status" -eq 0
+            grep -E '^test result: ok\. 1 passed; 0 failed;' "evidence/$test.log"
           done
       - name: Unchanged full optimized browser and strict formatting
         if: always()
