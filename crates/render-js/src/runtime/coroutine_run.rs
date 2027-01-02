@@ -22,7 +22,7 @@ use super::for_in::ForInCursor;
 use super::types::{
     Binding, CallFrame, ClassFrame, Environment, EnvironmentRecord, ScopeResource, UserFunction,
 };
-use crate::parser::{FunctionKind, PropertyKey, VariableKind};
+use crate::parser::{BindingTarget, FunctionKind, PropertyKey, VariableKind};
 use crate::value::ObjectHost;
 use crate::{JsError, JsErrorKind, JsValue, ObjectId};
 use render_dom::Dom;
@@ -1248,6 +1248,17 @@ impl JsRuntime {
                 co.pc += 1;
                 Ok(Flow::Next)
             }
+            Instr::PushWith(expression) => {
+                let value = self.evaluate(dom, &expression)?;
+                let object = self.to_object(&value)?;
+                self.environment
+                    .push(Rc::new(RefCell::new(EnvironmentRecord {
+                        with_object: Some(object),
+                        ..EnvironmentRecord::default()
+                    })));
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
             Instr::PopScope => {
                 self.environment.pop();
                 co.pc += 1;
@@ -1472,14 +1483,13 @@ impl JsRuntime {
                 }
                 Ok(Flow::Next)
             }
-            Instr::CatchBind {
-                parameter,
-                lexicals,
-                slot,
-            } => {
+            Instr::CatchBind { parameter, slot } => {
                 let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
-                if let Some(parameter) = &parameter {
+                {
                     let mut scope = environment.borrow_mut();
+                    if let BindingTarget::Name(name) = &parameter {
+                        scope.simple_catch_parameter = Some(name.clone());
+                    }
                     for name in parameter.names() {
                         scope.bindings.insert(
                             Rc::from(name),
@@ -1493,11 +1503,8 @@ impl JsRuntime {
                     }
                 }
                 self.environment.push(environment);
-                if let Some(parameter) = &parameter {
-                    let thrown = co.hidden(&format!("%e{slot}"));
-                    self.bind_catch_parameter(dom, Some(parameter), thrown)?;
-                }
-                self.instantiate_block_lexicals(lexicals.iter())?;
+                let thrown = co.hidden(&format!("%e{slot}"));
+                self.bind_catch_parameter(dom, Some(&parameter), thrown)?;
                 co.pc += 1;
                 Ok(Flow::Next)
             }

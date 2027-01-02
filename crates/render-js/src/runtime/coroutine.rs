@@ -230,6 +230,7 @@ pub(super) enum Instr {
     },
     /// Push a block scope and create its lexical declarations.
     PushScope(Rc<Vec<Statement>>),
+    PushWith(Rc<Expr>),
     PopScope,
     EnterLoop(Rc<LoopInfo>),
     ExitLoop,
@@ -286,8 +287,7 @@ pub(super) enum Instr {
         slot: usize,
     },
     CatchBind {
-        parameter: Option<BindingTarget>,
-        lexicals: Rc<Vec<Statement>>,
+        parameter: BindingTarget,
         slot: usize,
     },
     /// The `catch` block finished normally.
@@ -1159,8 +1159,11 @@ impl Compiler {
                     false,
                 )?;
             }
-            Statement::With { offset, .. } => {
-                return Err(unsupported("a `with` statement", *offset));
+            Statement::With { object, body, .. } => {
+                let object = self.explode(object)?;
+                self.emit(Instr::PushWith(Rc::new(object)));
+                self.statement(body)?;
+                self.emit(Instr::PopScope);
             }
             Statement::Labeled { label, body, .. } => {
                 self.pending_labels.push(Rc::from(label.as_str()));
@@ -1438,13 +1441,20 @@ impl Compiler {
         let mut catch_exit = None;
         if let Some(catch) = catch {
             catch_pc = Some(self.here());
-            self.emit(Instr::CatchBind {
-                parameter: catch.parameter.clone(),
-                lexicals: Rc::new(catch.body.clone()),
-                slot,
-            });
+            // A parameter environment and a block environment must remain
+            // distinct across coroutine suspension as in ordinary catch.
+            if let Some(parameter) = &catch.parameter {
+                self.emit(Instr::CatchBind {
+                    parameter: parameter.clone(),
+                    slot,
+                });
+            }
+            self.emit(Instr::PushScope(Rc::new(catch.body.clone())));
             self.scope_body(&catch.body)?;
             self.emit(Instr::PopScope);
+            if catch.parameter.is_some() {
+                self.emit(Instr::PopScope);
+            }
             catch_exit = Some(self.emit(Instr::Jump(0)));
         }
         let mut finally_pc = None;
@@ -1940,9 +1950,24 @@ impl Compiler {
             Expr::SuperComputedMember { offset, .. } => {
                 Err(unsupported("a `super` expression", *offset))
             }
-            Expr::PrivateMember { offset, .. } | Expr::PrivateIn { offset, .. } => {
-                Err(unsupported("a private-name expression", *offset))
-            }
+            Expr::PrivateMember {
+                object,
+                name,
+                offset,
+            } => Ok(Expr::PrivateMember {
+                object: Box::new(self.explode(object)?),
+                name: name.clone(),
+                offset: *offset,
+            }),
+            Expr::PrivateIn {
+                name,
+                object,
+                offset,
+            } => Ok(Expr::PrivateIn {
+                object: Box::new(self.explode(object)?),
+                name: name.clone(),
+                offset: *offset,
+            }),
             Expr::Class {
                 name,
                 super_class,
@@ -2228,6 +2253,21 @@ impl Compiler {
                     offset: *offset,
                 })
             }
+            Expr::PrivateMember {
+                object,
+                name,
+                offset,
+            } => {
+                let mut object = self.explode(object)?;
+                if later_suspends {
+                    object = self.spill(object);
+                }
+                Ok(Expr::PrivateMember {
+                    object: Box::new(object),
+                    name: name.clone(),
+                    offset: *offset,
+                })
+            }
             other => self.explode(other),
         }
     }
@@ -2268,6 +2308,21 @@ impl Compiler {
                 Ok(Expr::ComputedMember {
                     object: Box::new(object),
                     property: Box::new(property),
+                    offset: *offset,
+                })
+            }
+            Expr::PrivateMember {
+                object,
+                name,
+                offset,
+            } => {
+                let mut object = self.explode(object)?;
+                if value_suspends {
+                    object = self.spill(object);
+                }
+                Ok(Expr::PrivateMember {
+                    object: Box::new(object),
+                    name: name.clone(),
                     offset: *offset,
                 })
             }

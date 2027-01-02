@@ -17,14 +17,17 @@ use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
+use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::convert::required_argument;
 use crate::runtime::convert::same_value_zero;
+use crate::utf16::JsString;
 use crate::value::CollectionKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::{CollectionIndex, CollectionKey};
 use crate::value::{CollectionOrder, CollectionView, IteratorSource, SourceIteratorKind};
 use render_dom::Dom;
+use std::collections::HashMap;
 
 /// The entries of a collection, in insertion order.
 type Entries = Vec<(JsValue, JsValue)>;
@@ -35,8 +38,14 @@ type CollectionStorageMut<'a> = (
     &'a mut Option<Box<CollectionOrder>>,
 );
 
-/// The groups `Map.groupBy` builds: each distinct key with the items it groups.
+/// `GroupBy` preserves first occurrence order independently of its index.
 type Groups = Vec<(JsValue, Vec<JsValue>)>;
+
+#[derive(Clone, Copy)]
+enum GroupKeyCoercion {
+    Property,
+    Zero,
+}
 
 /// The first argument, or `undefined` when the call has none.
 fn first_argument(arguments: &[JsValue]) -> JsValue {
@@ -369,7 +378,7 @@ impl JsRuntime {
         items: &JsValue,
         callback: ObjectId,
     ) -> Result<JsValue, JsError> {
-        let groups = self.group_items(dom, items, callback)?;
+        let groups = self.group_items(dom, items, callback, GroupKeyCoercion::Zero)?;
         self.ensure_heap_capacity(1)?;
         let prototype = self.realm.map_prototype();
         let map = self.realm.collection(CollectionKind::Map, Some(prototype));
@@ -381,15 +390,56 @@ impl JsRuntime {
         Ok(JsValue::Object(map))
     }
 
-    /// The `GroupBy` walk: the callback keys each item, and an abrupt callback
-    /// closes the iterator. Every object it keeps is pinned until the caller ends.
+    /// `Object.groupBy` uses the same iterator/callback algorithm as Map.groupBy
+    /// but coerces keys via `ToPropertyKey` and builds a null-prototype object.
+    pub(in crate::runtime) fn object_group_by(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let items = first_argument(arguments);
+        if matches!(items, JsValue::Undefined | JsValue::Null) {
+            return Err(JsError::type_error(
+                "Object.groupBy called on null or undefined",
+            ));
+        }
+        let callback_value = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
+        let callback = Self::require_callable_object(&callback_value, &self.realm)?;
+        let pinned = self.transient_roots.len();
+        let result = (|| {
+            let groups = self.group_items(dom, &items, callback, GroupKeyCoercion::Property)?;
+            self.ensure_heap_capacity(1)?;
+            let object = self.realm.create_object(None);
+            self.transient_roots.push(object);
+            for (key, values) in groups {
+                // Keys have already undergone ToPropertyKey during iteration.
+                let key = match key {
+                    JsValue::Symbol(symbol) => PropertyName::Symbol(symbol),
+                    JsValue::String(value) => PropertyName::String(value.to_key()),
+                    _ => unreachable!("property-coerced group key"),
+                };
+                let array = self.create_array_from_values(&values)?;
+                self.create_data_field_or_throw(dom, object, &key, JsValue::Object(array))?;
+            }
+            Ok(JsValue::Object(object))
+        })();
+        self.transient_roots.truncate(pinned);
+        result
+    }
+
+    /// The shared `GroupBy` walk (ECMA-262 `GroupBy` and `AddValueToKeyedGroup`).
+    /// Callback or key-coercion failure closes the real iterator, and
+    /// retained values remain GC roots. A hash index keeps grouping linear
+    /// even when every item has a different key.
     fn group_items(
         &mut self,
         dom: &mut Dom,
         items: &JsValue,
         callback: ObjectId,
+        coercion: GroupKeyCoercion,
     ) -> Result<Groups, JsError> {
         let mut groups: Groups = Vec::new();
+        let mut positions: HashMap<CollectionKey, usize> = HashMap::new();
         let Some((iterator, next)) = self.get_iterator(dom, items)? else {
             return Err(JsError::type_error(format!(
                 "{} is not iterable",
@@ -397,32 +447,47 @@ impl JsRuntime {
             )));
         };
         self.transient_roots.extend([iterator, next]);
-        let mut index = 0usize;
+        let mut index = 0u64;
         loop {
+            // GroupBy checks k < 2^53 - 1 before the next iterator step.
+            if index >= 9_007_199_254_740_991 {
+                return self.iterator_close(
+                    dom,
+                    iterator,
+                    Err(JsError::type_error(
+                        "groupBy index exceeds maximum safe integer",
+                    )),
+                );
+            }
             let Some(value) = self.iterator_next(dom, iterator, next)? else {
                 return Ok(groups);
             };
+            self.pin_value(&value);
             let arguments = [value.clone(), JsValue::Number(index as f64)];
-            match self.call_with_this(dom, callback, &arguments, JsValue::Undefined) {
-                Ok(key) => self.add_to_group(&mut groups, key, value),
+            let key = match self.call_with_this(dom, callback, &arguments, JsValue::Undefined) {
+                Ok(key) => key,
                 Err(error) => return self.iterator_close(dom, iterator, Err(error)),
+            };
+            let roots = self.transient_roots.len();
+            self.pin_value(&key);
+            let key = match coercion {
+                GroupKeyCoercion::Zero => normalize_zero(key),
+                GroupKeyCoercion::Property => match self.to_property_name(dom, &key) {
+                    Ok(PropertyName::Symbol(symbol)) => JsValue::Symbol(symbol),
+                    Ok(PropertyName::String(name)) => JsValue::String(JsString::from_key(&name)),
+                    Err(error) => return self.iterator_close(dom, iterator, Err(error)),
+                },
+            };
+            self.transient_roots.truncate(roots);
+            let hash_key = CollectionKey::from(&key);
+            if let Some(&position) = positions.get(&hash_key) {
+                groups[position].1.push(value);
+            } else {
+                self.pin_value(&key);
+                positions.insert(hash_key, groups.len());
+                groups.push((key, vec![value]));
             }
             index += 1;
-        }
-    }
-
-    /// `AddValueToKeyedGroup` (ECMA-262 24.1.2.1.1): the item joins the group of
-    /// its key, which is created on first use.
-    fn add_to_group(&mut self, groups: &mut Groups, key: JsValue, value: JsValue) {
-        let key = normalize_zero(key);
-        self.pin_value(&key);
-        self.pin_value(&value);
-        match groups
-            .iter_mut()
-            .find(|(candidate, _)| same_value_zero(candidate, &key))
-        {
-            Some((_, values)) => values.push(value),
-            None => groups.push((key, vec![value])),
         }
     }
 

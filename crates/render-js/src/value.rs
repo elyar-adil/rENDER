@@ -1537,6 +1537,7 @@ pub(crate) enum NativeFunction {
     ObjectEntries,
     ObjectSameValue,
     ObjectFromEntries,
+    ObjectGroupBy,
     ObjectCreate,
     ObjectDefineProperty,
     ObjectDefineProperties,
@@ -10321,6 +10322,7 @@ impl Realm {
             ("entries", NativeFunction::ObjectEntries),
             ("is", NativeFunction::ObjectSameValue),
             ("fromEntries", NativeFunction::ObjectFromEntries),
+            ("groupBy", NativeFunction::ObjectGroupBy),
             ("create", NativeFunction::ObjectCreate),
             ("defineProperty", NativeFunction::ObjectDefineProperty),
             ("defineProperties", NativeFunction::ObjectDefineProperties),
@@ -10363,7 +10365,7 @@ impl Realm {
                 | NativeFunction::ObjectValues
                 | NativeFunction::ObjectEntries
                 | NativeFunction::ObjectFromEntries => Some(1.0),
-                NativeFunction::ObjectSameValue => Some(2.0),
+                NativeFunction::ObjectSameValue | NativeFunction::ObjectGroupBy => Some(2.0),
                 _ => None,
             };
             if let Some(length) = length {

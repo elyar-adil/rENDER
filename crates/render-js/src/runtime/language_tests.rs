@@ -810,6 +810,202 @@ fn a_generator_catch_parameter_may_be_a_destructuring_pattern() {
 }
 
 #[test]
+fn catch_parameter_closures_keep_the_outer_lexical_environment() {
+    assert_eq!(
+        ok(r"
+            let color='outer', first, second;
+            try { throw {}; }
+            catch ({make = () => color}) {
+                first = make;
+                let color = 'inner';
+                second = () => color;
+            }
+            [first(),second(),color].join('|')
+        "),
+        "outer|inner|outer"
+    );
+    assert_eq!(
+        ok(r"
+            let color='outer';
+            function* gen() {
+                try { yield 0; throw {}; }
+                catch ({ make = () => color }) {
+                    let color = 'inner';
+                    yield make;
+                    yield () => color;
+                }
+            }
+            let it = gen(); it.next();
+            let first=it.next().value, second=it.next().value;
+            [first(),second(),it.next().done,color].join('|')
+        "),
+        "outer|inner|true|outer"
+    );
+    assert_eq!(
+        ok(r"
+            let a = 7, result;
+            try { try { throw {}; } catch ({x = y, y = 3}) { result = 'bad'; } }
+            catch(e) { result=e.name; }
+            [a,result].join('|')
+        "),
+        "7|ReferenceError"
+    );
+}
+
+#[test]
+fn try_statement_updates_empty_abrupt_completions_to_undefined() {
+    assert_eq!(
+        ok(r"
+            [
+                eval('17; while (true) { 23; try { break; } finally {} }'),
+                eval('17; while (true) { 23; try { throw 1; } catch { break; } }'),
+                eval('17; while (true) { 23; try {} finally { break; } }'),
+                eval('17; while (true) { 23; try {} finally { 41; break; } }'),
+                eval('17; do { 23; try { continue; } finally {} } while(false)'),
+                eval('17; do { 23; try { 41; } finally { 51; } } while(false)')
+            ].map(String).join('|')
+        "),
+        "undefined|undefined|undefined|41|undefined|41"
+    );
+}
+
+#[test]
+fn debugger_statement_without_active_debugger_preserves_completion() {
+    assert_eq!(ok("42; debugger;"), "42");
+    assert_eq!(ok("function f(){ debugger; return 5; } f()"), "5");
+    assert_eq!(ok("debugger\n23"), "23");
+    for source in [r"deb\u0075gger;", "debugger 1;", "var debugger = 1;"] {
+        assert_eq!(eval(source).unwrap_err().kind(), JsErrorKind::Syntax);
+    }
+}
+
+#[test]
+fn suspended_with_preserves_object_environment_and_hides_temporaries() {
+    assert_eq!(
+        ok(r"
+            var scope = new Proxy({ n: 4, '%t0': 999 }, {
+                has(target, key) {
+                    if (String(key).startsWith('%')) throw 'internal key';
+                    return Reflect.has(target,key);
+                }
+            });
+            function* gen() {
+                var n = 1;
+                with(scope) {
+                    yield n;
+                    yield (yield 10) + n;
+                }
+                yield n;
+            }
+            var it=gen();
+            [it.next().value,it.next().value,it.next(5).value,
+                it.next().value,it.next().done].join('|')
+        "),
+        "4|10|9|1|true"
+    );
+    assert_eq!(
+        ok(r"
+            function* gen() {
+                var n=3;
+                while (true) { with({n:9}) {yield n; break;} }
+                yield n;
+                try { with({n:7}) {yield n; throw 5;} }
+                catch(e){yield n+e}
+            }
+            let it=gen();
+            [it.next().value,it.next().value,it.next().value,
+                it.next().value,it.next().done].join('|')
+        "),
+        "9|3|7|8|true"
+    );
+    assert_eq!(
+        ok(r"
+            [
+              eval('5; do { 6; with({}) {break;} } while(false)'),
+              eval('5; do { 6; with({}) {7;continue;} } while(false)')
+            ].map(String).join('|')
+        "),
+        "undefined|7"
+    );
+}
+
+#[test]
+fn private_reads_and_brand_checks_use_the_resumed_receiver() {
+    assert_eq!(
+        ok(r"
+            class Box {
+                #n=3;
+                static *has(){return #n in (yield)}
+                static *read(){return (yield).#n}
+                *write(){(yield).#n = (yield 'value'); return this.#n;}
+            }
+            let obj=new Box(), a=Box.has(), b=Box.has(), c=Box.read(), d=obj.write();
+            a.next(); b.next(); c.next(); d.next();
+            let res=[a.next(obj).value,b.next({}).value,c.next(obj).value,d.next(obj).value,d.next(8).value];
+            c=Box.read();c.next();
+            try{c.next({});}catch(e){res.push(e.name)}
+            res.join('|')
+        "),
+        "true|false|3|value|8|TypeError"
+    );
+}
+
+#[test]
+fn native_object_group_by_uses_real_property_keys_and_intrinsic_arrays() {
+    assert_eq!(
+        ok(r"
+            let calls = 0, symbol = Symbol('token');
+            let key = { [Symbol.toPrimitive](hint) { calls++; return hint==='string'?'__proto__':'bad'; } };
+            let g=Object.groupBy([1,2,3,4,5,6], (v,i)=>[key,symbol,key,'constructor','\ud800','\ufffd'][i]);
+            let props=Object.getOwnPropertyDescriptor(g,'__proto__');
+            [Object.getPrototypeOf(g)===null, calls, g.__proto__.join(','),g[symbol][0],
+             g.constructor[0],g['\ud800'][0],g['\ufffd'][0],
+             props.enumerable,props.writable,props.configurable,
+             Object.groupBy.name,Object.groupBy.length,
+             Function.prototype.toString.call(Object.groupBy).includes('[native code]')].join('|')
+        "),
+        "true|2|1,3|2|4|5|6|true|true|true|groupBy|2|true"
+    );
+    assert_eq!(
+        ok(r"
+            let save=Object.create, push=Array.prototype.push, log;
+            Object.create=()=>{throw 'created'};
+            Array.prototype.push=()=>{throw 'pushed'};
+            try {let g=Object.groupBy([1,2,3],n=>n%2); log=g[1].join(',')+'|'+g[0].join(',');}
+            finally {Object.create=save;Array.prototype.push=push;}
+            log
+        "),
+        "1,3|2"
+    );
+}
+
+#[test]
+fn grouping_closes_iterators_on_abrupt_callback_and_property_key_conversion() {
+    assert_eq!(
+        ok(r"
+            let log=[];
+            function* values(){try{yield 12; yield 23;}finally{log.push('close')}}
+            let key={ [Symbol.toPrimitive](){log.push('coerce');throw 'key';} };
+            try {Object.groupBy(values(),v=>{log.push(v);return key;});}catch(e){log.push(e)}
+            try {Map.groupBy(values(),v=>{log.push(v);throw 'callback';});}catch(e){log.push(e)}
+            let source={get [Symbol.iterator](){log.push('iterator');return values;}};
+            try {Object.groupBy(source, null);}catch(e){log.push(e.name)}
+            log.join('|')
+        "),
+        "12|coerce|close|key|12|close|callback|TypeError"
+    );
+    assert_eq!(
+        ok(r"
+            let a={}, b={};
+            let map=Map.groupBy([a,b,a,NaN,NaN,-0,0],v=>v);
+            [map.size,map.get(a).length,map.get(b).length,map.get(NaN).length,
+             map.get(0).length,Object.is(Array.from(map.keys())[3],0)].join('|')
+        "),
+        "4|2|1|2|2|true"
+    );
+}
+
+#[test]
 fn for_of_assigns_identifier_member_and_destructuring_targets() {
     assert_eq!(
         ok("var x, out = []; for (x of [1, 2]) out.push(x); out.join()"),

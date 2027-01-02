@@ -377,6 +377,40 @@ fn async_function_returning_a_promise_adopts_its_state() {
 }
 
 #[test]
+fn awaited_private_brand_and_member_reads_survive_garbage_collection() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+                var records=[], resolveGate;
+                class Box {
+                    #n = 7;
+                    static async brand(p){return #n in await p;}
+                    static async read(p){return (await p).#n;}
+                }
+                var box=new Box();
+                Box.brand(new Promise(r=>resolveGate=r)).then(v=>records.push(v));
+                Box.brand(Promise.resolve({})).then(v=>records.push(v));
+                Box.read(Promise.resolve(box)).then(v=>records.push(v));
+                Box.brand(Promise.resolve(null)).catch(e=>records.push(e.name));
+            ",
+        )
+        .expect("private expressions compile");
+    runtime.collect_garbage();
+    runtime
+        .execute(&mut parsed.dom, "resolveGate(box)")
+        .expect("private brand gate resolves");
+    drain_microtasks(&mut runtime, &mut parsed.dom);
+    let result = runtime
+        .execute(&mut parsed.dom, "records.map(String).sort().join('|')")
+        .expect("private records are readable")
+        .value;
+    assert_eq!(result, JsValue::String("7|TypeError|false|true".into()));
+}
+
+#[test]
 fn awaited_promise_reactions_survive_garbage_collection() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);

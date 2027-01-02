@@ -1617,6 +1617,13 @@ impl<'src> Parser<'src> {
             validate_declaration_conflicts(&statements, false, self.strict)?;
             return Ok(Statement::Block(statements));
         }
+        if self.at_contextual("debugger") && !self.current().escaped {
+            // DebuggerStatement has an empty completion when no active
+            // debugger is attached (ECMA-262 14.16). Keep normal ASI rules.
+            self.advance();
+            self.end_statement()?;
+            return Ok(Statement::Block(Vec::new()));
+        }
         let start = self.current().offset;
         if self.take(&TokenKind::Function) {
             let is_generator = self.take(&TokenKind::Star);

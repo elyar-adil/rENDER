@@ -531,3 +531,42 @@ fn native_error_prototype_fallback_uses_foreign_original_intrinsics_after_rebind
         "true"
     );
 }
+
+#[test]
+fn derived_constructor_final_checks_use_the_caller_realm_but_body_errors_do_not() {
+    let (mut dom, mut runtime) = page();
+    let foreign = runtime.create_realm(&mut dom);
+    let global = runtime.realm.global_of(foreign);
+    runtime
+        .realm
+        .set_global("foreign", crate::JsValue::Object(global));
+    run_in(
+        &mut dom,
+        &mut runtime,
+        foreign,
+        r"
+        globalThis.badResult=class extends Object { constructor(){return 0;} };
+        globalThis.missingSuper=class extends Object { constructor(){} };
+        globalThis.badBody=class extends Object { constructor(){null.x;} };
+        globalThis.badThis=class extends Object { constructor(){return this;} };
+        globalThis.valid=class extends Object { constructor(){return {ok:1};} };
+    ",
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+            let rows=[];
+            for(let C of [foreign.badResult,foreign.missingSuper,foreign.badBody,foreign.badThis]){
+                try {new C(); rows.push('bad');}
+                catch(e){rows.push([e instanceof TypeError,e instanceof ReferenceError,
+                    e instanceof foreign.TypeError,e instanceof foreign.ReferenceError].join(','))}
+            }
+            rows.push(new foreign.valid().ok);
+            rows.join('|')
+        "
+        ),
+        "true,false,false,false|false,true,false,false|false,false,true,false|false,false,false,true|1"
+    );
+}

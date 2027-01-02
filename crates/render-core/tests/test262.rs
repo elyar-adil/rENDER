@@ -2090,7 +2090,10 @@ fn parse_metadata(source: &str) -> Result<Metadata, String> {
     let mut in_negative = false;
     // The list whose YAML block sequence (`key:` then `- item` lines) is open.
     let mut block_list: Option<ListKey> = None;
-    for line in body.lines() {
+    // YAML frontmatter recognizes CR, LF and CRLF. The official CR-only
+    // source files must retain their original source bytes during execution;
+    // only split the metadata here so their declared harness includes run.
+    for line in body.split(['\r', '\n']) {
         let line = line.trim();
         if line.is_empty() || line == "---" {
             continue;
@@ -2558,6 +2561,29 @@ language	88	2	0	1	200
         let negative = metadata.negative.expect("negative metadata should exist");
         assert_eq!(negative.phase, "parse");
         assert_eq!(negative.error_type, "SyntaxError");
+    }
+
+    #[test]
+    fn parses_frontmatter_with_cr_lf_and_crlf_line_breaks() {
+        for separator in ["\r", "\n", "\r\n"] {
+            let fixture = [
+                "/*---",
+                "flags: [onlyStrict]",
+                "includes:",
+                "  - helper.js",
+                "negative:",
+                "  phase: runtime",
+                "  type: TypeError",
+                "---*/",
+            ]
+            .join(separator);
+            let metadata = parse_metadata(&fixture).expect("valid frontmatter");
+            assert_eq!(metadata.flags, ["onlyStrict"]);
+            assert_eq!(metadata.includes, ["helper.js"]);
+            let negative = metadata.negative.expect("negative metadata should exist");
+            assert_eq!(negative.phase, "runtime");
+            assert_eq!(negative.error_type, "TypeError");
+        }
     }
 
     #[test]

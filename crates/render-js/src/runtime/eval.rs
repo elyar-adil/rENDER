@@ -2149,16 +2149,19 @@ impl JsRuntime {
                 }
             }
             self.environment.push(Rc::clone(&catch_environment));
+            // CatchClauseEvaluation initializes the parameter environment
+            // before evaluating the Block in its own lexical environment.
+            // Closures created by parameter defaults must not see the
+            // bindings subsequently declared inside the catch body.
             let caught = self
                 .bind_catch_parameter(dom, catch.parameter.as_ref(), value)
-                .and_then(|()| self.instantiate_block_lexicals(&catch.body))
                 .and_then(|()| {
                     if finally.is_some() {
                         self.without_tail_position(|runtime| {
-                            runtime.evaluate_statements(dom, &catch.body)
+                            runtime.evaluate_scoped_statements(dom, &catch.body)
                         })
                     } else {
-                        self.evaluate_statements(dom, &catch.body)
+                        self.evaluate_scoped_statements(dom, &catch.body)
                     }
                 });
             result = self.dispose_scope(dom, &catch_environment, caught);
@@ -2167,10 +2170,14 @@ impl JsRuntime {
         if let Some(finally) = finally {
             match self.evaluate_scoped_statements(dom, finally) {
                 Ok(Completion::Normal(_)) => {}
-                abrupt => return abrupt,
+                abrupt => {
+                    return abrupt.map(|completion| update_empty(completion, &JsValue::Undefined));
+                }
             }
         }
-        result
+        // TryStatement Evaluation applies UpdateEmpty(result, undefined)
+        // even when an abrupt completion came from try, catch or finally.
+        result.map(|completion| update_empty(completion, &JsValue::Undefined))
     }
 
     /// Initializes a `catch` clause's parameter from the thrown value. A pattern
@@ -5958,6 +5965,12 @@ impl JsRuntime {
         object: ObjectId,
         name: &str,
     ) -> Result<bool, JsError> {
+        // Compiler-created coroutine temporaries are not JavaScript
+        // IdentifierNames. A with-object (even a Proxy) must never observe
+        // or shadow them through HasBinding.
+        if name.starts_with('%') {
+            return Ok(false);
+        }
         if !self.property_in(
             dom,
             &JsValue::String((name.to_owned()).into()),
@@ -6397,7 +6410,7 @@ impl JsRuntime {
             })));
         let result = self.evaluate_statement(dom, body);
         self.environment.pop();
-        result
+        result.map(|completion| update_empty(completion, &JsValue::Undefined))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8182,11 +8195,12 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let target_realm = self.call_execution_realm(constructor);
-        if target_realm == self.realm.current_realm() {
-            return self.construct_in_current_realm(dom, constructor, arguments);
+        let caller_realm = self.realm.current_realm();
+        if target_realm == caller_realm {
+            return self.construct_in_current_realm(dom, constructor, arguments, caller_realm);
         }
         let previous_realm = self.realm.enter_realm(target_realm);
-        let result = self.construct_in_current_realm(dom, constructor, arguments);
+        let result = self.construct_in_current_realm(dom, constructor, arguments, caller_realm);
         let result = self.thrown_in_current_realm(result);
         self.realm.enter_realm(previous_realm);
         result
@@ -8197,13 +8211,14 @@ impl JsRuntime {
         dom: &mut Dom,
         constructor: ObjectId,
         arguments: &[JsValue],
+        caller_realm: crate::RealmId,
     ) -> Result<JsValue, JsError> {
         // Constructors recurse through user code just like calls; keep the
         // same depth accounting so runaway `new` chains stay bounded.
         self.consume_step()?;
         self.check_call_depth()?;
         self.calls_active = self.calls_active.saturating_add(1);
-        let result = self.construct_dispatch(dom, constructor, arguments);
+        let result = self.construct_dispatch(dom, constructor, arguments, caller_realm);
         self.calls_active = self.calls_active.saturating_sub(1);
         result
     }
@@ -8350,11 +8365,36 @@ impl JsRuntime {
         self.get_constructor_prototype(dom, target, intrinsic)
     }
 
+    /// ECMA-262 10.2.2: restore the caller's execution context before checking
+    /// a normal derived constructor result. Errors raised within the body stay
+    /// in the constructor's realm; errors from these final checks belong to the
+    /// caller's original intrinsics.
+    fn finish_derived_constructor(
+        &mut self,
+        result: Result<JsValue, JsError>,
+        caller_realm: crate::RealmId,
+    ) -> Result<JsValue, JsError> {
+        let error = match result? {
+            JsValue::Object(instance) => return Ok(JsValue::Object(instance)),
+            JsValue::Undefined => JsError::reference(
+                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+            ),
+            _ => JsError::type_error("derived constructor did not return an object"),
+        };
+        if caller_realm == self.realm.current_realm() {
+            return Err(error);
+        }
+        self.with_realm(caller_realm, |runtime| {
+            runtime.thrown_in_current_realm(Err(error))
+        })
+    }
+
     fn construct_dispatch(
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
         arguments: &[JsValue],
+        caller_realm: crate::RealmId,
     ) -> Result<JsValue, JsError> {
         // `new.target` supplies the instance prototype: a `super()` call from
         // a derived constructor must create an object whose prototype is the
@@ -8681,18 +8721,7 @@ impl JsRuntime {
                                 JsValue::Undefined,
                                 true,
                             );
-                            match result {
-                                Ok(JsValue::Object(instance)) => Ok(JsValue::Object(instance)),
-                                // ECMA-262 9.2.2 step 12: an undefined result returns
-                                // GetThisBinding(), which throws while `this` is unset.
-                                Ok(JsValue::Undefined) => Err(JsError::reference(
-                                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
-                                )),
-                                Ok(_) => Err(JsError::type_error(
-                                    "derived constructor did not return an object",
-                                )),
-                                Err(error) => Err(error),
-                            }
+                            self.finish_derived_constructor(result, caller_realm)
                         } else {
                             self.ensure_heap_capacity(1)?;
                             let prototype = Some(self.get_constructor_prototype(

@@ -46,21 +46,6 @@
   define(Number, 'parseFloat', parseFloat);
   define(Number, 'parseInt', parseInt);
 
-  // ---------------------------------------------------------------- Object
-  // Object.is and Object.fromEntries are native, non-constructible methods.
-  define(Object, 'groupBy', function groupBy(items, callback) {
-    if (items === null || items === undefined) throw new TypeError('Object.groupBy called on null or undefined');
-    if (typeof callback !== 'function') throw new TypeError(String(callback) + ' is not a function');
-    var groups = Object.create(null);
-    var index = 0;
-    for (var item of items) {
-      var key = callback(item, index++);
-      if (!(key in groups)) groups[key] = [];
-      groups[key].push(item);
-    }
-    return groups;
-  });
-
   // ---------------------------------------------------------------- timers
   // `setImmediate`/`clearImmediate` are deliberately absent: the web platform
   // (Chrome, Firefox, Safari) does not expose them. Sites feature-detect them;

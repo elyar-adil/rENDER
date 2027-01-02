@@ -216,6 +216,7 @@ impl JsRuntime {
                 arguments.get(1).unwrap_or(&JsValue::Undefined),
             ))),
             NativeFunction::ObjectFromEntries => self.object_from_entries(dom, arguments),
+            NativeFunction::ObjectGroupBy => self.object_group_by(dom, arguments),
             NativeFunction::ObjectCreate => self.object_create(dom, arguments),
             NativeFunction::ObjectDefineProperty => self.object_define_property(dom, arguments),
             NativeFunction::ObjectDefineProperties => self.object_define_properties(dom, arguments),
