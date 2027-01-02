@@ -1214,7 +1214,7 @@ impl<'src> Lexer<'src> {
                     .ok_or_else(|| JsError::syntax("unterminated string escape", self.offset))?;
                 self.advance();
                 let escaped = match escaped {
-                    '\n' => continue,
+                    '\n' | '\u{2028}' | '\u{2029}' => continue,
                     '\r' => {
                         if self.peek() == Some('\n') {
                             self.advance();
@@ -1368,7 +1368,7 @@ impl<'src> Lexer<'src> {
                     })?;
                     self.advance();
                     let escaped = match escaped {
-                        '\n' => continue,
+                        '\n' | '\u{2028}' | '\u{2029}' => continue,
                         '\r' => {
                             if self.peek() == Some('\n') {
                                 self.advance();

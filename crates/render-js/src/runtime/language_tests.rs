@@ -4920,3 +4920,13 @@ fn sloppy_for_in_initializer_runs_once_before_enumeration_and_var_is_global() {
         "a|b|1|-1|catch|property|undefined|undefined"
     );
 }
+
+#[test]
+fn unicode_line_continuations_in_string_and_template_literals_are_empty() {
+    assert_eq!(
+        ok("['a\\\u{2028}b','a\\\u{2029}b',`a\\\u{2028}b`,`a\\\u{2029}b`].join(',')"),
+        "ab,ab,ab,ab"
+    );
+    // Unescaped Unicode separators are valid string characters.
+    assert_eq!(ok("'a\u{2028}b'.length"), "3");
+}

@@ -197,6 +197,13 @@ impl JsRuntime {
                         return;
                     }
                 }
+                Ok(CoStep::YieldDelegateResult(_)) => {
+                    let error =
+                        JsError::type_error("synchronous yield delegation in an async generator");
+                    let reason = self.error_value(&error);
+                    self.async_generator_finish(dom, id, Err(reason));
+                    return;
+                }
                 Ok(CoStep::Complete(value)) => {
                     self.async_generator_finish(dom, id, Ok(value));
                     return;
