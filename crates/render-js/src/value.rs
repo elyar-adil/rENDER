@@ -3240,6 +3240,12 @@ pub(crate) enum ObjectHost {
         module: String,
         deferred: bool,
     },
+    /// Report an actual asynchronous module-script rejection in its child window.
+    FrameModuleRejection {
+        frame: render_dom::NodeId,
+        generation: u64,
+        realm: RealmId,
+    },
     /// The fulfilment reaction of `ShadowRealm.prototype.importValue`: given the
     /// namespace of the loaded module, it returns the export `export_name`,
     /// wrapped for `realm`, the caller's realm.
@@ -3557,6 +3563,7 @@ impl ObjectHost {
                 | Self::AsyncResume { .. }
                 | Self::AsyncFromSyncValue { .. }
                 | Self::AsyncFromSyncClose { .. }
+                | Self::FrameModuleRejection { .. }
                 | Self::DisposeAwaitResume { .. }
                 | Self::SuppressedErrorConstructor
                 | Self::DisposableStackConstructor(_)

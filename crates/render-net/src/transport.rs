@@ -300,6 +300,10 @@ pub struct FetchRequest {
     pub byte_range: Option<ByteRange>,
     /// Optional validators used for conditional cache revalidation.
     pub cache_validators: Option<CacheValidators>,
+    /// Whether this individual request may follow an HTTP redirect.
+    /// A security-sensitive embedder can prohibit the next network hop
+    /// without changing the shared connection pool or other requests.
+    pub follow_redirects: bool,
 }
 
 impl FetchRequest {
@@ -315,6 +319,7 @@ impl FetchRequest {
             cookie: None,
             byte_range: None,
             cache_validators: None,
+            follow_redirects: true,
         }
     }
 
@@ -428,6 +433,14 @@ impl FetchRequest {
     #[must_use]
     pub fn with_cache_validators(mut self, validators: CacheValidators) -> Self {
         self.cache_validators = (!validators.is_empty()).then_some(validators);
+        self
+    }
+
+    /// Prohibit redirect target requests for this transfer. Redirect responses
+    /// fail before the transport follows their Location or attaches hop cookies.
+    #[must_use]
+    pub const fn without_redirects(mut self) -> Self {
+        self.follow_redirects = false;
         self
     }
 
@@ -2364,6 +2377,9 @@ impl HttpTransport {
 
             let status = HttpStatus(response.status());
             let mut headers = response.headers();
+            if is_redirect_status(status) && !request.follow_redirects {
+                return Err(FetchError::RedirectLimitExceeded { limit: 0 });
+            }
             if is_redirect_status(status)
                 && self.config.redirect_limit > 0
                 && let Some(location) = header_text(&headers, "location")

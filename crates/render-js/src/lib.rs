@@ -36,8 +36,9 @@ pub use bigint::JsBigInt;
 pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
     ElementMetrics, ElementRect, ElementScrollOffsets, FetchCredentials, FetchOutcome,
-    FormSubmissionRequest, GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime,
-    ModuleLoader, NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry,
+    FormSubmissionRequest, GeometryHost, GeometrySnapshot, HistoryRequest, InlineModuleSource,
+    JsMicrotask, JsRuntime, ModuleLoader, NavigationRequest, NestedScriptAudit,
+    NestedScriptAuditRecord, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry,
     TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
@@ -377,6 +378,14 @@ impl CompiledScript {
         self.module
             .as_ref()
             .map_or(&[], |module| module.requests.as_slice())
+    }
+
+    /// Whether a static import or re-export contains nonempty attributes.
+    #[must_use]
+    pub fn has_module_import_attributes(&self) -> bool {
+        self.module
+            .as_ref()
+            .is_some_and(|module| module.has_import_attributes)
     }
 
     #[must_use]

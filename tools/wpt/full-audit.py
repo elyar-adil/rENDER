@@ -8,6 +8,9 @@ can replace them later without changing the inventory.
 """
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
+import threading
 import hashlib
 import json
 import os
@@ -19,6 +22,7 @@ import urllib.request
 
 import browser_reftest
 import browser_testharness
+import browser_test262
 
 PIN = "c7fdee80f3f17b4e9813964916afdfd57ace863f"
 MANIFEST_URL = "https://wpt.fyi/api/manifest?sha=" + PIN
@@ -87,7 +91,7 @@ def adapter(kind, source, url, data):
     }.get(kind, "generated, secure, server-substituted or unsupported test context")
 
 
-def index(manifest, browser_profile=False, browser_harness_profile=False):
+def index(manifest, browser_profile=False, browser_harness_profile=False, browser_test262_profile=False):
     if manifest.get("version") != 9 or not isinstance(manifest.get("items"), dict):
         raise ValueError("unexpected official WPT manifest schema")
     records = []
@@ -105,12 +109,16 @@ def index(manifest, browser_profile=False, browser_harness_profile=False):
                 a, ref, reason = adapter(kind, source, url, data)
                 browser = None
                 browser_harness = None
+                embedded_test262 = None
                 if browser_profile and kind == "reftest":
                     browser, reason = browser_reftest.metadata(kind, source, url, data)
                     a, ref = ("browser-reftest" if browser else None), None
                 if browser_harness_profile and kind=="testharness":
                     browser_harness, reason = browser_testharness.metadata(kind,source,url,data)
                     a, ref = ("browser-testharness" if browser_harness else None), None
+                if browser_test262_profile and kind == "test262":
+                    embedded_test262, reason = browser_test262.metadata(kind,source,url,data)
+                    a, ref = ("browser-test262" if embedded_test262 else None), None
                 block = "/".join(source.split("/")[:2])
                 ident = hashlib.sha256(f"{kind}\0{source}\0{i}\0{url}".encode()).hexdigest()
                 record = dict(id=ident, kind=kind, source=source, url=url,
@@ -119,6 +127,8 @@ def index(manifest, browser_profile=False, browser_harness_profile=False):
                     record["browser"] = browser
                 if browser_harness is not None:
                     record["browser_harness"] = browser_harness
+                if embedded_test262 is not None:
+                    record["browser_test262"] = embedded_test262
                 records.append(record)
     if not records or len({r["id"] for r in records}) != len(records):
         raise ValueError("empty or duplicate manifest inventory")
@@ -216,6 +226,65 @@ def select_rows(plan, blocks, shards, shard):
     return [r for r in selected if int(r["id"], 16) % shards == shard]
 
 
+def independent_browser_cases(rows, root, binary, handler, driver_type, timeout, jobs):
+    """Stream genuine independent browser cases from bounded host lanes.
+
+    Each lane has its own loopback origin, driver, report token, request log
+    and reference cache. The real browser starts a fresh process per case as
+    before. We only change scheduling; never test bytes, IDs, or verdicts.
+    The caller writes every result before processing the next completed case.
+    """
+    if jobs == 1:
+        with browser_reftest.server(root, handler) as host:
+            driver = driver_type(host, binary)
+            for row in rows:
+                yield row, driver.case(row, timeout)
+        return
+
+    local = threading.local()
+    scopes = []
+    lock = threading.Lock()
+
+    def evaluate(row):
+        if not hasattr(local, "driver"):
+            scope = browser_reftest.server(root, handler)
+            host = scope.__enter__()
+            try:
+                local.driver = driver_type(host, binary)
+            except BaseException:
+                scope.__exit__(*sys.exc_info())
+                raise
+            with lock:
+                scopes.append(scope)
+        return local.driver.case(row, timeout)
+
+    first_error = None
+    try:
+        with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="wpt-case") as pool:
+            futures = {pool.submit(evaluate, row): row for row in rows}
+            for future in as_completed(futures):
+                row = futures[future]
+                try:
+                    value = future.result()
+                except Exception as error:
+                    # Preserve the original ID and actual infrastructure
+                    # failure, not a missing or optimistic verdict. Raise at
+                    # the end as well so workflow failures remain visible.
+                    if first_error is None:
+                        first_error = error
+                    value = dict(outcome="infrastructure",
+                        evidence={"reason": "independent native adapter failed",
+                                  "error_type": type(error).__name__, "detail": str(error)})
+                yield row, value
+    finally:
+        # Worker threads have joined before loopback services are fully
+        # stopped; no shared reporter state can leak across lanes.
+        for scope in scopes:
+            scope.__exit__(None, None, None)
+    if first_error is not None:
+        raise RuntimeError("an independent native adapter lane failed") from first_error
+
+
 def run(args):
     rows = select_rows(read_rows(args.plan), args.block, args.shards, args.shard)
     root = args.root.resolve()
@@ -245,28 +314,39 @@ def run(args):
                 report(r, dict(outcome="not_run",evidence={"reason":r["reason"]}))
         browser_rows=[r for r in rows if r["adapter"]=="browser-reftest"]
         if args.browser_reftest and browser_rows:
-            # one local proxy and a reference-only screenshot cache for this
-            # block; the engine starts with independent page state per URL.
-            with browser_reftest.server(root) as host:
-                driver=browser_reftest.Driver(host,args.browser_reftest)
-                for i,r in enumerate(browser_rows):
-                    report(r,driver.case(r,args.timeout))
-                    if i==0 or (i+1)%32==0:
-                        print(f"browser-reftest: {i+1}/{len(browser_rows)}",flush=True)
+            results=independent_browser_cases(browser_rows,root,args.browser_reftest,None,
+                browser_reftest.Driver,args.timeout,getattr(args,"browser_jobs",1))
+            for i,(r,value) in enumerate(results):
+                report(r,value)
+                if i==0 or (i+1)%32==0:
+                    print(f"browser-reftest: {i+1}/{len(browser_rows)}",flush=True)
         else:
             for r in browser_rows:
                 report(r,dict(outcome="not_run",evidence={"reason":"browser adapter unavailable"}))
         harness_rows=[r for r in rows if r["adapter"]=="browser-testharness"]
         if args.browser_testharness and harness_rows:
-            with browser_reftest.server(root,browser_testharness.HarnessHandler) as host:
-                driver=browser_testharness.Driver(host,args.browser_testharness)
-                for i,r in enumerate(harness_rows):
-                    report(r,driver.case(r,args.timeout))
-                    if i==0 or (i+1)%32==0:
-                        print(f"browser-testharness: {i+1}/{len(harness_rows)}",flush=True)
+            results=independent_browser_cases(harness_rows,root,args.browser_testharness,
+                browser_testharness.HarnessHandler,browser_testharness.Driver,args.timeout,
+                getattr(args,"browser_jobs",1))
+            for i,(r,value) in enumerate(results):
+                report(r,value)
+                if i==0 or (i+1)%32==0:
+                    print(f"browser-testharness: {i+1}/{len(harness_rows)}",flush=True)
         else:
             for r in harness_rows:
                 report(r,dict(outcome="not_run",evidence={"reason":"browser harness adapter unavailable"}))
+        test262_rows=[r for r in rows if r["adapter"]=="browser-test262"]
+        if getattr(args,"browser_test262",None) and test262_rows:
+            results=independent_browser_cases(test262_rows,root,args.browser_test262,
+                browser_test262.Handler,browser_test262.Driver,args.timeout,
+                getattr(args,"browser_jobs",1))
+            for i,(r,value) in enumerate(results):
+                report(r,value)
+                if i==0 or (i+1)%32==0:
+                    print(f"browser-test262: {i+1}/{len(test262_rows)}",flush=True)
+        else:
+            for r in test262_rows:
+                report(r,dict(outcome="not_run",evidence={"reason":"embedded Test262 native adapter unavailable"}))
         for kind, binary in [("static-reftest", args.reftest),("offline-testharness", args.harness)]:
             subset = [r for r in rows if r["adapter"]==kind]
             if not binary:
@@ -300,6 +380,8 @@ def validate_records(expected, files, commit):
                 browser_reftest.validate_pass(original,r["evidence"])
             if r["outcome"]=="pass" and r["adapter"]=="browser-testharness":
                 browser_testharness.validate_pass(original,r["evidence"])
+            if r["outcome"]=="pass" and r["adapter"]=="browser-test262":
+                browser_test262.validate_pass(original,r["evidence"])
             evidence[r["id"]]=r
     return evidence
 
@@ -326,17 +408,17 @@ def summarize(plan, files, commit):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     subs=parser.add_subparsers(dest="cmd",required=True)
-    p=subs.add_parser("index");p.add_argument("--manifest",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--fetch",action="store_true");p.add_argument("--browser-profile",action="store_true");p.add_argument("--browser-harness-profile",action="store_true")
-    p=subs.add_parser("run");p.add_argument("--plan",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--block",action="append");p.add_argument("--shards",type=int,default=1);p.add_argument("--shard",type=int,default=0);p.add_argument("--batch",type=int,default=32);p.add_argument("--timeout",type=int,default=150);p.add_argument("--reftest",type=Path);p.add_argument("--harness",type=Path);p.add_argument("--browser-reftest",type=Path);p.add_argument("--browser-testharness",type=Path);p.add_argument("--resume",action="store_true")
+    p=subs.add_parser("index");p.add_argument("--manifest",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--fetch",action="store_true");p.add_argument("--browser-profile",action="store_true");p.add_argument("--browser-harness-profile",action="store_true");p.add_argument("--browser-test262-profile",action="store_true")
+    p=subs.add_parser("run");p.add_argument("--plan",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--block",action="append");p.add_argument("--shards",type=int,default=1);p.add_argument("--shard",type=int,default=0);p.add_argument("--batch",type=int,default=32);p.add_argument("--timeout",type=int,default=150);p.add_argument("--reftest",type=Path);p.add_argument("--harness",type=Path);p.add_argument("--browser-reftest",type=Path);p.add_argument("--browser-testharness",type=Path);p.add_argument("--browser-test262",type=Path);p.add_argument("--browser-jobs",type=int,default=1);p.add_argument("--resume",action="store_true")
     p=subs.add_parser("summarize");p.add_argument("--plan",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--require-full",action="store_true");p.add_argument("--require-records",action="store_true");p.add_argument("results",nargs="*",type=Path)
     args=parser.parse_args()
     if args.cmd=="index":
         if args.fetch: print("manifest sha256",fetch(args.manifest))
-        rows=index(json.loads(args.manifest.read_text()),args.browser_profile,args.browser_harness_profile)
+        rows=index(json.loads(args.manifest.read_text()),args.browser_profile,args.browser_harness_profile,args.browser_test262_profile)
         write_rows(args.out,rows)
         print("official manifest variants",len(rows),"by type",dict(collections.Counter(r["kind"] for r in rows)))
     elif args.cmd=="run":
-        if not 0<=args.shard<args.shards or args.batch<1:parser.error("invalid shard/batch")
+        if not 0<=args.shard<args.shards or args.batch<1 or not 1<=args.browser_jobs<=8:parser.error("invalid shard/batch/browser jobs")
         run(args)
     else:
         summary=summarize(list(read_rows(args.plan)),args.results,args.commit)

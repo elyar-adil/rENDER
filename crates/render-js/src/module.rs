@@ -47,6 +47,9 @@ pub(crate) struct ModuleInfo {
     /// Each distinct `(specifier, phase)` request in source order: the order in
     /// which module evaluation visits a module's dependencies.
     pub(crate) request_phases: Vec<(String, ImportPhase)>,
+    /// The parser observed at least one import/export attribute. Embedders
+    /// without attribute-aware fetching may reject before loading dependencies.
+    pub(crate) has_import_attributes: bool,
     pub(crate) imports: Vec<ImportEntry>,
     /// `(exported name, local binding name)`.
     pub(crate) local_exports: Vec<(String, String)>,
