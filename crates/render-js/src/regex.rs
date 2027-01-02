@@ -24,14 +24,17 @@
 //! Under the `v` flag a class is ECMA-262 set notation: nested classes, the
 //! `&&` intersection and `--` subtraction, and `\q{…}` class strings. A class
 //! that may contain strings matches its longest strings first, then single
-//! characters. The properties of strings other than `Emoji_Keycap_Sequence`
-//! have no data here, so they are rejected when the literal is evaluated.
+//! characters, and then the empty string. The seven Unicode string properties
+//! use the complete pinned Unicode Emoji 17.0 UTS #51 data.
 //!
 //! Explicitly rejected with a syntax error rather than misinterpreted: a
 //! property name outside [`property`]'s table.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
+
+mod emoji_string_data;
 
 use crate::utf16::JsString;
 
@@ -50,13 +53,6 @@ impl RegexSyntaxError {
         Self {
             message: message.into(),
             unsupported: false,
-        }
-    }
-
-    fn unsupported(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            unsupported: true,
         }
     }
 }
@@ -184,6 +180,7 @@ enum Node {
         negated: bool,
         items: Vec<ClassItem>,
     },
+    ClassStrings(Arc<ClassStrings>),
     Sequence(Vec<Node>),
     Alternative(Vec<Node>),
     Group {
@@ -424,6 +421,7 @@ impl Matcher<'_> {
                 let length = self.single_length(node, position)?;
                 next(self, self.step(position, length))
             }
+            Node::ClassStrings(set) => self.match_class_strings(set, position, next),
             Node::AnchorStart => {
                 let at_start = position == 0
                     || (self.flags.multiline
@@ -643,6 +641,68 @@ impl Matcher<'_> {
             self.captures = saved;
         }
         result
+    }
+
+    /// Try all matching strings by decreasing code point length. Their
+    /// endpoints are a single trie path, so order is independent of how the
+    /// data or set expression was authored. Then try the character and empty
+    /// alternatives (ECMA-262 `CharacterSetMatcher`).
+    fn match_class_strings(
+        &mut self,
+        set: &ClassStrings,
+        position: usize,
+        next: &mut Continuation<'_>,
+    ) -> Option<()> {
+        let trie = set.trie(self.backward, self.flags.ignore_case);
+        let mut node = 0;
+        let mut cursor = position;
+        let mut ends = Vec::new();
+        while !trie.0[node].edges.is_empty() {
+            let Some((point, length)) = self.read_point(cursor) else {
+                break;
+            };
+            let point = if self.flags.ignore_case {
+                canonicalize(point, true)
+            } else {
+                point
+            };
+            let Ok(edge) = trie.0[node]
+                .edges
+                .binary_search_by_key(&point, |edge| edge.0)
+            else {
+                break;
+            };
+            self.tick()?;
+            node = trie.0[node].edges[edge].1;
+            cursor = self.step(cursor, length);
+            if trie.0[node].terminal {
+                ends.push(cursor);
+            }
+        }
+        for end in ends.into_iter().rev() {
+            if let Some(result) = next(self, end) {
+                return Some(result);
+            }
+        }
+        if let Some((point, length)) = self.read_point(position)
+            && class_contains(&set.items, point, self.flags)
+            && let Some(result) = next(self, self.step(position, length))
+        {
+            return Some(result);
+        }
+        if set.empty {
+            next(self, position)
+        } else {
+            None
+        }
+    }
+
+    fn read_point(&self, position: usize) -> Option<(u32, usize)> {
+        if self.backward {
+            code_point_before(self.input, position, self.flags.unicode)
+        } else {
+            code_point_at(self.input, position, self.flags.unicode)
+        }
     }
 
     /// The length of the single character `node` matches at `position`, if it
@@ -1226,24 +1286,12 @@ struct ClassValue {
     items: Vec<ClassItem>,
     strings: BTreeSet<Vec<u32>>,
     may_contain_strings: bool,
-    /// A property of strings whose strings this engine has no data for. It is
-    /// an early error inside a negated class, and otherwise fails when the
-    /// literal is evaluated (see [`finish_set`]).
-    unsupported: Option<String>,
 }
 
 impl ClassValue {
     fn of_item(item: ClassItem) -> Self {
         Self {
             items: vec![item],
-            ..Self::default()
-        }
-    }
-
-    fn unsupported_strings(name: String) -> Self {
-        Self {
-            may_contain_strings: true,
-            unsupported: Some(name),
             ..Self::default()
         }
     }
@@ -1265,7 +1313,6 @@ impl ClassValue {
         self.items.extend(other.items);
         self.strings.extend(other.strings);
         self.may_contain_strings |= other.may_contain_strings;
-        self.unsupported = self.unsupported.take().or(other.unsupported);
     }
 
     /// This set as one operand of an intersection or subtraction.
@@ -1278,9 +1325,6 @@ impl ClassValue {
 
     fn intersection(operands: Vec<Self>) -> Self {
         let may_contain_strings = operands.iter().all(|operand| operand.may_contain_strings);
-        let unsupported = operands
-            .iter()
-            .find_map(|operand| operand.unsupported.clone());
         let strings = operands
             .iter()
             .map(|operand| operand.strings.clone())
@@ -1295,7 +1339,6 @@ impl ClassValue {
             )],
             strings,
             may_contain_strings,
-            unsupported,
         }
     }
 
@@ -1304,9 +1347,6 @@ impl ClassValue {
         let may_contain_strings = operands
             .first()
             .is_some_and(|first| first.may_contain_strings);
-        let unsupported = operands
-            .iter()
-            .find_map(|operand| operand.unsupported.clone());
         let mut strings = operands
             .first()
             .map(|first| first.strings.clone())
@@ -1320,7 +1360,6 @@ impl ClassValue {
             )],
             strings,
             may_contain_strings,
-            unsupported,
         }
     }
 }
@@ -1340,50 +1379,133 @@ impl SetMember {
     }
 }
 
-/// The node for a finished `v`-mode set. A property of strings without data is
-/// an unsupported construct, reported when the literal is evaluated.
-fn finish_set(value: ClassValue) -> Result<Node, RegexSyntaxError> {
-    match value.unsupported {
-        Some(name) => Err(RegexSyntaxError::unsupported(format!(
-            "the property of strings {name} is not supported"
-        ))),
-        None => Ok(class_value_node(value)),
+/// The finite set of class strings is indexed in matching order. Matching one
+/// emoji must not scan thousands of unrelated alternatives. A forward and a
+/// backward trie share the same semantic set, and optional folded indexes
+/// preserve scoped /i behavior without changing the ordinary class hot path.
+#[derive(Clone, Debug, Default)]
+struct StringTrieNode {
+    edges: Vec<(u32, usize)>,
+    terminal: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StringTrie(Vec<StringTrieNode>);
+
+impl StringTrie {
+    fn new(strings: &BTreeSet<Vec<u32>>, backward: bool, folded: bool) -> Self {
+        let mut nodes = vec![StringTrieNode::default()];
+        for string in strings {
+            if string.is_empty() {
+                continue;
+            }
+            let mut index = 0;
+            for i in 0..string.len() {
+                let point = string[if backward { string.len() - 1 - i } else { i }];
+                let point = if folded {
+                    canonicalize(point, true)
+                } else {
+                    point
+                };
+                index = match nodes[index]
+                    .edges
+                    .binary_search_by_key(&point, |edge| edge.0)
+                {
+                    Ok(offset) => nodes[index].edges[offset].1,
+                    Err(offset) => {
+                        let next = nodes.len();
+                        nodes[index].edges.insert(offset, (point, next));
+                        nodes.push(StringTrieNode::default());
+                        next
+                    }
+                };
+            }
+            nodes[index].terminal = true;
+        }
+        Self(nodes)
     }
 }
 
-/// The node that matches a `v`-mode set. A set with strings tries each string,
-/// longest first, and then a single character of its code points.
+#[derive(Debug)]
+struct ClassStrings {
+    forward: StringTrie,
+    backward: StringTrie,
+    folded: Option<(StringTrie, StringTrie)>,
+    items: Vec<ClassItem>,
+    empty: bool,
+}
+
+impl ClassStrings {
+    fn new(value: ClassValue) -> Self {
+        let needs_folded = value
+            .strings
+            .iter()
+            .flatten()
+            .any(|&point| canonicalize(point, true) != point);
+        Self {
+            forward: StringTrie::new(&value.strings, false, false),
+            backward: StringTrie::new(&value.strings, true, false),
+            folded: needs_folded.then(|| {
+                (
+                    StringTrie::new(&value.strings, false, true),
+                    StringTrie::new(&value.strings, true, true),
+                )
+            }),
+            items: value.items,
+            empty: value.strings.contains(&Vec::new()),
+        }
+    }
+
+    fn trie(&self, backward: bool, ignore_case: bool) -> &StringTrie {
+        if ignore_case && let Some((forward, reverse)) = &self.folded {
+            return if backward { reverse } else { forward };
+        }
+        if backward {
+            &self.backward
+        } else {
+            &self.forward
+        }
+    }
+}
+
 fn class_value_node(value: ClassValue) -> Node {
     if value.strings.is_empty() {
-        return Node::Class {
+        Node::Class {
             negated: false,
             items: value.items,
-        };
+        }
+    } else {
+        Node::ClassStrings(Arc::new(ClassStrings::new(value)))
     }
-    let mut strings: Vec<Vec<u32>> = value.strings.into_iter().collect();
-    strings.sort_by_key(|text| std::cmp::Reverse(text.len()));
-    let mut branches: Vec<Node> = strings
-        .into_iter()
-        .map(|text| {
-            if text.is_empty() {
-                Node::Empty
-            } else {
-                Node::Sequence(text.into_iter().map(Node::Literal).collect())
-            }
-        })
-        .collect();
-    branches.push(Node::Class {
-        negated: false,
-        items: value.items,
-    });
-    Node::Alternative(branches)
 }
 
-/// `Emoji_Keycap_Sequence` (ECMA-262 table 70): `[0-9#*]` then U+FE0F, U+20E3.
-fn keycap_sequences() -> ClassValue {
-    let mut value = ClassValue::default();
-    for base in "#*0123456789".chars() {
-        value.add_alternative(vec![u32::from(base), 0xfe0f, 0x20e3]);
+/// Complete UTS #51 string properties. `RGI_Emoji` is their specified union,
+/// not an approximation based on `Emoji_Presentation` or all regional flags.
+fn emoji_property(name: &str) -> ClassValue {
+    let indexes: &[usize] = match name {
+        "Basic_Emoji" => &[0],
+        "Emoji_Keycap_Sequence" => &[1],
+        "RGI_Emoji_Flag_Sequence" => &[2],
+        "RGI_Emoji_Modifier_Sequence" => &[3],
+        "RGI_Emoji_Tag_Sequence" => &[4],
+        "RGI_Emoji_ZWJ_Sequence" => &[5],
+        "RGI_Emoji" => &[0, 1, 2, 3, 4, 5],
+        _ => unreachable!("recognized string property"),
+    };
+    let mut value = ClassValue {
+        may_contain_strings: true,
+        ..ClassValue::default()
+    };
+    for &index in indexes {
+        let (ranges, strings) = emoji_string_data::PROPERTIES[index];
+        value.items.extend(
+            ranges
+                .iter()
+                .map(|&(start, end)| ClassItem::Range(start, end)),
+        );
+        value
+            .strings
+            .extend(strings.iter().map(|text| text.to_vec()));
     }
     value
 }
@@ -1827,7 +1949,7 @@ impl PatternParser<'_> {
 
     fn class(&mut self) -> Result<Node, RegexSyntaxError> {
         if self.unicode_sets {
-            return finish_set(self.bracketed_class()?);
+            return Ok(class_value_node(self.bracketed_class()?));
         }
         let negated = self.eat('^');
         let mut items = Vec::new();
@@ -1901,7 +2023,9 @@ impl PatternParser<'_> {
                 negated: false,
                 items: vec![shorthand_item(character)],
             }),
-            'p' | 'P' if self.unicode_sets => finish_set(self.property_set(character == 'p')?),
+            'p' | 'P' if self.unicode_sets => {
+                Ok(class_value_node(self.property_set(character == 'p')?))
+            }
             'p' | 'P' if self.unicode => {
                 let property = self.property_escape()?;
                 Ok(Node::Class {
@@ -2076,10 +2200,7 @@ impl PatternParser<'_> {
                     "\\P{{{name}}} cannot name a property of strings"
                 )));
             }
-            return Ok(match name.as_str() {
-                "Emoji_Keycap_Sequence" => keycap_sequences(),
-                _ => ClassValue::unsupported_strings(name),
-            });
+            return Ok(emoji_property(&name));
         }
         let property = property::Property::parse(&name)
             .ok_or_else(|| RegexSyntaxError::new(format!("invalid unicode property {name:?}")))?;
@@ -3010,6 +3131,41 @@ mod tests {
     }
 
     #[test]
+    fn emoji_string_properties_match_complete_sequences_and_set_operations() {
+        assert_eq!(matches(r"^\p{Basic_Emoji}$", "v", "©️"), Some((0, 2)));
+        assert_eq!(matches(r"^\p{Basic_Emoji}$", "v", "©"), None);
+        assert_eq!(
+            matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇨🇳"),
+            Some((0, 4))
+        );
+        assert_eq!(matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇦🇦"), None);
+        assert_eq!(
+            matches(r"^\p{RGI_Emoji_Modifier_Sequence}$", "v", "👍🏽"),
+            Some((0, 4))
+        );
+        assert_eq!(
+            matches(r"^\p{RGI_Emoji_ZWJ_Sequence}$", "v", "👩‍🔬"),
+            Some((0, 5))
+        );
+        assert_eq!(matches(r"^\p{RGI_Emoji}+$", "v", "🇨🇳👍🏽👩‍🔬©️"), Some((0, 15)));
+        assert_eq!(
+            matches(r"^[\p{RGI_Emoji}&&\q{👩‍🔬|ab}]$", "v", "👩‍🔬"),
+            Some((0, 5))
+        );
+        assert_eq!(
+            matches(r"^[\p{RGI_Emoji}--\p{RGI_Emoji_Flag_Sequence}]$", "v", "🇨🇳"),
+            None
+        );
+        assert_eq!(
+            matches(r"(?<=\p{RGI_Emoji_ZWJ_Sequence})!", "v", "👩‍🔬!"),
+            Some((5, 6))
+        );
+        assert_eq!(matches(r"[\q{A|Ab|abc}]", "vi", "ABC"), Some((0, 3)));
+        assert_eq!(matches(r"[\q{|a}]", "v", "a"), Some((0, 1)));
+        assert_eq!(matches(r"[\q{ab|abc}]c", "v", "abc"), Some((0, 3)));
+    }
+
+    #[test]
     fn class_set_early_errors_and_property_of_strings_rules() {
         for pattern in [
             "[(]",
@@ -3039,10 +3195,9 @@ mod tests {
                 "/{pattern}/v must be accepted"
             );
         }
-        // A property of strings the engine has no data for is accepted here and
-        // fails when the literal is evaluated.
+        // The string property compiles with complete Unicode 17.0 data.
         assert!(validate(r"[\p{Basic_Emoji}]", "v").is_ok());
-        assert!(compile(r"[\p{Basic_Emoji}]", "v").is_err());
+        assert!(compile(r"[\p{Basic_Emoji}]", "v").is_ok());
         // Inside a negated class it is still an early error.
         assert!(validate(r"[^\p{Basic_Emoji}]", "v").is_err());
         // Without v, these are ordinary syntax errors or ordinary characters.
