@@ -906,6 +906,7 @@ impl Solver<'_> {
             } else {
                 None
             };
+        let parent_forced_width = forced_content_width.is_some();
         let forced_content_width = forced_content_width.or(positioned_content_width);
         let mut content_width = forced_content_width.unwrap_or_else(|| {
             specified_width.map_or_else(
@@ -939,7 +940,17 @@ impl Solver<'_> {
                 self.table_content_width(node_id, style, content_width, specified_width.is_some());
         }
 
-        if forced_content_width.is_some() {
+        // CSS 2.2 §10.4: if min/max-width changes the provisional
+        // width, solve the horizontal constraint again using that width.
+        // An absolutely positioned auto width with both definite insets
+        // initially treats auto margins as zero, but a size cap/floor
+        // changes that equation just like a specified width. Keep genuine
+        // parent-forced flex/grid sizes on their original margin path.
+        let positioned_width_clamped = !parent_forced_width
+            && positioned_content_width
+                .is_some_and(|width| width.to_bits() != content_width.to_bits());
+        if parent_forced_width || (positioned_content_width.is_some() && !positioned_width_clamped)
+        {
             margin_left.value = if margin_left.auto {
                 0.0
             } else {
@@ -951,7 +962,7 @@ impl Solver<'_> {
                 margin_right.value
             };
         } else if out_of_flow
-            && (specified_width.is_none()
+            && ((specified_width.is_none() && !positioned_width_clamped)
                 || (flex_static_alignment.is_some() && (left.is_none() || right.is_none())))
         {
             // An auto width or a flex static-position axis resolves auto side

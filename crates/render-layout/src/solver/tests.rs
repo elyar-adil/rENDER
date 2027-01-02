@@ -2743,6 +2743,68 @@ fn flex_cross_axis_auto_margins_centre_a_column_item() {
 }
 
 #[test]
+fn positioned_auto_width_maximum_re_solves_both_auto_margins() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=host><div id=cap></div><div id=unbounded></div><div id=one></div><div id=fixed></div><div id=floor></div></div><div id=rtlhost><div id=rtlfloor></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #host { position:relative; display:flex; flex-direction:column; align-items:center; width:868px; height:574px; margin-left:296px } #host > div { position:absolute; left:0; right:0; margin:0 auto } #cap { bottom:367.5px; width:auto; max-width:800px; height:114px } #unbounded { top:0; height:20px } #host>#one { top:200px; left:10px; right:30px; max-width:400px; height:20px; margin-right:0; box-sizing:border-box; padding:10px; border:2px solid } #host>#fixed { top:250px; left:10px; right:30px; max-width:400px; height:20px; margin-left:5px; margin-right:7px } #floor { top:300px; min-width:1000px; height:20px } #rtlhost { position:relative; width:868px; height:574px; margin-left:296px; direction:rtl } #rtlfloor { position:absolute; left:0; right:0; margin:0 auto; min-width:1000px; height:20px }",
+        1180.0,
+    );
+    let box_for = |selector| fragment(&layout, find(&output.dom, selector));
+    // Exact independent Chromium geometry: 868px initial auto width
+    // becomes 800px after max-width; 34px auto margins must be re-solved.
+    assert_eq!(
+        box_for("#cap").rect,
+        PhysicalRect::new(330.0, 92.5, 800.0, 114.0)
+    );
+    let FragmentKind::Box(cap) = &box_for("#cap").kind else {
+        panic!("expected positioned box");
+    };
+    assert_eq!(cap.margin.left, 34.0);
+    assert_eq!(cap.margin.right, 34.0);
+    // No max/min constraint: auto width still fills its insets.
+    assert_eq!(
+        box_for("#unbounded").rect,
+        PhysicalRect::new(296.0, 0.0, 868.0, 20.0)
+    );
+    // With only one auto margin, the entire positive remainder belongs
+    // to that margin, including the border-box sizing constraint.
+    let one = box_for("#one");
+    assert_eq!(one.rect.origin.x, 734.0);
+    assert_eq!(one.rect.size.width, 400.0);
+    let FragmentKind::Box(one) = &one.kind else {
+        panic!("expected positioned box");
+    };
+    assert_eq!(one.margin.left, 428.0);
+    assert_eq!(one.margin.right, 0.0);
+    // Fixed margins are not converted into auto margins.
+    assert_eq!(box_for("#fixed").rect.origin.x, 311.0);
+    // A min-width floor wider than the containing block creates negative
+    // free space. The direction-selected end margin absorbs it.
+    for (selector, rect, left, right) in [
+        (
+            "#floor",
+            PhysicalRect::new(296.0, 300.0, 1000.0, 20.0),
+            0.0,
+            -132.0,
+        ),
+        (
+            "#rtlfloor",
+            PhysicalRect::new(164.0, 574.0, 1000.0, 20.0),
+            -132.0,
+            0.0,
+        ),
+    ] {
+        let child = box_for(selector);
+        assert_eq!(child.rect, rect);
+        let FragmentKind::Box(geometry) = &child.kind else {
+            panic!("expected positioned box");
+        };
+        assert_eq!(geometry.margin.left, left);
+        assert_eq!(geometry.margin.right, right);
+    }
+}
+
+#[test]
 fn max_width_clamp_centres_a_block_with_auto_margins() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='box'></div></body>",
