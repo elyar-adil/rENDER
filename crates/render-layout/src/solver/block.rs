@@ -870,6 +870,22 @@ impl Solver<'_> {
             },
             |(width, height, size)| (width, height, Some(size)),
         );
+        let constrained_image_size = replaced_size.and_then(|_| {
+            self.constrained_loaded_image_size(
+                node_id,
+                node.source,
+                style,
+                css_width,
+                css_height,
+                forced_content_width,
+                forced_content_height,
+                basis,
+                containing_height_definite.then_some(containing.size.height),
+                non_content,
+                Some(padding.vertical() + border.vertical()),
+                box_sizing,
+            )
+        });
         let specified_width = css_width.or(replaced_size.map(|size| size.width));
         let positioned_content_width = if out_of_flow && specified_width.is_none() {
             left.zip(right).map(|(left, right)| {
@@ -908,19 +924,22 @@ impl Solver<'_> {
             };
         let parent_forced_width = forced_content_width.is_some();
         let forced_content_width = forced_content_width.or(positioned_content_width);
-        let mut content_width = forced_content_width.unwrap_or_else(|| {
-            specified_width.map_or_else(
-                || {
-                    shrink_to_fit_width.unwrap_or_else(|| {
-                        (containing.size.width - non_content - fixed_margins).max(0.0)
-                    })
-                },
-                |width| match (css_width.is_some(), box_sizing) {
-                    (true, BoxSizing::BorderBox) => (width - non_content).max(0.0),
-                    _ => width,
-                },
-            )
-        });
+        let mut content_width = constrained_image_size
+            .map(|size| size.width)
+            .or(forced_content_width)
+            .unwrap_or_else(|| {
+                specified_width.map_or_else(
+                    || {
+                        shrink_to_fit_width.unwrap_or_else(|| {
+                            (containing.size.width - non_content - fixed_margins).max(0.0)
+                        })
+                    },
+                    |width| match (css_width.is_some(), box_sizing) {
+                        (true, BoxSizing::BorderBox) => (width - non_content).max(0.0),
+                        _ => width,
+                    },
+                )
+            });
         content_width = self.apply_min_max_width(
             style,
             content_width,
@@ -1181,38 +1200,41 @@ impl Solver<'_> {
                 },
             );
         }
-        let specified_content_height = forced_content_height.or_else(|| {
-            css_height
-                .or(replaced_size.map(|size| size.height))
-                .or(aspect_ratio_height)
-                .map(|height| match (css_height.is_some(), box_sizing) {
-                    (true, BoxSizing::BorderBox) => {
-                        (height - padding.vertical() - border.vertical()).max(0.0)
-                    }
-                    _ => height,
-                })
-                .or_else(|| {
-                    // CSS 2 §10.6.4: an absolutely positioned non-replaced box
-                    // with auto height and both block insets resolves its used
-                    // height before its percentage-height descendants are laid
-                    // out. Resizing only after child layout leaves them at a
-                    // provisional 0px basis (common in carousel overlays).
-                    if out_of_flow {
-                        top.zip(bottom).map(|(top, bottom)| {
-                            (containing.size.height
-                                - top
-                                - bottom
-                                - margin_top
-                                - margin_bottom
-                                - border.vertical()
-                                - padding.vertical())
-                            .max(0.0)
-                        })
-                    } else {
-                        None
-                    }
-                })
-        });
+        let specified_content_height = constrained_image_size
+            .map(|size| size.height)
+            .or(forced_content_height)
+            .or_else(|| {
+                css_height
+                    .or(replaced_size.map(|size| size.height))
+                    .or(aspect_ratio_height)
+                    .map(|height| match (css_height.is_some(), box_sizing) {
+                        (true, BoxSizing::BorderBox) => {
+                            (height - padding.vertical() - border.vertical()).max(0.0)
+                        }
+                        _ => height,
+                    })
+                    .or_else(|| {
+                        // CSS 2 §10.6.4: an absolutely positioned non-replaced box
+                        // with auto height and both block insets resolves its used
+                        // height before its percentage-height descendants are laid
+                        // out. Resizing only after child layout leaves them at a
+                        // provisional 0px basis (common in carousel overlays).
+                        if out_of_flow {
+                            top.zip(bottom).map(|(top, bottom)| {
+                                (containing.size.height
+                                    - top
+                                    - bottom
+                                    - margin_top
+                                    - margin_bottom
+                                    - border.vertical()
+                                    - padding.vertical())
+                                .max(0.0)
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            });
         // Definite constraints affect the percentage basis and flex alignment
         // before child layout. Intrinsic limits still need the final pass.
         let nominal_specified_height = specified_content_height.map(|height| {

@@ -44,4 +44,8 @@ impl render_layout::ImageResourceProvider for image::ImageResources {
         self.get_for_node(node)
             .map(|loaded| loaded.image.intrinsic_size())
     }
+
+    fn natural_image_aspect_ratio(&self, node: render_dom::NodeId) -> Option<f32> {
+        self.get_for_node(node)?.image.natural_aspect_ratio()
+    }
 }

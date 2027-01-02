@@ -4437,6 +4437,10 @@ impl<I: ImageResourceProvider> ImageResourceProvider for NaturalSvgLayoutImages<
         self.base?.intrinsic_size_for_node(node)
     }
 
+    fn natural_image_aspect_ratio(&self, node: NodeId) -> Option<f32> {
+        self.base?.natural_image_aspect_ratio(node)
+    }
+
     fn natural_svg_block_ratios(&self) -> Option<&BTreeMap<NodeId, f32>> {
         Some(self.ratios)
     }
@@ -6345,6 +6349,56 @@ mod tests {
                 .surface
                 .pixel(destination.origin.x as u32 + 6, sample_y),
             Some(Color::rgb(0, 0, 255))
+        );
+    }
+
+    #[test]
+    fn dimensionless_svg_image_keeps_column_flex_default_height() {
+        let document = Document::parse(
+            "<!doctype html><style>body{margin:0}.container{display:flex;flex-direction:column;width:150px;height:0}img{background:green}</style><div class=container><img src=dimensionless.svg></div>",
+        );
+        let url = Url::parse("https://example.test/").unwrap();
+        let key = discover_images(document.dom(), &url, ImageLimits::default()).resources[0]
+            .key
+            .clone();
+        let image = crate::image::decode_image(
+            br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+            crate::image::ImageFormat::Svg,
+            ImageLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(image.intrinsic_size(), (300, 150));
+        assert_eq!(image.natural_aspect_ratio(), None);
+        let mut images = ImageResources::default();
+        images.insert(key, image, ImageLimits::default()).unwrap();
+        let render = document.render_with_images(
+            DocumentRenderOptions::default(),
+            super::DocumentBackends {
+                text_measurer: &crate::layout::SimpleTextMeasurer,
+                text_shaper: &crate::paint::ReferenceTextShaper,
+                glyph_masks: &crate::paint::NoGlyphMasks,
+                font_face_installer: None,
+            },
+            &images,
+        );
+        let node = target_id(document.dom(), "img");
+        let size = render
+            .layout
+            .fragments
+            .iter()
+            .find_map(
+                |fragment| match (&fragment.kind, fragment.source == Some(node)) {
+                    (FragmentKind::Box(geometry), true) => Some(geometry.content_rect.size),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            size,
+            PhysicalSize {
+                width: 150.0,
+                height: 150.0
+            }
         );
     }
 

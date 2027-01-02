@@ -38,7 +38,6 @@ use crate::tree::FormattingNodeKind;
 use render_css::computed::ComputedStyle;
 use render_css::computed::ComputedValue;
 use render_css::length::{LengthContext, resolve_length_expr};
-use render_css::properties::AlignItems;
 use render_css::properties::BoxSizing;
 use render_css::properties::Direction;
 use render_css::properties::Float;
@@ -51,6 +50,7 @@ use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::VerticalAlign;
 use render_css::properties::WordBreak as WordBreakProperty;
+use render_css::properties::{AlignItems, AspectRatio};
 use render_dom::Namespace;
 use render_dom::Node;
 use render_dom::NodeId;
@@ -2718,6 +2718,24 @@ impl<'a> Solver<'a> {
         let replaced_width = self
             .replaced_size(source, css_width, css_height)
             .map(|size| size.width);
+        if replaced_width.is_some()
+            && let Some(size) = self.constrained_loaded_image_size(
+                node_id,
+                source,
+                style.as_ref(),
+                css_width,
+                css_height,
+                None,
+                None,
+                containing_width,
+                containing_height,
+                padding + border,
+                None,
+                box_sizing,
+            )
+        {
+            return size.width;
+        }
         let width = css_width.or(replaced_width).map_or_else(
             || {
                 let available = if floating {
@@ -2751,6 +2769,138 @@ impl<'a> Solver<'a> {
             box_sizing,
             Some(node_id),
         )
+    }
+
+    /// Resolve the physical content dimensions of a loaded HTML image with
+    /// at least one auto preferred axis. CSS 2.2 §10.3.4, §10.4 and §10.6.2
+    /// transfer a real intrinsic ratio through the min/max constraint table.
+    /// The other auto axis follows the constrained preferred size, including
+    /// when a height cap is dominant. A genuinely independently definite
+    /// axis (including a parent-assigned flex/grid axis) is never rescaled.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn constrained_loaded_image_size(
+        &mut self,
+        node_id: FormattingNodeId,
+        source: Option<NodeId>,
+        style: Option<&ComputedStyle>,
+        css_width: Option<f32>,
+        css_height: Option<f32>,
+        forced_width: Option<f32>,
+        forced_height: Option<f32>,
+        containing_width: f32,
+        containing_height: Option<f32>,
+        horizontal_edges: f32,
+        vertical_edges: Option<f32>,
+        box_sizing: BoxSizing,
+    ) -> Option<PhysicalSize> {
+        let source = source?;
+        if !matches!(
+            self.dom.node(source).map(Node::kind),
+            Some(NodeKind::Element(element))
+                if element.namespace == Namespace::Html && element.local_name == "img"
+        ) || matches!(
+            style.and_then(|style| style.typed("aspect-ratio")),
+            Some(TypedPropertyValue::AspectRatio(AspectRatio::Ratio(_)))
+        ) {
+            return None;
+        }
+        let (natural_width, natural_height) = self.images?.intrinsic_size_for_node(source)?;
+        if natural_width == 0 || natural_height == 0 {
+            return None;
+        }
+        let vertical_edges = vertical_edges.unwrap_or_else(|| {
+            let (border, padding) = self.resolve_box_edges(style, containing_width, Some(source));
+            border.vertical() + padding.vertical()
+        });
+        let zoom = style.map_or(1.0, ComputedStyle::effective_zoom);
+        let natural_width = image_dimension_to_f32(natural_width) * zoom;
+        let natural_height = image_dimension_to_f32(natural_height) * zoom;
+        let ratio = self.images?.natural_image_aspect_ratio(source)?;
+        // This used-size transfer needs the actual natural ratio and paired
+        // intrinsic dimensions. If the raster has been resized to a
+        // synthetic viewport, it is not such a pair; keep the existing
+        // independent replaced sizing until full natural-size resolution.
+        let raster_ratio = natural_width / natural_height;
+        if !ratio.is_finite()
+            || ratio <= 0.0
+            || (ratio - raster_ratio).abs() > f32::EPSILON * ratio.max(raster_ratio)
+        {
+            return None;
+        }
+        // A computed CSS length is a sizing-box length; a parent-forced
+        // dimension has already been converted to a content-box size.
+        let content = |value: f32, edges: f32| match box_sizing {
+            BoxSizing::ContentBox => value.max(0.0),
+            BoxSizing::BorderBox => (value - edges).max(0.0),
+        };
+        let width =
+            forced_width.or_else(|| css_width.map(|value| content(value, horizontal_edges)));
+        let height =
+            forced_height.or_else(|| css_height.map(|value| content(value, vertical_edges)));
+        if width.is_some() && height.is_some() {
+            return None;
+        }
+        let clamp_width = |solver: &mut Self, value| {
+            solver.apply_min_max_width(
+                style,
+                value,
+                Some(containing_width),
+                Some(source),
+                horizontal_edges,
+                box_sizing,
+                Some(node_id),
+            )
+        };
+        let clamp_height = |solver: &mut Self, value, intrinsic| {
+            solver.apply_min_max_height(
+                style,
+                value,
+                intrinsic,
+                containing_height.unwrap_or(0.0),
+                containing_height.is_some(),
+                Some(source),
+                vertical_edges,
+                box_sizing,
+            )
+        };
+        let (width, height) = match (width, height) {
+            (Some(width), None) => {
+                let width = clamp_width(self, width);
+                let auto_height = if width.to_bits() == natural_width.to_bits() {
+                    natural_height
+                } else {
+                    width / ratio
+                };
+                (width, clamp_height(self, auto_height, auto_height))
+            }
+            (None, Some(height)) => {
+                let height = clamp_height(self, height, natural_height);
+                let auto_width = if height.to_bits() == natural_height.to_bits() {
+                    natural_width
+                } else {
+                    height * ratio
+                };
+                (clamp_width(self, auto_width), height)
+            }
+            (None, None) => {
+                let mut width = clamp_width(self, natural_width);
+                let auto_height = if width.to_bits() == natural_width.to_bits() {
+                    natural_height
+                } else {
+                    width / ratio
+                };
+                let height = clamp_height(self, auto_height, auto_height);
+                if height.to_bits() != auto_height.to_bits() {
+                    // Both preferred dimensions are auto: transfer the
+                    // dominant height constraint back to the width. A
+                    // conflicting width constraint still wins on its own axis.
+                    width = clamp_width(self, height * ratio);
+                }
+                (width, height)
+            }
+            (Some(_), Some(_)) => unreachable!("definite sizes keep ordinary layout"),
+        };
+        Some(PhysicalSize { width, height })
     }
 
     pub(super) fn replaced_size(
