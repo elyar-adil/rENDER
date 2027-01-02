@@ -5317,10 +5317,25 @@ impl GradientClipInterior {
     }
 }
 
-/// Paint disjoint complete destination rows on one optional helper.
-/// The source state and clip are read-only; the mutable slices never alias.
-/// Failure to start a helper leaves both halves untouched, so the same
-/// original-order serial path remains available.
+/// The independent compositor borrows two persistent, bounded row workers.
+/// Reusing workers avoids creating an OS thread for each large gradient or
+/// composited layer. The submitting render thread waits rather than competing
+/// with these workers, and other raster jobs retain their serial row path.
+fn compositor_row_pool() -> Option<&'static rayon_core::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|index| format!("render-rows-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Paint disjoint complete destination rows on the bounded pool when the
+/// scheduler admits parallelism. Both tasks borrow their original slices;
+/// neither the source nor the destination is cloned or retained across jobs.
 fn paint_independent_rows(
     rows: &mut [Color],
     stride: usize,
@@ -5328,23 +5343,76 @@ fn paint_independent_rows(
     parallel: bool,
     paint: impl Fn(&mut [Color], usize) -> bool + Sync,
 ) -> bool {
-    if parallel {
+    if parallel && let Some(pool) = compositor_row_pool() {
         let upper_count = rows.len() / stride / 2;
         let (upper, lower) = rows.split_at_mut(upper_count * stride);
-        let result = std::thread::scope(|scope| {
-            let result = std::thread::Builder::new()
-                .name("render-rows".into())
-                .spawn_scoped(scope, || paint(upper, first));
-            result.map(|helper| {
-                let bottom = paint(lower, first + upper_count);
-                helper.join().expect("raster row helper") && bottom
-            })
+        let (top, bottom) = pool.install(|| {
+            rayon_core::join(|| paint(upper, first), || paint(lower, first + upper_count))
         });
-        if let Ok(completed) = result {
-            return completed;
-        }
+        return top && bottom;
     }
     paint(rows, first)
+}
+
+/// An opaque axis-aligned gradient in a rectangular clip is separable.
+/// Evaluate the original floating-point formula once per column or row,
+/// then write the very same colors without a per-pixel blend or clip test.
+/// Clip reduction uses the same pixel-cell convention as `pixel_coverage`.
+#[allow(clippy::too_many_arguments)]
+fn paint_opaque_axis_gradient(
+    surface: &mut Surface,
+    gradient: &LinearGradient,
+    (mut left, mut right, mut top, mut bottom): (u32, u32, u32, u32),
+    clip: Option<RectCellClip>,
+    (start, direction_x, direction_y, length_squared): (PhysicalPoint, f32, f32, f32),
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    if let Some(clip) = clip {
+        while left < right && pixel_cell(left) < clip.left {
+            left += 1;
+        }
+        while left < right && pixel_cell(right - 1) >= clip.right {
+            right -= 1;
+        }
+        while top < bottom && pixel_cell(top) < clip.top {
+            top += 1;
+        }
+        while top < bottom && pixel_cell(bottom - 1) >= clip.bottom {
+            bottom -= 1;
+        }
+    }
+    if left >= right || top >= bottom {
+        return true;
+    }
+    let stride = usize::try_from(surface.width).expect("surface width fits usize");
+    let range = usize::try_from(left).expect("column fits usize")
+        ..usize::try_from(right).expect("column fits usize");
+    let first = usize::try_from(top).expect("row fits usize");
+    let last = usize::try_from(bottom).expect("row fits usize");
+    let color = |x, y| {
+        let point_x = u32_to_f32(x) + 0.5 - start.x;
+        let point_y = u32_to_f32(y) + 0.5 - start.y;
+        let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
+        gradient_color_at(&gradient.stops, progress, gradient.repeating)
+    };
+    let rows = &mut surface.pixels[first * stride..last * stride];
+    if direction_y == 0.0 {
+        let colors = (left..right).map(|x| color(x, top)).collect::<Vec<_>>();
+        for row in rows.chunks_exact_mut(stride) {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            row[range.clone()].copy_from_slice(&colors);
+        }
+    } else {
+        for (y, row) in (top..bottom).zip(rows.chunks_exact_mut(stride)) {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            row[range.clone()].fill(color(left, y));
+        }
+    }
+    true
 }
 
 fn paint_linear_gradient(
@@ -5371,6 +5439,31 @@ fn paint_linear_gradient(
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
     let rect_clip = clip.and_then(RectCellClip::of);
+    if (clip.is_none()
+        || rect_clip.is_some_and(|rect| {
+            [rect.left, rect.top, rect.right, rect.bottom]
+                .iter()
+                .all(|edge| edge.is_finite())
+        }))
+        && (direction_x == 0.0 || direction_y == 0.0)
+        && length_squared.is_finite()
+        && start.x.is_finite()
+        && start.y.is_finite()
+        && !gradient.stops.is_empty()
+        && gradient
+            .stops
+            .iter()
+            .all(|stop| stop.color.alpha == u8::MAX)
+    {
+        return paint_opaque_axis_gradient(
+            surface,
+            gradient,
+            (left, right, top, bottom),
+            rect_clip,
+            (start, direction_x, direction_y, length_squared),
+            control,
+        );
+    }
     if let Some(interior) = GradientClipInterior::new(clip, rect_clip) {
         return interior.paint(
             surface,
@@ -8158,7 +8251,7 @@ mod tests {
     };
 
     use super::{
-        Color, CpuRasterizer, NoGlyphMasks, NoRasterCancellation, PreparedRoundedShape,
+        ClipRegion, Color, CpuRasterizer, NoGlyphMasks, NoRasterCancellation, PreparedRoundedShape,
         RasterCancelled, Surface, paint_box_shadow, paint_box_shadow_analytic,
         sample_image_bilinear,
     };
@@ -9389,6 +9482,172 @@ mod tests {
         assert_eq!(output.surface.pixel(0, 0), Some(Color::WHITE));
         assert_eq!(output.surface.pixel(1, 1), Some(Color::rgb(255, 127, 127)));
         assert_eq!(output.diagnostics, []);
+    }
+
+    fn reference_axis_gradient(
+        reference: &mut Surface,
+        gradient: &LinearGradient,
+        device_offset: PhysicalPoint,
+        clip: Option<&ClipRegion>,
+    ) -> bool {
+        let rect = super::translate_rect(gradient.rect, device_offset);
+        let Some(visible) = super::intersection(Some(rect), clip.map_or(rect, |c| c.rect)) else {
+            return false;
+        };
+        let start = super::translate_point(gradient.start, device_offset);
+        let end = super::translate_point(gradient.end, device_offset);
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let squared = dx * dx + dy * dy;
+        for y in super::floor_to_u32(visible.origin.y)
+            ..super::ceil_to_u32(visible.bottom().min(super::u32_to_f32(reference.height())))
+        {
+            for x in super::floor_to_u32(visible.origin.x)
+                ..super::ceil_to_u32(visible.right().min(super::u32_to_f32(reference.width())))
+            {
+                let coverage =
+                    super::pixel_coverage(clip, clip.and_then(super::RectCellClip::of), x, y);
+                if coverage > 0.0 {
+                    let point_x = super::u32_to_f32(x) + 0.5 - start.x;
+                    let point_y = super::u32_to_f32(y) + 0.5 - start.y;
+                    let progress = (point_x * dx + point_y * dy) / squared;
+                    let color =
+                        super::gradient_color_at(&gradient.stops, progress, gradient.repeating);
+                    let index = reference.index(x, y).unwrap();
+                    reference.pixels[index] =
+                        super::blend(reference.pixels[index], color, coverage);
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn persistent_compositor_row_workers_keep_disjoint_output_and_failure() {
+        let Some(pool) = super::compositor_row_pool() else {
+            // Restricted platforms may refuse native helper threads; the
+            // serial fallback remains required and is tested below.
+            let mut pixels = [Color::BLACK; 16];
+            assert!(super::paint_independent_rows(
+                &mut pixels,
+                4,
+                0,
+                true,
+                |rows, _| {
+                    rows.fill(Color::WHITE);
+                    true
+                }
+            ));
+            assert_eq!(pixels, [Color::WHITE; 16]);
+            return;
+        };
+        assert_eq!(pool.current_num_threads(), 2);
+        let mut pixels = [Color::BLACK; 16];
+        let calls = AtomicUsize::new(0);
+        for pass in 0..4 {
+            let done = super::paint_independent_rows(&mut pixels, 4, 0, true, |rows, first| {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .is_some_and(|name| name.starts_with("render-rows-"))
+                );
+                calls.fetch_add(1, Ordering::Relaxed);
+                let color = if first == 0 {
+                    Color::WHITE
+                } else {
+                    Color::rgb(7, 11, 13)
+                };
+                rows.fill(color);
+                pass != 3 || first != 0
+            });
+            assert_eq!(done, pass != 3);
+            assert_eq!(&pixels[..8], &[Color::WHITE; 8]);
+            assert_eq!(&pixels[8..], &[Color::rgb(7, 11, 13); 8]);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        assert!(std::ptr::eq(pool, super::compositor_row_pool().unwrap()));
+    }
+
+    #[test]
+    fn opaque_axis_gradient_matches_independent_per_pixel_reference() {
+        for vertical in [false, true] {
+            for reverse in [false, true] {
+                for repeating in [false, true] {
+                    for region in [
+                        None,
+                        Some(ClipRegion::rect(PhysicalRect::new(2.25, 3.75, 18.0, 11.5))),
+                        Some(ClipRegion::rect(PhysicalRect::new(-0.75, 0.25, 39.0, 20.0))),
+                        Some(ClipRegion::rect(PhysicalRect::new(12.4, 4.25, 0.25, 13.0))),
+                    ] {
+                        let (start_axis, end_axis) = if reverse {
+                            (24.25, -0.75)
+                        } else {
+                            (-0.75, 24.25)
+                        };
+                        let axis = |a| {
+                            if vertical {
+                                PhysicalPoint { x: 2.5, y: a }
+                            } else {
+                                PhysicalPoint { x: a, y: 2.5 }
+                            }
+                        };
+                        let gradient = LinearGradient {
+                            rect: PhysicalRect::new(0.75, 1.25, 33.5, 19.25),
+                            start: axis(start_axis),
+                            end: axis(end_axis),
+                            stops: vec![
+                                GradientStop {
+                                    offset: 0.125,
+                                    color: Color::rgb(13, 66, 255),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Color::rgb(255, 32, 6),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Color::rgb(255, 255, 33),
+                                },
+                                GradientStop {
+                                    offset: 0.875,
+                                    color: Color::rgb(9, 40, 88),
+                                },
+                            ],
+                            repeating,
+                        };
+                        let mut actual = Surface::new(40, 24, Color::rgb(77, 2, 99));
+                        let mut reference = actual.clone();
+                        let clip = region.as_ref();
+                        let device_offset = PhysicalPoint { x: 0.25, y: -0.5 };
+                        let visible =
+                            reference_axis_gradient(&mut reference, &gradient, device_offset, clip);
+                        assert!(super::paint_linear_gradient(
+                            &mut actual,
+                            &gradient,
+                            device_offset,
+                            clip,
+                            None
+                        ));
+                        assert_eq!(
+                            actual.pixels(),
+                            reference.pixels(),
+                            "axis={vertical} reverse={reverse} repeat={repeating}"
+                        );
+                        let before_cancelled = actual.clone();
+                        if visible && region.is_none() {
+                            assert!(!super::paint_linear_gradient(
+                                &mut actual,
+                                &gradient,
+                                device_offset,
+                                clip,
+                                Some(&Cancelled)
+                            ));
+                            assert_eq!(actual.pixels(), before_cancelled.pixels());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

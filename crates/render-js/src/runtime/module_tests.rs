@@ -470,3 +470,16 @@ fn an_async_dynamic_import_can_be_rejected_by_the_embedding() {
         .to_js_string();
     assert_eq!(log.to_lossy(), "TypeError");
 }
+
+#[test]
+fn top_level_await_initializes_exported_binding_patterns_in_order() {
+    let log = run_with_loader(
+        &[(
+            "a.js",
+            "export var {x=await 7}={}; export const [y=await 8,z=y]=[]; log.push(x,y,z);",
+        )],
+        "import {x,y,z} from 'a.js';log.push(x,y,z);",
+    )
+    .expect("runs");
+    assert_eq!(log, "7,8,8,7,8,8");
+}
