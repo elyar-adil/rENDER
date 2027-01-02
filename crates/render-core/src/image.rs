@@ -691,7 +691,10 @@ impl DecodedImage {
         reason = "CSS image ratio uses f32 geometry"
     )]
     fn pixel_ratio(width: u32, height: u32) -> Option<f32> {
-        (width > 0 && height > 0).then(|| width as f32 / height as f32)
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(width as f32 / height as f32)
     }
 
     /// The actual natural ratio; a rasterized vector resource may have
