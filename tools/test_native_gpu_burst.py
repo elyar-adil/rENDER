@@ -19,7 +19,7 @@ from Xlib import X, display as xdisplay
 from Xlib.ext import xtest
 
 from test_native_scroll_overlay import (
-    HEADER, digest, fixture, header_origin, rail, require, serve_fixture,
+    HEADER, digest, fixture, gpu_submission_cap, header_origin, rail, require, serve_fixture,
     stable_whole, thumb_rows, wait_size, wait_window, wheel,
 )
 
@@ -111,10 +111,7 @@ def main():
                 require(accepted.tobytes()==reference.tobytes(), "burst accepted frame differed from complete native compose")
                 logs=log.read_text(errors="replace")
                 require("GPU presenter: adapter=" in logs, "GPU presenter did not install")
-                submitted=[line for line in logs.splitlines() if "GPU drawable submitted:" in line]
-                max_inflight=max((int(line.rsplit("in_flight=",1)[1]) for line in submitted),default=0)
-                if args.expect_async:
-                    require(submitted and max_inflight<=2, "actual GPU submission cap not proven")
+                max_inflight=gpu_submission_cap(logs, args.expect_async)
                 require(any(r["path"]=="/retained-overlay.html" for r in requests), "fixture not requested")
                 report=dict(mode=args.mode,dpr=args.dpr,inputs=12,identical=True,
                             page_sha=digest(accepted.crop((0,origin,width,height))),

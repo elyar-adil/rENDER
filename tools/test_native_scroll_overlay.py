@@ -205,6 +205,21 @@ def serve_fixture(path):
             thread.join(timeout=5)
 
 
+def gpu_submission_cap(logs, expect_async=False):
+    """Parse queue depth only from actual asynchronous submit records."""
+    submitted = [line for line in logs.splitlines() if "GPU drawable submitted:" in line]
+    instrumented = [line for line in submitted if "in_flight=" in line]
+    if expect_async or instrumented:
+        require(submitted and len(instrumented) == len(submitted),
+                "actual asynchronous submission depth missing")
+        depths = [int(line.rsplit("in_flight=", 1)[1]) for line in instrumented]
+        require(all(0 <= depth <= 2 for depth in depths), "GPU outstanding submission cap exceeded")
+        return max(depths)
+    # The exact synchronous control predates the queue-depth instrumentation.
+    # Absence is not a measured zero and must not satisfy the candidate gate.
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", type=Path, required=True)
@@ -214,7 +229,11 @@ def main():
     parser.add_argument("--diagnostic", action="store_true", help="enable debug present logs; not clean timing")
     parser.add_argument("--expect-gpu-lazy", action="store_true",
                         help="prove actual GPU-only accepted ownership and subsequent native CPU fallback")
+    parser.add_argument("--expect-async", action="store_true",
+                        help="require asynchronous GPU queue-depth instrumentation")
     args = parser.parse_args()
+    require(not args.expect_async or (args.backend == "gpu" and args.diagnostic),
+            "GPU queue-depth proof requires diagnostic GPU backend")
     require(not args.expect_gpu_lazy or (args.backend == "gpu" and args.diagnostic),
             "GPU ownership proof requires diagnostic GPU backend")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -368,11 +387,7 @@ def main():
                     report["dedicated_native_presents"] = len(accepted_presents)
                     report["full_cpu_composes_during_wheel"] = 0
                     if args.backend == "gpu":
-                        submitted = [line for line in logs.splitlines()
-                                     if "GPU drawable submitted:" in line]
-                        if submitted:
-                            report["max_in_flight"] = max(int(line.rsplit("in_flight=",1)[1]) for line in submitted)
-                            require(report["max_in_flight"] <= 2, "GPU outstanding submission cap exceeded")
+                        report["max_in_flight"] = gpu_submission_cap(logs, args.expect_async)
                     if args.expect_gpu_lazy:
                         report["gpu_owned_rgba_bytes"] = current_bytes
                         report["gpu_accepted_packed_capacity_bytes"] = 0

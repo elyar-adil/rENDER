@@ -74,9 +74,13 @@ jobs:
           for dpr in 1 2; do
             for model in synchronous asynchronous; do
               browser="$RUNNER_TEMP/synchronous-browser"
-              if [ "$model" = asynchronous ]; then browser="$GITHUB_WORKSPACE/target/release/render-browser"; fi
+              flags=()
+              if [ "$model" = asynchronous ]; then
+                browser="$GITHUB_WORKSPACE/target/release/render-browser"
+                flags+=(--expect-async)
+              fi
               out="$RUNNER_TEMP/native-async-proof/$model-dpr$dpr-diagnostic"
-              xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                 /usr/bin/python3 tools/test_native_scroll_overlay.py --browser "$browser" --out "$out" --dpr "$dpr" --backend gpu --diagnostic --expect-gpu-lazy
+              xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                 /usr/bin/python3 tools/test_native_scroll_overlay.py --browser "$browser" --out "$out" --dpr "$dpr" --backend gpu --diagnostic --expect-gpu-lazy "${flags[@]}"
             done
           done
       - name: Paired actual native clean timings, alternating source order
