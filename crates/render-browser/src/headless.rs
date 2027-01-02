@@ -121,6 +121,8 @@ pub struct HeadlessOptions {
     /// Offscreen WPT comparison capture, using an explicit loopback-only proxy.
     /// Ordinary headless settlement and health format are unchanged.
     pub wpt_reftest: bool,
+    /// Actual WPT crash-test load/paint checkpoint, including test-wait.
+    pub wpt_crashtest: bool,
     /// Optional unique DOM result node written by the standard WPT vendor
     /// reporter after the real harness completion callback.
     pub wpt_harness_report: Option<String>,
@@ -128,7 +130,7 @@ pub struct HeadlessOptions {
 
 impl HeadlessOptions {
     fn wpt_audit(&self) -> bool {
-        self.wpt_reftest || self.wpt_harness_report.is_some()
+        self.wpt_reftest || self.wpt_crashtest || self.wpt_harness_report.is_some()
     }
 }
 
@@ -144,6 +146,7 @@ impl Default for HeadlessOptions {
             dump_dom: false,
             client_geometry: false,
             wpt_reftest: false,
+            wpt_crashtest: false,
             wpt_harness_report: None,
         }
     }
@@ -216,6 +219,8 @@ pub struct HeadlessReport {
 #[derive(Clone, Debug)]
 pub struct ReftestEvidence {
     pub harness: bool,
+    pub crashtest: bool,
+    pub load_and_paint_checkpoint: bool,
     pub rendered_event_dispatched: bool,
     pub waiting: bool,
     pub diagnostics: usize,
@@ -311,6 +316,8 @@ impl HeadlessReport {
                 ",\"{}\":{{\"rendered_event_dispatched\":{},\"waiting\":{},\"diagnostics\":{},\"document_errors\":{},\"blocked_file_fonts\":{}}}",
                 if evidence.harness {
                     "testharness_evidence"
+                } else if evidence.crashtest {
+                    "crashtest_evidence"
                 } else {
                     "reftest_evidence"
                 },
@@ -320,6 +327,13 @@ impl HeadlessReport {
                 evidence.document_errors,
                 evidence.blocked_file_fonts
             );
+            if evidence.crashtest {
+                let _ = write!(
+                    json,
+                    ",\"crashtest_load_and_paint_checkpoint\":{}",
+                    evidence.load_and_paint_checkpoint
+                );
+            }
         }
         if let Some(audit) = &self.nested_script_audit {
             append_nested_script_audit_json(&mut json, audit);
@@ -531,8 +545,12 @@ impl HeadlessSession {
             return Err("device scale must be a positive finite number".to_owned());
         }
         if options.wpt_audit() {
+            if options.wpt_reftest && options.wpt_crashtest {
+                return Err("incompatible WPT capture modes".to_owned());
+            }
             if let Some(id) = options.wpt_harness_report.as_deref()
                 && (options.wpt_reftest
+                    || options.wpt_crashtest
                     || id.is_empty()
                     || id.len() > 96
                     || !id
@@ -804,7 +822,7 @@ impl HeadlessSession {
         if self.options.wpt_harness_report.is_some() {
             return Ok(self.wpt_harness_report_present().then_some(true));
         }
-        if !self.reftest_waiting() {
+        if !self.audit_waiting() {
             return Ok(Some(true));
         }
         if !self.reftest_rendered_event_dispatched {
@@ -825,6 +843,7 @@ impl HeadlessSession {
         {
             timed_out = true;
         }
+        let load_and_paint_checkpoint = self.reftest_painted_and_loaded();
         let output = self
             .last_render
             .take()
@@ -836,6 +855,8 @@ impl HeadlessSession {
             let d = &output.diagnostics;
             ReftestEvidence {
                 harness: self.options.wpt_harness_report.is_some(),
+                crashtest: self.options.wpt_crashtest,
+                load_and_paint_checkpoint,
                 rendered_event_dispatched: self.reftest_rendered_event_dispatched,
                 waiting: self.audit_waiting(),
                 diagnostics: d.document.len()
@@ -875,6 +896,11 @@ impl HeadlessSession {
     }
 
     fn reftest_waiting(&self) -> bool {
+        let wait_class = if self.options.wpt_crashtest {
+            "test-wait"
+        } else {
+            "reftest-wait"
+        };
         self.reftest_root().is_some_and(|root| {
             self.page
                 .document()
@@ -882,16 +908,12 @@ impl HeadlessSession {
                 .attribute(root, "class")
                 .ok()
                 .flatten()
-                .is_some_and(|classes| {
-                    classes
-                        .split_ascii_whitespace()
-                        .any(|c| c == "reftest-wait")
-                })
+                .is_some_and(|classes| classes.split_ascii_whitespace().any(|c| c == wait_class))
         })
     }
 
     fn audit_waiting(&self) -> bool {
-        if self.options.wpt_reftest {
+        if self.options.wpt_reftest || self.options.wpt_crashtest {
             self.reftest_waiting()
         } else {
             !self.wpt_harness_report_present()

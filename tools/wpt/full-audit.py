@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 import browser_reftest
+import browser_crashtest
 import browser_testharness
 import browser_test262
 
@@ -91,7 +92,7 @@ def adapter(kind, source, url, data):
     }.get(kind, "generated, secure, server-substituted or unsupported test context")
 
 
-def index(manifest, browser_profile=False, browser_harness_profile=False, browser_test262_profile=False):
+def index(manifest, browser_profile=False, browser_harness_profile=False, browser_test262_profile=False, browser_crashtest_profile=False):
     if manifest.get("version") != 9 or not isinstance(manifest.get("items"), dict):
         raise ValueError("unexpected official WPT manifest schema")
     records = []
@@ -110,6 +111,7 @@ def index(manifest, browser_profile=False, browser_harness_profile=False, browse
                 browser = None
                 browser_harness = None
                 embedded_test262 = None
+                browser_crash = None
                 if browser_profile and kind == "reftest":
                     browser, reason = browser_reftest.metadata(kind, source, url, data)
                     a, ref = ("browser-reftest" if browser else None), None
@@ -119,6 +121,9 @@ def index(manifest, browser_profile=False, browser_harness_profile=False, browse
                 if browser_test262_profile and kind == "test262":
                     embedded_test262, reason = browser_test262.metadata(kind,source,url,data)
                     a, ref = ("browser-test262" if embedded_test262 else None), None
+                if browser_crashtest_profile and kind == "crashtest":
+                    browser_crash, reason = browser_crashtest.metadata(kind, source, url, data)
+                    a, ref = ("browser-crashtest" if browser_crash else None), None
                 block = "/".join(source.split("/")[:2])
                 ident = hashlib.sha256(f"{kind}\0{source}\0{i}\0{url}".encode()).hexdigest()
                 record = dict(id=ident, kind=kind, source=source, url=url,
@@ -129,6 +134,8 @@ def index(manifest, browser_profile=False, browser_harness_profile=False, browse
                     record["browser_harness"] = browser_harness
                 if embedded_test262 is not None:
                     record["browser_test262"] = embedded_test262
+                if browser_crash is not None:
+                    record["browser_crashtest"] = browser_crash
                 records.append(record)
     if not records or len({r["id"] for r in records}) != len(records):
         raise ValueError("empty or duplicate manifest inventory")
@@ -323,6 +330,18 @@ def run(args):
         else:
             for r in browser_rows:
                 report(r,dict(outcome="not_run",evidence={"reason":"browser adapter unavailable"}))
+        crash_rows=[r for r in rows if r["adapter"]=="browser-crashtest"]
+        crash_binary=getattr(args,"browser_crashtest",None)
+        if crash_binary and crash_rows:
+            results=independent_browser_cases(crash_rows,root,crash_binary,None,
+                browser_crashtest.Driver,args.timeout,getattr(args,"browser_jobs",1))
+            for i,(r,value) in enumerate(results):
+                report(r,value)
+                if i==0 or (i+1)%32==0:
+                    print(f"browser-crashtest: {i+1}/{len(crash_rows)}",flush=True)
+        else:
+            for r in crash_rows:
+                report(r,dict(outcome="not_run",evidence={"reason":"browser crash adapter unavailable"}))
         harness_rows=[r for r in rows if r["adapter"]=="browser-testharness"]
         if args.browser_testharness and harness_rows:
             results=independent_browser_cases(harness_rows,root,args.browser_testharness,
@@ -382,6 +401,8 @@ def validate_records(expected, files, commit):
                 browser_testharness.validate_pass(original,r["evidence"])
             if r["outcome"]=="pass" and r["adapter"]=="browser-test262":
                 browser_test262.validate_pass(original,r["evidence"])
+            if r["outcome"]=="pass" and r["adapter"]=="browser-crashtest":
+                browser_crashtest.validate_pass(original,r["evidence"])
             evidence[r["id"]]=r
     return evidence
 
@@ -408,13 +429,13 @@ def summarize(plan, files, commit):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     subs=parser.add_subparsers(dest="cmd",required=True)
-    p=subs.add_parser("index");p.add_argument("--manifest",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--fetch",action="store_true");p.add_argument("--browser-profile",action="store_true");p.add_argument("--browser-harness-profile",action="store_true");p.add_argument("--browser-test262-profile",action="store_true")
-    p=subs.add_parser("run");p.add_argument("--plan",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--block",action="append");p.add_argument("--shards",type=int,default=1);p.add_argument("--shard",type=int,default=0);p.add_argument("--batch",type=int,default=32);p.add_argument("--timeout",type=int,default=150);p.add_argument("--reftest",type=Path);p.add_argument("--harness",type=Path);p.add_argument("--browser-reftest",type=Path);p.add_argument("--browser-testharness",type=Path);p.add_argument("--browser-test262",type=Path);p.add_argument("--browser-jobs",type=int,default=1);p.add_argument("--resume",action="store_true")
+    p=subs.add_parser("index");p.add_argument("--manifest",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--fetch",action="store_true");p.add_argument("--browser-profile",action="store_true");p.add_argument("--browser-harness-profile",action="store_true");p.add_argument("--browser-test262-profile",action="store_true");p.add_argument("--browser-crashtest-profile",action="store_true")
+    p=subs.add_parser("run");p.add_argument("--plan",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--block",action="append");p.add_argument("--shards",type=int,default=1);p.add_argument("--shard",type=int,default=0);p.add_argument("--batch",type=int,default=32);p.add_argument("--timeout",type=int,default=150);p.add_argument("--reftest",type=Path);p.add_argument("--harness",type=Path);p.add_argument("--browser-reftest",type=Path);p.add_argument("--browser-testharness",type=Path);p.add_argument("--browser-test262",type=Path);p.add_argument("--browser-crashtest",type=Path);p.add_argument("--browser-jobs",type=int,default=1);p.add_argument("--resume",action="store_true")
     p=subs.add_parser("summarize");p.add_argument("--plan",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--require-full",action="store_true");p.add_argument("--require-records",action="store_true");p.add_argument("results",nargs="*",type=Path)
     args=parser.parse_args()
     if args.cmd=="index":
         if args.fetch: print("manifest sha256",fetch(args.manifest))
-        rows=index(json.loads(args.manifest.read_text()),args.browser_profile,args.browser_harness_profile,args.browser_test262_profile)
+        rows=index(json.loads(args.manifest.read_text()),args.browser_profile,args.browser_harness_profile,args.browser_test262_profile,args.browser_crashtest_profile)
         write_rows(args.out,rows)
         print("official manifest variants",len(rows),"by type",dict(collections.Counter(r["kind"] for r in rows)))
     elif args.cmd=="run":
