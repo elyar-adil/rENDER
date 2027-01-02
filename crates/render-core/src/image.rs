@@ -663,6 +663,7 @@ impl PackedPixels {
 pub struct DecodedImage {
     width: u32,
     height: u32,
+    natural_aspect_ratio: Option<f32>,
     pixels: OnceLock<PackedPixels>,
     planar: Option<Arc<render_js::video::decoder::PlanarVideoFrame>>,
     video_frame: bool,
@@ -671,6 +672,7 @@ pub struct DecodedImage {
 impl PartialEq for DecodedImage {
     fn eq(&self, other: &Self) -> bool {
         self.intrinsic_size() == other.intrinsic_size()
+            && self.natural_aspect_ratio == other.natural_aspect_ratio
             && match (&self.planar, &other.planar) {
                 (Some(a), Some(b)) if a == b => true,
                 _ => match (self.pixels.get(), other.pixels.get()) {
@@ -684,6 +686,26 @@ impl PartialEq for DecodedImage {
 impl Eq for DecodedImage {}
 
 impl DecodedImage {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "CSS image ratio uses f32 geometry"
+    )]
+    fn pixel_ratio(width: u32, height: u32) -> Option<f32> {
+        (width > 0 && height > 0).then(|| width as f32 / height as f32)
+    }
+
+    /// The actual natural ratio; a rasterized vector resource may have
+    /// fallback viewport dimensions without natural geometry.
+    #[must_use]
+    pub const fn natural_aspect_ratio(&self) -> Option<f32> {
+        self.natural_aspect_ratio
+    }
+
+    pub(crate) fn with_natural_aspect_ratio(mut self, ratio: Option<f32>) -> Self {
+        self.natural_aspect_ratio = ratio.filter(|value| value.is_finite() && *value > 0.0);
+        self
+    }
+
     /// Construct an already-decoded straight-alpha RGBA image.
     ///
     /// # Errors
@@ -724,6 +746,7 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
+            natural_aspect_ratio: Self::pixel_ratio(width, height),
             pixels: OnceLock::from(if share_svg {
                 PackedPixels::SharedSvg(Arc::new(pixels))
             } else {
@@ -760,6 +783,7 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
+            natural_aspect_ratio: Self::pixel_ratio(width, height),
             pixels: OnceLock::from(PackedPixels::Owned(pixels)),
             planar: None,
             video_frame: false,
@@ -775,6 +799,7 @@ impl DecodedImage {
         Self {
             width,
             height,
+            natural_aspect_ratio: Self::pixel_ratio(width, height),
             pixels: OnceLock::new(),
             planar: Some(frame),
             video_frame: true,

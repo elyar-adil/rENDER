@@ -402,6 +402,10 @@ impl ImageResourceProvider for LayoutImages<'_> {
                 .and_then(|base| base.intrinsic_size_for_node(node))
         })
     }
+
+    fn natural_image_aspect_ratio(&self, node: NodeId) -> Option<f32> {
+        self.base?.natural_image_aspect_ratio(node)
+    }
 }
 
 fn absolute_px(style: &ComputedStyle, property: &str) -> Option<f32> {
