@@ -3826,14 +3826,16 @@ impl JsRuntime {
         symbol: &JsSymbol,
         value: JsValue,
     ) -> Result<(), JsError> {
-        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
-            // Sloppy-mode assignment: a `false` from the proxy is ignored.
-            let key = PropertyName::Symbol(symbol.clone());
-            self.proxy_set_property(dom, object, &key, value, JsValue::Object(object))?;
-            return Ok(());
-        }
-        // A write that is refused fails in strict code and is ignored otherwise (PutValue, ECMA-262 6.2.5.6).
+        // PutValue propagates a refusal only in strict code.
         let strict = self.code_is_strict();
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
+            let key = PropertyName::Symbol(symbol.clone());
+            return if self.proxy_set_property(dom, object, &key, value, JsValue::Object(object))? {
+                Ok(())
+            } else {
+                Self::failed_set(strict, "symbol property")
+            };
+        }
         if let Some(own) = self.realm.own_symbol_property(object, symbol) {
             if own.is_accessor() {
                 return match own.setter {
@@ -3850,6 +3852,16 @@ impl JsRuntime {
             self.realm
                 .define_symbol_property(object, symbol, PropertyDescriptor { value, ..own });
             return Ok(());
+        }
+        if self.realm.has_proxy_objects()
+            && let Some(proxy) = self.inherited_symbol_set_proxy(object, symbol)
+        {
+            let key = PropertyName::Symbol(symbol.clone());
+            return if self.proxy_set_property(dom, proxy, &key, value, JsValue::Object(object))? {
+                Ok(())
+            } else {
+                Self::failed_set(strict, "symbol property")
+            };
         }
         if let Some(descriptor) = self.realm.get_symbol_descriptor(object, symbol) {
             if descriptor.is_accessor() {
@@ -3911,6 +3923,18 @@ impl JsRuntime {
                 return Self::failed_set(strict, key);
             }
             return Ok(());
+        }
+        // The existing own-data and own-accessor fast paths stay above this
+        // guard. Only a missing own key can reach a prototype's Proxy [[Set]].
+        if self.realm.has_proxy_objects()
+            && let Some(proxy) = self.inherited_set_proxy(object, key)
+        {
+            let name = PropertyName::String(key.to_owned());
+            return if self.proxy_set_property(dom, proxy, &name, value, JsValue::Object(object))? {
+                Ok(())
+            } else {
+                Self::failed_set(strict, key)
+            };
         }
         if self.realm.has_typed_arrays() {
             match self.realm.inherited_typed_key(object, key) {

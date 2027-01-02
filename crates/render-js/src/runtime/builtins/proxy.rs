@@ -3,6 +3,7 @@
 
 use crate::JsError;
 use crate::JsObject;
+use crate::JsSymbol;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::PropertyDescriptor;
@@ -1256,8 +1257,8 @@ impl JsRuntime {
         self.proxy_get_property(dom, proxy, &key, JsValue::Object(proxy))
     }
 
-    /// `[[Set]]` for a string key, as a sloppy-mode assignment performs it: a
-    /// `false` result is ignored.
+    /// `[[Set]]` for a string key used by an assignment. `PutValue` ignores a
+    /// refusal only in sloppy code; strict code must throw.
     pub(in crate::runtime) fn proxy_set(
         &mut self,
         dom: &mut Dom,
@@ -1266,8 +1267,62 @@ impl JsRuntime {
         value: JsValue,
     ) -> Result<(), JsError> {
         let key = PropertyName::String(property.to_owned());
-        self.proxy_set_property(dom, proxy, &key, value, JsValue::Object(proxy))?;
+        if !self.proxy_set_property(dom, proxy, &key, value, JsValue::Object(proxy))?
+            && self.code_is_strict()
+        {
+            return Err(JsError::type_error(format!(
+                "property {property:?} is not writable"
+            )));
+        }
         Ok(())
+    }
+
+    /// Find the first inherited proxy that would receive `OrdinarySet` before
+    /// an intervening own descriptor. All probes here are internal, never
+    /// observable proxy operations. Typed-array canonical indices terminate
+    /// the ordinary prototype search even if their element is absent.
+    pub(in crate::runtime) fn inherited_set_proxy(
+        &self,
+        object: ObjectId,
+        property: &str,
+    ) -> Option<ObjectId> {
+        let mut current = self.realm.object(object).and_then(JsObject::prototype);
+        while let Some(candidate) = current {
+            if matches!(
+                self.realm.host_ref(candidate),
+                Some(ObjectHost::Proxy { .. })
+            ) {
+                return Some(candidate);
+            }
+            if self.realm.typed_key(candidate, property) != TypedKey::Ordinary
+                || self.realm.own_property(candidate, property).is_some()
+            {
+                return None;
+            }
+            current = self.realm.object(candidate).and_then(JsObject::prototype);
+        }
+        None
+    }
+
+    pub(in crate::runtime) fn inherited_symbol_set_proxy(
+        &self,
+        object: ObjectId,
+        symbol: &JsSymbol,
+    ) -> Option<ObjectId> {
+        let mut current = self.realm.object(object).and_then(JsObject::prototype);
+        while let Some(candidate) = current {
+            if matches!(
+                self.realm.host_ref(candidate),
+                Some(ObjectHost::Proxy { .. })
+            ) {
+                return Some(candidate);
+            }
+            if self.realm.own_symbol_property(candidate, symbol).is_some() {
+                return None;
+            }
+            current = self.realm.object(candidate).and_then(JsObject::prototype);
+        }
+        None
     }
 
     /// `[[HasProperty]]` for a string key.
