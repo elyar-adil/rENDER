@@ -1661,14 +1661,22 @@ fn number_digits(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn is_identifier_start(character: char) -> bool {
-    // ECMAScript IdentifierStart is UnicodeIDStart plus `$` and `_`.
-    unicode_ident::is_xid_start(character) || matches!(character, '_' | '$')
+pub(crate) fn is_identifier_start(character: char) -> bool {
+    // ECMA-262 IdentifierStart is ID_Start, not normalization-stable
+    // XID_Start. Keep the common ASCII path free of property-table lookups.
+    if character.is_ascii() {
+        return character.is_ascii_alphabetic() || matches!(character, '_' | '$');
+    }
+    icu_properties::CodePointSetData::new::<icu_properties::props::IdStart>().contains(character)
 }
 
-fn is_identifier_continue(character: char) -> bool {
-    unicode_ident::is_xid_continue(character)
-        || matches!(character, '_' | '$' | '\u{200c}' | '\u{200d}')
+pub(crate) fn is_identifier_continue(character: char) -> bool {
+    if character.is_ascii() {
+        return character.is_ascii_alphanumeric() || matches!(character, '_' | '$');
+    }
+    matches!(character, '\u{200c}' | '\u{200d}')
+        || icu_properties::CodePointSetData::new::<icu_properties::props::IdContinue>()
+            .contains(character)
 }
 
 #[cfg(test)]

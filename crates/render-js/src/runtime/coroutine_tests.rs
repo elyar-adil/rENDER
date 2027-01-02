@@ -1252,3 +1252,74 @@ let c=g();log.push(c.next().value,c.return('cancel').value);try{capture()}catch(
         "heritage,ReferenceError,true,9,true,finally,K,true,TypeError,finally,heritage,true,ReferenceError,finally,heritage,cancel,ReferenceError"
     );
 }
+
+#[test]
+fn suspending_class_keys_preserve_heritage_key_conversion_and_initialization_order() {
+    assert_eq!(
+        ok(r"
+            class Base {}
+            let Parent = new Proxy(Base,{get(t,k,r){if(k==='prototype') log.push('prototype');return Reflect.get(t,k,r)}});
+            let capture;
+            function* g(){
+                class C extends Parent {
+                    [(capture=()=>C, yield 'first')](x){return x+1}
+                    static [(log.push('middle'), 'middle')] = (log.push('init middle'),3);
+                    [yield 'last'] = 7;
+                    static { log.push('static block'); }
+                }
+                log.push(C.middle,new C().abc(4),new C().field,capture()===C);
+            }
+            let it=g(); log.push(it.next().value);
+            try {capture()} catch(e){log.push(e.name)}
+            let key={toString(){log.push('convert');return 'abc'}};
+            log.push(it.next(key).value);
+            log.push(it.next('field').done);
+        "),
+        "prototype,first,ReferenceError,convert,middle,last,init middle,static block,3,5,7,true,true"
+    );
+}
+
+#[test]
+fn class_key_suspension_cleans_private_frame_after_abrupt_resume() {
+    assert_eq!(
+        ok(r"
+            let inspect;
+            function* g(){
+              try {
+                  class Inner {
+                    #p = 8;
+                    [(inspect = ()=>Inner, yield 'key')]=1;
+                  }
+                  log.push(new Inner().good);
+              }catch(e){log.push(e)}
+              finally{log.push('finally')}
+              let later=class Later { [yield 'other'](){return 9} };
+              return new later().m();
+            }
+            let a=g();log.push(a.next().value);
+            log.push(a.throw('stop').value);
+            log.push(a.next('m').value);
+            try{inspect()}catch(e){log.push(e.name)}
+            let b=g();log.push(b.next().value,b.return('cancel').value);
+        "),
+        "key,stop,finally,other,9,ReferenceError,finally,key,cancel"
+    );
+}
+
+#[test]
+fn async_class_keys_await_in_order_and_keep_symbol_members() {
+    assert_eq!(
+        ok(r"
+            let sym=Symbol('key');
+            async function f(){
+                let C=class {
+                    [await Promise.resolve(sym)](){return 5}
+                    static [await Promise.resolve('field')]=8;
+                };
+                log.push(C.name,new C()[sym](),C.field);
+            }
+            f();log.push('sync');
+        "),
+        "sync,C,5,8"
+    );
+}

@@ -12,6 +12,7 @@
 
 use super::JsRuntime;
 use super::builtins::object::PropertyName;
+use super::class::PreparedClass;
 use super::coroutine::{
     CleanupRegion, CoroutineCode, Instr, IteratorClose, LoopBinding, LoopInfo, SuspendKind,
     awaited_result_name, next_result_name, temp_name,
@@ -161,6 +162,10 @@ pub(super) struct Coroutine {
     pub(super) environment: Vec<Environment>,
     call_environment: Environment,
     class_frame: ClassFrame,
+    /// Nested class-key evaluations may suspend with the private class frame
+    /// active. The class roots are also pinned in hidden lexical bindings.
+    class_key_frames: Vec<(usize, ClassFrame)>,
+    prepared_classes: BTreeMap<usize, PreparedClass>,
     handlers: Vec<Handler>,
     loops: Vec<LoopEntry>,
     /// Actual references for destructuring targets across suspension. Their
@@ -275,6 +280,11 @@ impl Coroutine {
         self.clear_hidden(&format!("%o{slot}"));
         self.clear_hidden(&format!("%s{slot}"));
         self.object_patterns.remove(&slot);
+        if self.prepared_classes.remove(&slot).is_some() {
+            self.class_key_frames.retain(|(active, _)| *active != slot);
+            self.clear_hidden(&format!("%class-constructor{slot}"));
+            self.clear_hidden(&format!("%class-prototype{slot}"));
+        }
         for index in temps.first..temps.end {
             self.clear_hidden(&temp_name(index));
         }
@@ -409,6 +419,8 @@ impl JsRuntime {
             class_frame: self.class_frames.last().cloned().unwrap_or_default(),
             handlers: Vec::new(),
             loops: Vec::new(),
+            class_key_frames: Vec::new(),
+            prepared_classes: BTreeMap::new(),
             pattern_references: BTreeMap::new(),
             object_patterns: BTreeMap::new(),
             for_in_cursors: BTreeMap::new(),
@@ -458,6 +470,8 @@ impl JsRuntime {
             class_frame: ClassFrame::default(),
             handlers: Vec::new(),
             loops: Vec::new(),
+            class_key_frames: Vec::new(),
+            prepared_classes: BTreeMap::new(),
             pattern_references: BTreeMap::new(),
             object_patterns: BTreeMap::new(),
             for_in_cursors: BTreeMap::new(),
@@ -648,12 +662,19 @@ impl JsRuntime {
             &mut self.environment,
             std::mem::take(&mut coroutine.environment),
         );
+        let class_depth = self.class_frames.len();
         self.class_frames.push(coroutine.class_frame.clone());
+        self.class_frames.extend(
+            coroutine
+                .class_key_frames
+                .iter()
+                .map(|(_, frame)| frame.clone()),
+        );
         self.call_stack
             .push(CallFrame::Label(coroutine.label.clone()));
         let result = self.run(dom, &mut coroutine, resume);
         self.call_stack.pop();
-        self.class_frames.pop();
+        self.class_frames.truncate(class_depth);
         coroutine.environment = std::mem::replace(&mut self.environment, outer_environment);
         self.resume_scopes(depth);
         if matches!(result, Ok(CoStep::Complete(_)) | Err(_)) {
@@ -879,22 +900,71 @@ impl JsRuntime {
                 co.pc += 1;
                 Ok(Flow::Next)
             }
+            Instr::ClassPrepare {
+                slot,
+                heritage,
+                elements,
+            } => {
+                let roots = self.transient_roots.len();
+                let prepared = self.prepare_class(dom, heritage.as_deref(), &elements);
+                if let Ok(prepared) = &prepared {
+                    // Preserve even a prototype returned by a getter, which
+                    // need not be reachable from the superclass afterward.
+                    for (name, object) in [
+                        (
+                            format!("%class-constructor{slot}"),
+                            prepared.super_constructor,
+                        ),
+                        (format!("%class-prototype{slot}"), prepared.super_prototype),
+                    ] {
+                        if let Some(object) = object {
+                            co.set_hidden(&name, JsValue::Object(object));
+                        }
+                    }
+                    let frame = self.class_key_frame(prepared);
+                    self.class_frames.push(frame.clone());
+                    co.class_key_frames.push((slot, frame));
+                    co.prepared_classes.insert(slot, prepared.clone());
+                }
+                self.transient_roots.truncate(roots);
+                prepared?;
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ClassKey { target, expression } => {
+                let value = self.evaluate(dom, &expression)?;
+                let roots = self.transient_roots.len();
+                self.pin_value(&value);
+                let key = self.to_property_key_value(dom, value);
+                self.transient_roots.truncate(roots);
+                co.set_hidden(&target, key?);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
             Instr::ClassFinish { class, target } => {
-                // On an error the region stays on the unwind stack. On success
-                // its result remains rooted while all heritage temporaries and
-                // the class's inner name scope are released by this coroutine.
-                let value = self.evaluate_class_in_active_scope(
+                // On error the region remains on the unwind stack; the same
+                // private scope is removed whether a key throws or the body
+                // completes. Keys in this residual class are primitive temps.
+                let prepared = co
+                    .prepared_classes
+                    .get(&class.slot)
+                    .expect("prepared class");
+                let roots = self.transient_roots.len();
+                let value = self.finish_prepared_class_in_active_frame(
                     dom,
                     class.binding.as_deref(),
                     class.function_name.as_deref(),
-                    Some(&class.heritage),
+                    prepared,
                     &class.elements,
-                )?;
+                );
+                self.transient_roots.truncate(roots);
+                let value = value?;
                 self.attach_function_source(&value, &class.source);
                 co.set_hidden(&target, value);
                 self.environment.pop();
                 let entry = co.loops.pop().expect("class has its cleanup region");
                 let region = entry.info.cleanup.expect("class temporary region");
+                self.leave_class_key_region(co, region);
                 co.clear_temporary_region(region, false);
                 co.pc += 1;
                 Ok(Flow::Next)
@@ -1435,6 +1505,18 @@ impl JsRuntime {
         Ok(())
     }
 
+    /// Leave the single nested class-key frame associated with this region.
+    /// Other cleanup regions (destructuring and iterators) have no class frame.
+    fn leave_class_key_region(&mut self, co: &Coroutine, region: CleanupRegion) {
+        if co
+            .class_key_frames
+            .last()
+            .is_some_and(|(slot, _)| *slot == region.slot)
+        {
+            self.class_frames.pop();
+        }
+    }
+
     /// Drop every scope pushed since the innermost loop was entered, which is
     /// how a loop head starts a fresh iteration.
     fn truncate_to_loop(&mut self, co: &Coroutine) {
@@ -1644,6 +1726,7 @@ impl JsRuntime {
                     return Ok(flow);
                 }
                 if let Some(region) = entry.info.cleanup {
+                    self.leave_class_key_region(co, region);
                     co.clear_temporary_region(region, true);
                 }
                 continue;
@@ -1678,6 +1761,7 @@ impl JsRuntime {
                         return Ok(flow);
                     }
                     if let Some(region) = entry.info.cleanup {
+                        self.leave_class_key_region(co, region);
                         co.clear_temporary_region(region, true);
                     }
                 }

@@ -2709,9 +2709,8 @@ impl JsRuntime {
                         {
                             Some(Ok(())) => return Ok(value),
                             Some(Err(())) => {
-                                return Err(JsError::type_error(format!(
-                                    "property {index:?} is not writable"
-                                )));
+                                Self::failed_set(self.code_is_strict(), &index.to_string())?;
+                                return Ok(value);
                             }
                             None => {}
                         }
@@ -3389,9 +3388,7 @@ impl JsRuntime {
                     {
                         Some(Ok(())) => return Ok(()),
                         Some(Err(())) => {
-                            return Err(JsError::type_error(format!(
-                                "property {index:?} is not writable"
-                            )));
+                            return Self::failed_set(self.code_is_strict(), &index.to_string());
                         }
                         None => {}
                     }
@@ -4287,21 +4284,14 @@ impl JsRuntime {
         arguments: &[Expr],
         offset: usize,
     ) -> Result<JsValue, JsError> {
-        // ECMA-262 13.3.5.1 steps 2-3: an operand that is not a constructor
-        // is a TypeError, whatever it is.
+        // EvaluateNew evaluates and pins the original constructor value,
+        // then evaluates every argument before checking IsConstructor.
         let evaluated = self.evaluate(dom, constructor_expr)?;
-        let JsValue::Object(constructor) = evaluated else {
-            return Err(JsError::type_error(format!(
-                "{} is not a constructor",
-                evaluated.to_js_string()
-            ))
-            .at_offset(offset));
-        };
         let roots = self.transient_roots.len();
-        self.transient_roots.push(constructor);
+        self.pin_value(&evaluated);
         let result = self.evaluate_new_with_pinned_constructor(
             dom,
-            constructor,
+            &evaluated,
             constructor_expr,
             arguments,
             offset,
@@ -4313,7 +4303,7 @@ impl JsRuntime {
     fn evaluate_new_with_pinned_constructor(
         &mut self,
         dom: &mut Dom,
-        constructor: ObjectId,
+        evaluated: &JsValue,
         constructor_expr: &Expr,
         arguments: &[Expr],
         offset: usize,
@@ -4322,7 +4312,14 @@ impl JsRuntime {
         for argument in arguments {
             self.evaluate_argument(dom, argument, &mut values)?;
         }
-        let constructed = self.construct(dom, constructor, &values);
+        let JsValue::Object(constructor) = evaluated else {
+            return Err(JsError::type_error(format!(
+                "{} is not a constructor",
+                evaluated.to_js_string()
+            ))
+            .at_offset(offset));
+        };
+        let constructed = self.construct(dom, *constructor, &values);
         constructed.map_err(|error| self.locate_error(error, offset, constructor_expr))
     }
 
@@ -4488,6 +4485,16 @@ impl JsRuntime {
         optional: bool,
     ) -> Result<Option<(JsValue, JsValue)>, JsError> {
         let (callee_value, receiver) = match callee {
+            // Parentheses terminate optional propagation, but do not discard
+            // a successful property reference: (o?.m)() must retain o as this.
+            Expr::OptionalChain(inner) => match self.resolve_call_target(dom, inner, false) {
+                Ok(Some((value, receiver))) => (value, receiver),
+                Ok(None) => (JsValue::Undefined, JsValue::Undefined),
+                Err(error) if error.is_optional_short_circuit() => {
+                    (JsValue::Undefined, JsValue::Undefined)
+                }
+                Err(error) => return Err(error),
+            },
             // `f?.()` / `o.m?.()`: resolve the inner callee with its receiver;
             // a callee that is nullish ends the whole chain.
             Expr::OptionalGuard(inner) => {
@@ -4525,9 +4532,6 @@ impl JsRuntime {
             } => {
                 let receiver = self.evaluate(dom, object)?;
                 if matches!(receiver, JsValue::Null | JsValue::Undefined) {
-                    if optional {
-                        return Ok(None);
-                    }
                     // ECMA-262 13.3.3: a nullish base is a TypeError, not the
                     // optional-call short circuit.
                     return Err(JsError::type_error(format!(
@@ -4554,9 +4558,6 @@ impl JsRuntime {
             } => {
                 let receiver = self.evaluate(dom, object)?;
                 if matches!(receiver, JsValue::Null | JsValue::Undefined) {
-                    if optional {
-                        return Ok(None);
-                    }
                     // The property expression is evaluated before the nullish
                     // check (ECMA-262 13.3.3).
                     let key_value = self.evaluate(dom, property)?;
@@ -4580,6 +4581,9 @@ impl JsRuntime {
                         && let JsValue::Object(object) = &receiver
                         && let Some(value) = self.realm.dense_array_data(*object, index as usize)
                     {
+                        if optional && matches!(value, JsValue::Undefined | JsValue::Null) {
+                            return Ok(None);
+                        }
                         return Ok(Some((value, receiver)));
                     }
                     let key_value = self.to_property_key_value(dom, key_value)?;
@@ -4587,6 +4591,9 @@ impl JsRuntime {
                         JsValue::Symbol(symbol) => {
                             let object = self.coerce_member_base(&receiver, "[Symbol]")?;
                             let callee = self.get_symbol_value(dom, object, &symbol)?;
+                            if optional && matches!(callee, JsValue::Undefined | JsValue::Null) {
+                                return Ok(None);
+                            }
                             return Ok(Some((callee, receiver)));
                         }
                         JsValue::String(key) => key,
@@ -5878,11 +5885,14 @@ impl JsRuntime {
         name: &str,
         value: JsValue,
     ) -> Result<(), JsError> {
-        let _still_exists = self.property_in(
+        let still_exists = self.property_in(
             dom,
             &JsValue::String((name.to_owned()).into()),
             &JsValue::Object(object),
         )?;
+        if !still_exists && self.code_is_strict() {
+            return Err(JsError::reference(format!("{name} is not defined")));
+        }
         self.set_member(dom, object, name, value)
     }
 
@@ -5899,13 +5909,18 @@ impl JsRuntime {
         };
         if let Some(object) = self.with_object_at(depth) {
             // GetBindingValue of an object environment record (ECMA-262
-            // 9.1.1.2.6): a property that has gone reads as `undefined`.
+            // 9.1.1.2.6): a property that has gone reads as undefined in
+            // sloppy code and throws a ReferenceError in strict code.
             if !self.property_in(
                 dom,
                 &JsValue::String((name.to_owned()).into()),
                 &JsValue::Object(object),
             )? {
-                return Ok(JsValue::Undefined);
+                return if self.code_is_strict() {
+                    Err(JsError::reference(format!("{name} is not defined")))
+                } else {
+                    Ok(JsValue::Undefined)
+                };
             }
             return self.get_member(dom, object, name);
         }
@@ -7765,16 +7780,12 @@ impl JsRuntime {
                         .filter(crate::value::PropertyDescriptor::is_accessor)
                     {
                         if accessor.setter.is_none() {
-                            return Err(JsError::type_error(format!(
-                                "property {property:?} is not writable"
-                            )));
+                            return Self::failed_set(self.code_is_strict(), property);
                         }
                         return self.set_value(dom, object, property, value);
                     }
                     if !self.realm.set_property_str(object, property, value) {
-                        return Err(JsError::type_error(format!(
-                            "property {property:?} is not writable"
-                        )));
+                        return Self::failed_set(self.code_is_strict(), property);
                     }
                     let length = self.array_length(object)?;
                     if index >= length {

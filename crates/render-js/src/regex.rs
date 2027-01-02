@@ -1208,14 +1208,11 @@ fn hex_value(characters: &[u32], cursor: usize, digits: usize) -> Option<u32> {
 }
 
 fn is_identifier_start(character: char) -> bool {
-    character == '$' || character == '_' || unicode_ident::is_xid_start(character)
+    crate::lexer::is_identifier_start(character)
 }
 
 fn is_identifier_part(character: char) -> bool {
-    is_identifier_start(character)
-        || character == '\u{200c}'
-        || character == '\u{200d}'
-        || unicode_ident::is_xid_continue(character)
+    crate::lexer::is_identifier_continue(character)
 }
 
 /// Whether two groups share a disjunction and sit in different branches of it.

@@ -47,6 +47,17 @@ use crate::runtime::types::ThisContext;
 use crate::value::ObjectHost;
 use crate::value::PropertyDescriptor;
 
+/// Heritage validated once, together with the real lexical private-name scope.
+/// A resumable class keeps its object identities rooted in hidden bindings
+/// until property-key evaluation has completed.
+#[derive(Clone, Debug)]
+pub(super) struct PreparedClass {
+    pub(super) super_constructor: Option<ObjectId>,
+    pub(super) super_prototype: Option<ObjectId>,
+    pub(super) derived: bool,
+    private_names: Rc<PrivateScope>,
+}
+
 impl JsRuntime {
     /// The class metadata of the innermost active class function.
     pub(super) fn class_frame(&self) -> Option<Rc<ClassFunction>> {
@@ -170,6 +181,28 @@ impl JsRuntime {
         super_class: Option<&Expr>,
         elements: &[ClassElement],
     ) -> Result<JsValue, JsError> {
+        let prepared = self.prepare_class(dom, super_class, elements)?;
+        let frame = self.class_key_frame(&prepared);
+        self.class_frames.push(frame);
+        let result = self.finish_prepared_class_in_active_frame(
+            dom,
+            name,
+            function_name,
+            &prepared,
+            elements,
+        );
+        self.class_frames.pop();
+        result
+    }
+
+    /// Validate heritage and reserve the private names before any key is
+    /// evaluated. The caller keeps the returned prototype roots alive.
+    pub(super) fn prepare_class(
+        &mut self,
+        dom: &mut Dom,
+        super_class: Option<&Expr>,
+        elements: &[ClassElement],
+    ) -> Result<PreparedClass, JsError> {
         // 2. Heritage: the parent constructor and the prototype of the new
         // class's prototype object.
         let (super_constructor, super_prototype) = match super_class {
@@ -234,30 +267,15 @@ impl JsRuntime {
                 .and_then(|frame| frame.private_scope.clone()),
         });
 
-        self.evaluate_class_body(
-            dom,
-            function_name,
-            name,
+        Ok(PreparedClass {
             super_constructor,
             super_prototype,
             derived,
-            &private_names,
-            elements,
-        )
+            private_names,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_class_body(
-        &mut self,
-        dom: &mut Dom,
-        name: Option<&str>,
-        binding: Option<&str>,
-        super_constructor: Option<ObjectId>,
-        super_prototype: Option<ObjectId>,
-        derived: bool,
-        private_names: &Rc<PrivateScope>,
-        elements: &[ClassElement],
-    ) -> Result<JsValue, JsError> {
+    pub(super) fn class_key_frame(&self, prepared: &PreparedClass) -> ClassFrame {
         // The class body itself is a lexical private-name scope: nested
         // class expressions defined in keys, methods, or initializers see
         // this class's names.
@@ -268,25 +286,36 @@ impl JsRuntime {
             .last()
             .map(|frame| frame.this_context)
             .unwrap_or_default();
-        self.class_frames.push(ClassFrame {
+        ClassFrame {
             function: None,
-            private_scope: Some(private_names.clone()),
+            private_scope: Some(prepared.private_names.clone()),
             this_context,
             // Class bodies are always strict mode code (ECMA-262 11.2.1).
             strict: true,
-        });
-        let result = self.evaluate_class_body_inner(
+        }
+    }
+
+    /// Finish evaluation in the same private frame as the computed keys.
+    /// Normal classes resolve all keys here; resumable classes substitute
+    /// only already-converted property keys, which have no user effects.
+    pub(super) fn finish_prepared_class_in_active_frame(
+        &mut self,
+        dom: &mut Dom,
+        binding: Option<&str>,
+        function_name: Option<&str>,
+        prepared: &PreparedClass,
+        elements: &[ClassElement],
+    ) -> Result<JsValue, JsError> {
+        self.evaluate_class_body_inner(
             dom,
-            name,
+            function_name,
             binding,
-            super_constructor,
-            super_prototype,
-            derived,
-            private_names,
+            prepared.super_constructor,
+            prepared.super_prototype,
+            prepared.derived,
+            &prepared.private_names,
             elements,
-        );
-        self.class_frames.pop();
-        result
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

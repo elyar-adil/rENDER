@@ -4752,3 +4752,87 @@ fn class_field_initializer_and_arrows_have_their_own_undefined_new_target() {
         "true|true|true|true|true|true|true|true|true"
     );
 }
+
+#[test]
+fn new_evaluates_arguments_before_rejecting_a_primitive_constructor() {
+    assert_eq!(
+        ok(r"
+        let seen=[];
+        let bad=5;
+        try { new bad(bad=function(){},seen.push('arg')); }
+        catch(e){seen.push(e.name)}
+        try { new (0)((()=>{throw 'argument exception'})()); }
+        catch(e){seen.push(e)}
+        seen.join('|')
+    "),
+        "arg|TypeError|argument exception"
+    );
+}
+
+#[test]
+fn grouped_optional_calls_preserve_reference_and_only_short_circuit_the_chain() {
+    assert_eq!(
+        ok(r"
+        let result=[], a={b(){return this.x}, x:42}, absent=null, key=Symbol('key');
+        result.push((a?.b)(),(a?.b)?.(),a.b?.(),a?.b(),(a?.['b'])());
+        result.push((absent?.b)?.()===undefined);
+        try {(absent?.b)()}catch(e){result.push(e.name)}
+        try {absent.b?.()}catch(e){result.push(e.name)}
+        try {absent['b']?.()}catch(e){result.push(e.name)}
+        let items=[undefined];a[key]=null;
+        result.push(items[0]?.()===undefined,a[key]?.()===undefined);
+        result.join('|')
+    "),
+        "42|42|42|42|42|true|TypeError|TypeError|TypeError|true|true"
+    );
+}
+
+#[test]
+fn ecmascript_identifier_properties_use_id_not_xid() {
+    assert_eq!(
+        ok(r"
+        let a゛=1, \u037A=2;
+        let result = a\u309B + ͺ;
+        let re=/(?<a゛>x)\k<a゛>/u;
+        [result,re.test('xx')].join('|')
+    "),
+        "3|true"
+    );
+}
+
+#[test]
+fn strict_object_environment_writes_reject_a_binding_removed_by_its_getter() {
+    assert_eq!(
+        ok(r"
+        let scope = {get key(){delete this.key; return 2}}, seen=[];
+        with(scope) {
+            (function(){'use strict';try{key += 4}catch(e){seen.push(e.name)}})();
+        }
+        seen.push('key' in scope);
+        let scope2={get key(){delete this.key;return 2}};
+        with(scope2){key++}
+        seen.push(scope2.key);
+        seen.join('|')
+    "),
+        "ReferenceError|false|3"
+    );
+}
+
+#[test]
+fn array_refused_index_write_respects_the_syntactic_strictness() {
+    assert_eq!(
+        ok(r"
+        let a=[]; let out=[];
+        Object.defineProperty(a,'1',{get(){return 3},configurable:true});
+        a[1]=4;
+        out.push(a[1]);
+        Object.defineProperty(a,'0',{value:5,writable:false});
+        a[0]=9;
+        out.push(a[0]);
+        try{(function(){'use strict';a[0]=9})()}catch(e){out.push(e.name)}
+        try{(function(){'use strict';a[1]=9})()}catch(e){out.push(e.name)}
+        out.join('|')
+    "),
+        "3|5|TypeError|TypeError"
+    );
+}

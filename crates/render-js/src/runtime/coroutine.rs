@@ -99,14 +99,14 @@ pub(super) struct LoopBinding {
     pub(super) temporary: bool,
 }
 
-/// A class definition whose heritage has a real suspension point.
-/// Computed member names are still evaluated by the normal class evaluator,
-/// after the validated heritage and in the same inner class scope.
+/// A class definition whose heritage or computed property name suspends.
+/// Key expressions are resolved in the original private scope and converted
+/// before any later key is evaluated.
 #[derive(Debug)]
 pub(super) struct ResumableClass {
     pub(super) binding: Option<Rc<str>>,
     pub(super) function_name: Option<Rc<str>>,
-    pub(super) heritage: Rc<Expr>,
+    pub(super) slot: usize,
     pub(super) elements: Rc<Vec<ClassElement>>,
     pub(super) source: Rc<SourceSpan>,
 }
@@ -131,6 +131,18 @@ pub(super) enum Instr {
     ClassOpen {
         binding: Option<Rc<str>>,
         info: Rc<LoopInfo>,
+    },
+    /// Validate heritage and establish the real private scope before evaluating
+    /// even the first computed key.
+    ClassPrepare {
+        slot: usize,
+        heritage: Option<Rc<Expr>>,
+        elements: Rc<Vec<ClassElement>>,
+    },
+    /// Convert an actual computed key exactly once, at its evaluation site.
+    ClassKey {
+        target: Rc<str>,
+        expression: Rc<Expr>,
     },
     /// Complete the normal class definition and leave its temporary region.
     ClassFinish {
@@ -1499,25 +1511,38 @@ impl Compiler {
         heritage: Option<&Expr>,
         elements: &[ClassElement],
         source: &SourceSpan,
-        offset: usize,
+        _offset: usize,
     ) -> Result<Expr, JsError> {
-        // A computed key executes in the class's private scope after heritage
-        // validation. It needs its own resumable phase, not eager hoisting.
-        if elements_have_suspend(elements) {
-            return Err(unsupported("a computed class member name", offset));
-        }
-        let heritage = heritage.ok_or_else(|| unsupported("a class heritage", offset))?;
         let slot = self.fresh_slot();
         let result_index = self.next_temp;
         let result = self.fresh_temp();
         let first_temp = self.next_temp;
         let open = self.emit(Instr::Jump(0));
-        let heritage = self.explode(heritage)?;
+        let heritage = heritage
+            .map(|expression| self.explode(expression).map(Rc::new))
+            .transpose()?;
+        self.emit(Instr::ClassPrepare {
+            slot,
+            heritage,
+            elements: Rc::new(elements.to_vec()),
+        });
+        let mut remaining = elements.to_vec();
+        for element in &mut remaining {
+            if let PropertyKey::Computed(expression) = &element.key {
+                let expression = self.explode(expression)?;
+                let target = self.fresh_temp();
+                self.emit(Instr::ClassKey {
+                    target: target.clone(),
+                    expression: Rc::new(expression),
+                });
+                element.key = PropertyKey::Computed(Box::new(Expr::Identifier(target.to_string())));
+            }
+        }
         let class = Rc::new(ResumableClass {
             binding: binding.map(Rc::from),
             function_name: function_name.map(Rc::from),
-            heritage: Rc::new(heritage),
-            elements: Rc::new(elements.to_vec()),
+            slot,
+            elements: Rc::new(remaining),
             source: Rc::new(source.clone()),
         });
         self.emit(Instr::ClassFinish {

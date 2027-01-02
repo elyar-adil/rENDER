@@ -1616,11 +1616,28 @@ fn install_test262_host(
     runtime
         .define_html_dda_host(dom, host, "IsHTMLDDA")
         .map_err(|error| error.message().to_owned())?;
+    // INTERPRETING.md always permits exposing an actual host GC operation.
+    // The native mark/reclaim collector is invoked synchronously; no JS
+    // replacement or artificial WeakRef clearing is involved.
+    runtime.define_host_function(host, "gc", collect_garbage_host);
     runtime.define_host_function(host, "detachArrayBuffer", detach_array_buffer_host);
     runtime.define_host_function(host, "createRealm", create_realm_host);
     runtime.define_host_function(host, "evalScript", eval_script_host);
     test262_agent::install_functions(runtime, agent);
     Ok(())
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "HostFunction requires a Result even when this native operation is infallible"
+)]
+fn collect_garbage_host(
+    runtime: &mut JsRuntime,
+    _dom: &mut render_core::dom::Dom,
+    _arguments: &[JsValue],
+) -> Result<JsValue, JsError> {
+    runtime.collect_garbage();
+    Ok(JsValue::Undefined)
 }
 
 fn detach_array_buffer_host(
