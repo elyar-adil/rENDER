@@ -838,7 +838,23 @@ impl Compiler {
             } => {
                 for (target, value) in declarations {
                     if target_has_suspend(target) {
-                        return Err(unsupported("a destructuring default", *offset));
+                        let (BindingTarget::Pattern(pattern), Some(initializer)) = (target, value)
+                        else {
+                            return Err(unsupported(
+                                "a destructuring default without an initializer",
+                                *offset,
+                            ));
+                        };
+                        // Declaration initialization is not an assignment to a
+                        // synthesized reference: it must initialize lexical
+                        // bindings (including TDZ/const) in source order.
+                        let value = self.explode(initializer)?;
+                        let value = self.spill(value);
+                        self.binding_pattern(pattern, value.clone(), *kind, *offset)?;
+                        if let Expr::Identifier(name) = value {
+                            self.emit(Instr::DropTemp(Rc::from(name)));
+                        }
+                        continue;
                     }
                     let value = match value {
                         Some(value) => Some(self.explode(value)?),
@@ -1870,6 +1886,184 @@ impl Compiler {
                     slot,
                     is_async: false,
                 }),
+                for_in_slot: None,
+                pattern: Some(PatternRegion {
+                    slot,
+                    temps: PatternTemps {
+                        first: first_temp,
+                        end: self.next_temp,
+                        result: result_temp,
+                    },
+                }),
+            }),
+        };
+        Ok(())
+    }
+
+    /// Lower only a binding subtree that suspends. For an ordinary subtree,
+    /// use the existing declaration `BindingInitialization` implementation.
+    /// Iterator and object-pattern regions keep partially initialized
+    /// declarations, excluded keys and the source alive across suspension.
+    fn binding_pattern(
+        &mut self,
+        pattern: &BindingPattern,
+        source: Expr,
+        kind: VariableKind,
+        offset: usize,
+    ) -> Result<(), JsError> {
+        if !pattern_has_suspend(pattern) {
+            self.emit(Instr::Exec(Rc::new(Statement::VariableList {
+                kind,
+                declarations: vec![(BindingTarget::Pattern(pattern.clone()), Some(source))],
+                offset,
+            })));
+            return Ok(());
+        }
+        match pattern {
+            BindingPattern::Identifier(_) => unreachable!("a binding identifier cannot suspend"),
+            BindingPattern::Default {
+                pattern,
+                value: fallback,
+            } => {
+                let value = self.fresh_temp();
+                self.emit(Instr::SetTemp(value.clone(), Rc::new(source)));
+                let condition = Expr::Binary {
+                    operator: BinaryOp::StrictEqual,
+                    left: Box::new(Expr::Identifier(value.to_string())),
+                    right: Box::new(Expr::Literal(JsValue::Undefined)),
+                    offset,
+                };
+                let skip = self.emit(Instr::JumpIfFalse(Rc::new(condition), 0));
+                let fallback = self.explode(fallback)?;
+                if let BindingPattern::Identifier(name) = pattern.as_ref() {
+                    self.emit(Instr::SetTempNamed {
+                        target: value.clone(),
+                        expression: Rc::new(fallback),
+                        name: Rc::from(name.as_str()),
+                    });
+                } else {
+                    self.emit(Instr::SetTemp(value.clone(), Rc::new(fallback)));
+                }
+                self.patch(skip, self.here());
+                self.binding_pattern(pattern, Expr::Identifier(value.to_string()), kind, offset)?;
+                self.emit(Instr::DropTemp(value));
+                Ok(())
+            }
+            BindingPattern::Array { elements, rest } => {
+                self.array_binding_pattern(elements, rest.as_deref(), source, kind, offset)
+            }
+            BindingPattern::Object { properties, rest } => {
+                self.object_binding_pattern(properties, rest.as_deref(), source, kind, offset)
+            }
+        }
+    }
+
+    fn array_binding_pattern(
+        &mut self,
+        elements: &[Option<BindingPattern>],
+        rest: Option<&BindingPattern>,
+        source: Expr,
+        kind: VariableKind,
+        offset: usize,
+    ) -> Result<(), JsError> {
+        let slot = self.fresh_slot();
+        let first_temp = self.next_temp;
+        let result_temp = match &source {
+            Expr::Identifier(name) => name.strip_prefix("%t").and_then(|index| index.parse().ok()),
+            _ => None,
+        };
+        let open = self.emit(Instr::Jump(0));
+        for element in elements {
+            if let Some(pattern) = element {
+                let value = self.fresh_temp();
+                self.emit(Instr::PatternStep {
+                    slot,
+                    target: Some(value.clone()),
+                });
+                self.binding_pattern(pattern, Expr::Identifier(value.to_string()), kind, offset)?;
+            } else {
+                self.emit(Instr::PatternStep { slot, target: None });
+            }
+        }
+        if let Some(rest) = rest {
+            let value = self.fresh_temp();
+            self.emit(Instr::PatternRest {
+                slot,
+                target: value.clone(),
+            });
+            self.binding_pattern(rest, Expr::Identifier(value.to_string()), kind, offset)?;
+        }
+        self.emit(Instr::PatternFinish { slot });
+        self.instrs[open] = Instr::PatternOpen {
+            source: Rc::new(source),
+            info: Rc::new(LoopInfo {
+                labels: Vec::new(),
+                break_pc: 0,
+                continue_pc: None,
+                unlabeled_break: false,
+                iterator: Some(IteratorClose {
+                    slot,
+                    is_async: false,
+                }),
+                for_in_slot: None,
+                pattern: Some(PatternRegion {
+                    slot,
+                    temps: PatternTemps {
+                        first: first_temp,
+                        end: self.next_temp,
+                        result: result_temp,
+                    },
+                }),
+            }),
+        };
+        Ok(())
+    }
+
+    fn object_binding_pattern(
+        &mut self,
+        properties: &[(PropertyKey, BindingPattern)],
+        rest: Option<&BindingPattern>,
+        source: Expr,
+        kind: VariableKind,
+        offset: usize,
+    ) -> Result<(), JsError> {
+        let slot = self.fresh_slot();
+        let first_temp = self.next_temp;
+        let result_temp = match &source {
+            Expr::Identifier(name) => name.strip_prefix("%t").and_then(|index| index.parse().ok()),
+            _ => None,
+        };
+        let open = self.emit(Instr::Jump(0));
+        for (key, pattern) in properties {
+            let key = match key {
+                PropertyKey::Computed(key) => PropertyKey::Computed(Box::new(self.explode(key)?)),
+                key => key.clone(),
+            };
+            self.emit(Instr::ObjectPatternKey { slot, key });
+            let value = self.fresh_temp();
+            self.emit(Instr::ObjectPatternGet {
+                slot,
+                target: value.clone(),
+            });
+            self.binding_pattern(pattern, Expr::Identifier(value.to_string()), kind, offset)?;
+        }
+        if let Some(rest) = rest {
+            let value = self.fresh_temp();
+            self.emit(Instr::ObjectPatternRest {
+                slot,
+                target: value.clone(),
+            });
+            self.binding_pattern(rest, Expr::Identifier(value.to_string()), kind, offset)?;
+        }
+        self.emit(Instr::PatternFinish { slot });
+        self.instrs[open] = Instr::ObjectPatternOpen {
+            source: Rc::new(source),
+            info: Rc::new(LoopInfo {
+                labels: Vec::new(),
+                break_pc: 0,
+                continue_pc: None,
+                unlabeled_break: false,
+                iterator: None,
                 for_in_slot: None,
                 pattern: Some(PatternRegion {
                     slot,

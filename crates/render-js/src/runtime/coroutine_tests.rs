@@ -1166,3 +1166,34 @@ fn for_in_preserves_utf16_property_key_identity() {
         "55296,1,57344,2,55296,1,57344,2"
     );
 }
+
+#[test]
+fn declaration_patterns_suspend_without_turning_initialization_into_assignment() {
+    assert_eq!(
+        ok(r"
+            async function f(){
+                var {[await Promise.resolve('a')]:x=await 7,...rest}={a:undefined,b:9};
+                const [first=await 3,second=first]=[undefined,undefined];
+                let [third=await 4]=[];
+                log.push(x,rest.b,first,second,third);
+                try{let {a=await b,b=1}={};log.push('wrong')}catch(e){log.push(e.name)};
+            }
+            f();log.push('sync');
+        "),
+        "sync,7,9,3,3,4,ReferenceError"
+    );
+}
+
+#[test]
+fn suspended_binding_pattern_holds_iterator_and_closes_on_abrupt_resume() {
+    assert_eq!(
+        ok(r"
+            let iterator={ [Symbol.iterator](){return this},next(){log.push('next');return {done:false,value:undefined}},return(){log.push('close');return {}}};
+            function* g(){let [x=yield 'default',y=3]=iterator;log.push(x,y);}
+            let it=g();log.push(it.next().value);log.push(it.next(7).done);
+            let abrupt=g();log.push(abrupt.next().value);
+            try{abrupt.throw('stop')}catch(e){log.push(e)};
+        "),
+        "next,default,next,close,7,3,true,next,default,close,stop"
+    );
+}
