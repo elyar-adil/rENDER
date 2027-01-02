@@ -19,17 +19,21 @@
 //! time a string-keyed property of it is used, synchronously, unless that is not
 //! possible (the import-defer proposal's `EnsureDeferredNamespaceEvaluation`).
 //!
-//! Deviations, deliberate and recorded: import attributes reach the loader only
-//! for dynamic imports, since static requests do not record theirs; a source-phase
-//! import always fails, as a source-text module has no source object.
+//! Static and dynamic requests retain their import attributes. Data modules
+//! have one native default export; source-phase JavaScript imports still
+//! fail because a source-text module has no source object.
 
 use super::build_line_starts;
+use super::builtins::json::{JsonNode, JsonParser};
 use super::builtins::promise::PromiseState;
 use super::coroutine::{Compiler, statements_have_suspend};
 use super::types::{Binding, BindingRead, Environment, EnvironmentRecord, PromiseCapability};
-use crate::module::{IMPORT_META_BINDING, ImportName, ImportPhase, ModuleInfo};
+use crate::module::{
+    DEFAULT_BINDING, IMPORT_META_BINDING, ImportName, ImportPhase, ModuleInfo, ModuleType,
+};
 use crate::parser::{Statement, VariableKind};
-use crate::value::{NamespaceExport, ObjectHost};
+use crate::utf16::JsString;
+use crate::value::{NamespaceExport, ObjectHost, TypedArrayKind, TypedBuffer};
 use crate::{CompiledScript, JsError, JsRuntime, JsValue, ObjectId, ScriptOutcome};
 use render_dom::Dom;
 use std::cell::RefCell;
@@ -37,6 +41,57 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// Data-source records are parsed once, then instantiated in each target
+/// realm using that realm's native JSON and `TypedArray` intrinsics.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DataModulePayload {
+    Json(JsonNode),
+    Text(JsString),
+    Bytes(Vec<u8>),
+}
+
+impl DataModulePayload {
+    pub(crate) fn compile(bytes: &[u8], kind: ModuleType) -> Result<Self, JsError> {
+        if kind == ModuleType::Bytes {
+            return Ok(Self::Bytes(bytes.to_vec()));
+        }
+        // UTF-8 decode removes an initial byte-order mark, and preserves all
+        // other characters (using the decoder's replacement semantics).
+        let text =
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes));
+        let text = JsString::from(text.as_ref());
+        match kind {
+            ModuleType::Json => JsonParser::new(text.units())
+                .parse()
+                .map(Self::Json)
+                .map_err(|message| JsError::syntax(message, 0)),
+            ModuleType::Text => Ok(Self::Text(text)),
+            _ => Err(JsError::type_error("invalid data module type")),
+        }
+    }
+
+    fn instantiate(&self, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+        match self {
+            Self::Json(node) => runtime.json_node_to_value(node.clone()),
+            Self::Text(text) => Ok(JsValue::String(text.clone())),
+            Self::Bytes(bytes) => {
+                let length = bytes.len();
+                runtime.ensure_heap_capacity(1)?;
+                let prototype = runtime.realm.uint8_array_intrinsic_prototype();
+                // CreateBytesModule uses a fixed-length immutable ArrayBuffer.
+                let buffer = TypedBuffer::new_immutable(bytes.clone());
+                Ok(JsValue::Object(runtime.realm.typed_array(
+                    TypedArrayKind::Uint8,
+                    buffer,
+                    0,
+                    Some(length),
+                    Some(prototype),
+                )))
+            }
+        }
+    }
+}
 
 /// The host's source of modules (ECMA-262 16.2.1.10 `HostLoadImportedModule`).
 ///
@@ -120,6 +175,7 @@ pub(super) struct ModuleRecord {
     info: Arc<ModuleInfo>,
     statements: Arc<Vec<Statement>>,
     source: Arc<str>,
+    data_module: Option<Arc<DataModulePayload>>,
     /// Module specifier as written -> key of the module it resolves to.
     resolutions: BTreeMap<String, String>,
     status: Status,
@@ -194,7 +250,7 @@ impl JsRuntime {
             return Err(JsError::type_error("declare_module needs a module script"));
         };
         for request in &info.requests {
-            if !resolutions.contains_key(request) {
+            if !resolutions.contains_key(&request.key()) {
                 return Err(JsError::reference(format!(
                     "module specifier {request:?} was not resolved"
                 )));
@@ -250,6 +306,17 @@ impl JsRuntime {
                 }
             }
         }
+        if script.data_module.is_some() {
+            record.bindings.insert(
+                Rc::from(DEFAULT_BINDING),
+                Binding {
+                    value: JsValue::Undefined,
+                    mutable: false,
+                    initialized: false,
+                    kind: VariableKind::Const,
+                },
+            );
+        }
         let environment: Environment = Rc::new(RefCell::new(record));
         let has_tla = statements_have_suspend(&script.statements);
         self.modules_mut().insert(
@@ -259,6 +326,7 @@ impl JsRuntime {
                 info,
                 statements: Arc::clone(&script.statements),
                 source: Arc::clone(&script.source),
+                data_module: script.data_module.clone(),
                 resolutions,
                 status: Status::Unlinked,
                 evaluation_error: None,
@@ -415,11 +483,12 @@ impl JsRuntime {
                         "module specifier {request:?} cannot be loaded: no module loader is installed"
                     )));
                 };
-                let (target, target_script) = loader.load(&module_key, request, &[])?;
+                let (target, target_script) =
+                    loader.load(&module_key, &request.specifier, &request.attributes)?;
                 if !self.modules().contains_key(&target) && queued.insert(target.clone()) {
                     queue.push_back((target.clone(), target_script));
                 }
-                resolutions.insert(request.clone(), target);
+                resolutions.insert(request.key(), target);
             }
             fetched.push((module_key, module_script, resolutions));
         }
@@ -665,8 +734,55 @@ impl JsRuntime {
                 0,
             )),
             (Ok(()), ImportPhase::Defer) => {
-                let namespace = self.module_namespace(module, true)?;
-                self.resolve_promise_with(dom, promise, &JsValue::Object(namespace))?;
+                let dependencies = self.gather_asynchronous_dependencies(module, &mut Vec::new());
+                if dependencies.is_empty() {
+                    let namespace = self.module_namespace(module, true)?;
+                    self.resolve_promise_with(dom, promise, &JsValue::Object(namespace))?;
+                } else {
+                    // The deferred module itself stays unevaluated unless it
+                    // has top-level await. Its TLA dependencies are evaluated
+                    // now. Await their real promises with internal reactions,
+                    // not user-overridable Promise.prototype.then, then resolve
+                    // the deferred namespace exactly once after all complete.
+                    self.with_transient_roots(&[object], |runtime| {
+                        let (combined, combined_object) = runtime.create_promise_record()?;
+                        runtime.transient_roots.push(combined_object);
+                        let remaining = Rc::new(std::cell::Cell::new(dependencies.len()));
+                        let fulfilled = runtime.native_callable(ObjectHost::DeferredModuleJoin {
+                            promise: combined,
+                            object: combined_object,
+                            remaining: remaining.clone(),
+                            rejected: false,
+                        });
+                        runtime.transient_roots.push(fulfilled);
+                        let rejected = runtime.native_callable(ObjectHost::DeferredModuleJoin {
+                            promise: combined,
+                            object: combined_object,
+                            remaining,
+                            rejected: true,
+                        });
+                        runtime.transient_roots.push(rejected);
+                        for dependency in dependencies {
+                            let evaluation = runtime.module_evaluate(dom, &dependency)?;
+                            runtime.perform_then(
+                                evaluation,
+                                Some(fulfilled),
+                                Some(rejected),
+                                None,
+                            )?;
+                        }
+                        let namespace = runtime.native_callable(ObjectHost::ModuleNamespaceOf {
+                            module: module.to_owned(),
+                            deferred: true,
+                        });
+                        runtime.perform_then(
+                            combined,
+                            Some(namespace),
+                            None,
+                            Some(PromiseCapability::Record { promise, object }),
+                        )
+                    })?;
+                }
                 return Ok(());
             }
             (Ok(()), ImportPhase::Evaluation) => None,
@@ -844,7 +960,7 @@ impl JsRuntime {
                 .info
                 .requests
                 .iter()
-                .filter_map(|request| record.resolutions.get(request).cloned())
+                .filter_map(|request| record.resolutions.get(&request.key()).cloned())
                 .collect()
         })
     }
@@ -891,7 +1007,9 @@ impl JsRuntime {
         let Some(record) = self.modules().get(module) else {
             return result;
         };
-        if matches!(record.status, Status::Evaluating | Status::Evaluated) {
+        if record.data_module.is_some()
+            || matches!(record.status, Status::Evaluating | Status::Evaluated)
+        {
             return result;
         }
         if record.has_tla {
@@ -1285,12 +1403,22 @@ impl JsRuntime {
         };
         let environment = record.environment.clone();
         let statements = record.statements.clone();
+        let data = record.data_module.clone();
         self.source_line_starts = build_line_starts(&record.source);
         let suspended = self.suspend_scopes();
         let saved = std::mem::replace(&mut self.environment, vec![Rc::clone(&environment)]);
         // Module code is strict (ECMA-262 11.2.2) and has no class frame of its own.
         let previous_root_strict = std::mem::replace(&mut self.root_strict, true);
-        let completion = self.evaluate_statements(dom, &statements);
+        let completion = if let Some(payload) = data {
+            payload
+                .instantiate(self)
+                .and_then(|value| {
+                    self.initialize_binding(dom, DEFAULT_BINDING, value, VariableKind::Const)
+                })
+                .map(|()| super::eval::Completion::Normal(JsValue::Undefined))
+        } else {
+            self.evaluate_statements(dom, &statements)
+        };
         self.root_strict = previous_root_strict;
         // The module's own `using` resources are disposed when its body is left.
         let completion = self.dispose_scope(dom, &environment, completion);

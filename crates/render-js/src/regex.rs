@@ -1588,8 +1588,13 @@ pub fn advance_index(input: &[u16], index: usize, unicode: bool) -> usize {
 /// # Errors
 ///
 /// Returns the syntax error for a pattern or flag list ECMAScript rejects.
+#[cfg(test)]
 pub fn validate(pattern: &str, flags: &str) -> Result<(), RegexSyntaxError> {
-    match compile(&JsString::from(pattern), flags) {
+    validate_units(&JsString::from(pattern), flags)
+}
+
+pub(crate) fn validate_units(pattern: &JsString, flags: &str) -> Result<(), RegexSyntaxError> {
+    match compile(pattern, flags) {
         Ok(_) => Ok(()),
         Err(error) if error.unsupported => Ok(()),
         Err(error) => Err(error),

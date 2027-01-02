@@ -474,18 +474,29 @@ impl JsRuntime {
         if let Some(ObjectHost::ClassList(node)) = self.realm.host(object) {
             return Ok(index < Self::class_list_tokens(dom, node)?.len() as f64);
         }
-        Ok(match self.realm.host(object) {
+        match self.realm.host(object) {
             Some(ObjectHost::TypedArray {
                 buffer,
                 kind,
                 start,
                 length,
-            }) => buffer
+            }) => Ok(buffer
                 .view_length(kind.element_size(), start, length)
-                .is_some_and(|current| index < current as f64),
-            Some(ObjectHost::StringPrimitive(text)) => index < text.len() as f64,
-            _ => self.realm.get_property(object, &index_key(index)).is_some(),
-        })
+                .is_some_and(|current| index < current as f64)),
+            Some(ObjectHost::StringPrimitive(text)) if index < text.len() as f64 => Ok(true),
+            _ => {
+                let key = index_key(index);
+                // Dense/ordinary own elements need no prototype walk. Holes
+                // must use actual HasProperty: a proxy may be anywhere on
+                // the prototype chain, including one installed by a side
+                // effect during fromIndex conversion.
+                if self.realm.own_property(object, &key).is_some() {
+                    Ok(true)
+                } else {
+                    self.has_property_value(dom, object, &PropertyName::String(key))
+                }
+            }
+        }
     }
 
     /// [[Get]] for an integral index; accessors and proxies run.
@@ -694,6 +705,19 @@ impl JsRuntime {
         }
         let mut constructor = self.get_member(dom, original, "constructor")?;
         if let JsValue::Object(candidate) = constructor {
+            // ArraySpeciesCreate ignores only the foreign realm's intrinsic
+            // %Array% itself, not subclasses, bound functions, or proxies.
+            // Its unforgeable native host identifies that intrinsic even
+            // after script overwrites the foreign global's Array property.
+            if self.is_constructor(candidate)
+                && self.function_realm(candidate)? != self.realm.current_realm()
+                && matches!(
+                    self.realm.host_ref(candidate),
+                    Some(ObjectHost::ArrayConstructor)
+                )
+            {
+                return self.create_array_with_length(length);
+            }
             constructor =
                 self.get_symbol_value(dom, candidate, &JsSymbol::well_known("@@species"))?;
             if matches!(constructor, JsValue::Null) {

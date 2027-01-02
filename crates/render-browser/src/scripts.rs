@@ -199,11 +199,12 @@ impl ScriptBatchPreparation {
                 }
                 Ok(response) => Ok((
                     response.final_url,
-                    String::from_utf8_lossy(&response.body).into_owned(),
+                    response.body,
+                    response.content_type.map(|content| content.media_type),
                 )),
                 Err(error) => Err(error.to_string()),
             };
-            self.graph.complete(&request.url, outcome, limits);
+            self.graph.complete_bytes(&request.url, outcome, limits);
         }
     }
 

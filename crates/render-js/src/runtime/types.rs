@@ -549,6 +549,8 @@ pub(super) enum ClassFieldKey {
     Symbol(crate::JsSymbol),
     /// The private name's id, and its written name for function naming.
     Private(u64, String),
+    /// A compiler-reserved backing field and the declared accessor's name.
+    AutoAccessor(u64, String),
 }
 
 /// Per-call class context backing `super`, `new.target`, private names, and

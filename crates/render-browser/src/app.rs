@@ -143,7 +143,7 @@ use render_core::import_map::ImportMapMiss;
 use render_core::js::{DynamicModuleUnit, HistoryRequest, PendingFetch};
 use render_core::js::{JsValue, RuntimeLimits};
 use render_core::layout::PhysicalPoint;
-use render_core::module_graph::{ModuleGraph, module_key};
+use render_core::module_graph::{ModuleGraph, typed_module_key};
 use render_core::page::PageDomEvent;
 use render_core::paint::DisplayCommand;
 use render_core::script::ScriptDiscoveryLimits;
@@ -5280,14 +5280,28 @@ impl BrowserApp {
                         load.id, load.specifier, load.referrer
                     );
                 }
+                let kind = match render_core::js::ModuleType::from_attributes(&load.attributes) {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        page.page.reject_dynamic_import(load.id, error.to_string());
+                        continue;
+                    }
+                };
                 let referrer = Url::parse(&load.referrer)
                     .unwrap_or_else(|_| page.navigation.committed().target.history_url());
                 match page.module_import_map.resolve(&referrer, &load.specifier) {
                     Ok(url) => {
                         let mut graph = ModuleGraph::new();
                         graph.set_import_map(page.module_import_map.clone());
+                        graph.request_root(&url, kind);
                         let request = FetchRequest::get(url.clone()).with_accept(SCRIPT_ACCEPT);
-                        new_states.push((*tab, load.id, module_key(&url), graph, vec![request]));
+                        new_states.push((
+                            *tab,
+                            load.id,
+                            typed_module_key(&url, kind),
+                            graph,
+                            vec![request],
+                        ));
                     }
                     Err(ImportMapMiss::Blocked) => page.page.reject_dynamic_import(
                         load.id,
@@ -5362,11 +5376,12 @@ impl BrowserApp {
                     )),
                     Ok(response) => Ok((
                         response.final_url,
-                        String::from_utf8_lossy(&response.body).into_owned(),
+                        response.body,
+                        response.content_type.map(|content| content.media_type),
                     )),
                     Err(error) => Err(error.to_string()),
                 };
-                pending.graph.complete(&request.url, outcome, &limits);
+                pending.graph.complete_bytes(&request.url, outcome, &limits);
             }
             let dependencies = pending.graph.take_pending();
             if dependencies.is_empty() {

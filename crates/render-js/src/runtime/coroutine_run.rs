@@ -42,6 +42,8 @@ pub(super) enum Resume {
 #[derive(Clone, Debug)]
 pub(super) enum CoStep {
     Yield(JsValue),
+    /// Synchronous yield* exposes the actual inner `IteratorResult` object.
+    YieldDelegateResult(ObjectId),
     Await(JsValue),
     Complete(JsValue),
 }
@@ -467,7 +469,10 @@ impl JsRuntime {
             state: CoState::Start,
             environment: vec![environment.clone()],
             call_environment: environment,
-            class_frame: ClassFrame::default(),
+            class_frame: ClassFrame {
+                strict: true,
+                ..ClassFrame::default()
+            },
             handlers: Vec::new(),
             loops: Vec::new(),
             class_key_frames: Vec::new(),
@@ -513,6 +518,7 @@ impl JsRuntime {
             }
             (_, resume) => match self.drive(dom, id, resume)? {
                 CoStep::Yield(value) => self.iteration_result(value, false),
+                CoStep::YieldDelegateResult(result) => Ok(JsValue::Object(result)),
                 CoStep::Complete(value) => self.iteration_result(value, true),
                 CoStep::Await(_) => Err(JsError::type_error("await in a synchronous generator")),
             },
@@ -561,7 +567,7 @@ impl JsRuntime {
                     Err(error) => resume = Resume::Throw(self.error_value(&error)),
                 },
                 Ok(CoStep::Complete(value)) => break Ok(Some(value)),
-                Ok(CoStep::Yield(_)) => {
+                Ok(CoStep::Yield(_) | CoStep::YieldDelegateResult(_)) => {
                     break Err(JsError::type_error("yield in an async function"));
                 }
                 Err(error) => break Err(error),
@@ -859,6 +865,7 @@ impl JsRuntime {
                         Ok(Flow::Next)
                     }
                     Completion::Return(value) => self.do_return(dom, co, value),
+                    Completion::TailCall => Err(JsError::type_error("tail call in a coroutine")),
                     Completion::Break(label, _) => self.do_jump(dom, co, label.as_deref(), false),
                     Completion::Continue(label, _) => self.do_jump(dom, co, label.as_deref(), true),
                 }
@@ -1153,6 +1160,85 @@ impl JsRuntime {
                 } else {
                     co.pc += 1;
                 }
+                Ok(Flow::Next)
+            }
+            Instr::JumpIfNullish(expression, target) => {
+                if matches!(
+                    self.evaluate(dom, &expression)?,
+                    JsValue::Null | JsValue::Undefined
+                ) {
+                    co.pc = target;
+                } else {
+                    co.pc += 1;
+                }
+                Ok(Flow::Next)
+            }
+            Instr::PrepareCallReference {
+                expression,
+                value,
+                receiver,
+            } => {
+                let (callee, this_value) = self
+                    .resolve_call_target(dom, &expression, false)?
+                    .ok_or_else(|| JsError::type_error("cannot resolve prepared call reference"))?;
+                co.set_hidden(&value, callee);
+                co.set_hidden(&receiver, this_value);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::BeginCallArguments(name) => {
+                self.ensure_heap_capacity(1)?;
+                let array = self.realm.create_array();
+                // This fresh native array is internal and never exposed to
+                // script; dense slots keep captured values rooted across await.
+                co.set_hidden(&name, JsValue::Object(array));
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::CaptureCallArgument { list, expression } => {
+                let JsValue::Object(array) = co.hidden(&list) else {
+                    return Err(JsError::type_error("prepared call lost its arguments"));
+                };
+                self.with_transient_roots(&[array], |runtime| {
+                    let mut values = Vec::new();
+                    runtime.evaluate_argument(dom, &expression, &mut values)?;
+                    for value in values {
+                        runtime.realm.push_array_literal_element(array, Some(value));
+                    }
+                    Ok::<(), JsError>(())
+                })?;
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::InvokePreparedCall {
+                value,
+                receiver,
+                arguments,
+                target,
+                direct_eval,
+                strict,
+            } => {
+                let JsValue::Object(array) = co.hidden(&arguments) else {
+                    return Err(JsError::type_error("prepared call lost its arguments"));
+                };
+                let mut values = Vec::new();
+                while let Some(value) = self.realm.dense_array_data(array, values.len()) {
+                    values.push(value);
+                }
+                // Callability is checked only after every argument was evaluated.
+                let JsValue::Object(callee) = co.hidden(&value) else {
+                    return Err(JsError::type_error("prepared callee is not callable"));
+                };
+                let result = if direct_eval && self.is_intrinsic_eval(callee) {
+                    match values.first() {
+                        Some(argument) => self.perform_eval(dom, argument.clone(), strict, true)?,
+                        None => JsValue::Undefined,
+                    }
+                } else {
+                    self.call_with_this(dom, callee, &values, co.hidden(&receiver))?
+                };
+                co.set_hidden(&target, result);
+                co.pc += 1;
                 Ok(Flow::Next)
             }
             Instr::PushScope(statements) => {
@@ -1939,54 +2025,52 @@ impl JsRuntime {
         else {
             return Err(JsError::type_error("yield* lost its iterator"));
         };
-        let result = match resume {
-            Resume::Next(value) => {
-                self.call_with_this(dom, next, &[value], JsValue::Object(iterator))?
-            }
+        let (result, is_return) = match resume {
+            Resume::Next(value) => (
+                self.call_with_this(dom, next, &[value], JsValue::Object(iterator))?,
+                false,
+            ),
             Resume::Throw(value) => {
-                let method = self.get_member(dom, iterator, "throw")?;
-                match method {
-                    JsValue::Object(method) if Self::is_callable_object(method, &self.realm) => {
-                        self.call_with_this(dom, method, &[value], JsValue::Object(iterator))?
-                    }
-                    _ => {
-                        let _ = self.close_iterator_object(dom, iterator);
-                        return Err(JsError::type_error(
-                            "the iterator does not provide a 'throw' method",
-                        ));
-                    }
-                }
+                let Some(method) = self.get_method(dom, iterator, "throw")? else {
+                    // Missing throw closes with a normal completion. An abrupt
+                    // return getter/call (or non-object result) takes precedence.
+                    self.close_iterator_object(dom, iterator)?;
+                    return Err(JsError::type_error(
+                        "the iterator does not provide a 'throw' method",
+                    ));
+                };
+                (
+                    self.call_with_this(dom, method, &[value], JsValue::Object(iterator))?,
+                    false,
+                )
             }
-            Resume::Return(value) => {
-                let method = self.get_member(dom, iterator, "return")?;
-                match method {
-                    JsValue::Object(method) if Self::is_callable_object(method, &self.realm) => {
-                        let result =
-                            self.call_with_this(dom, method, &[value], JsValue::Object(iterator))?;
-                        let JsValue::Object(object) = result else {
-                            return Err(JsError::type_error("iterator result is not an object"));
-                        };
-                        if self.get_member(dom, object, "done")?.is_truthy() {
-                            let value = self.get_member(dom, object, "value")?;
-                            return self.do_return(dom, co, value);
-                        }
-                        JsValue::Object(object)
-                    }
-                    _ => return self.do_return(dom, co, value),
-                }
-            }
+            Resume::Return(value) => match self.get_method(dom, iterator, "return")? {
+                Some(method) => (
+                    self.call_with_this(dom, method, &[value], JsValue::Object(iterator))?,
+                    true,
+                ),
+                None => return self.do_return(dom, co, value),
+            },
         };
         let JsValue::Object(result) = result else {
             return Err(JsError::type_error("iterator result is not an object"));
         };
-        let value = self.get_member(dom, result, "value")?;
-        if self.get_member(dom, result, "done")?.is_truthy() {
+        self.with_transient_roots(&[result], |this| {
+            // IteratorComplete precedes IteratorValue; when done is false,
+            // GeneratorYield receives the original result unchanged. In
+            // particular, value may be a getter which must not be read here,
+            // and done need not be a boolean or present as an own property.
+            if !this.get_member(dom, result, "done")?.is_truthy() {
+                return Ok(Flow::Suspend(CoStep::YieldDelegateResult(result)));
+            }
+            let value = this.get_member(dom, result, "value")?;
+            if is_return {
+                return this.do_return(dom, co, value);
+            }
             co.set_hidden(target, value);
             co.pc += 1;
             Ok(Flow::Next)
-        } else {
-            Ok(Flow::Suspend(CoStep::Yield(value)))
-        }
+        })
     }
 
     /// One step of an async `yield*` (ECMA-262 15.5.5 steps 7-8 in an async

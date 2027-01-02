@@ -3255,6 +3255,11 @@ pub(crate) enum ObjectHost {
         stack: ObjectId,
         rejected: bool,
     },
+    /// Native getter or setter of an auto-accessor's private backing slot.
+    AutoAccessor {
+        storage: u64,
+        setter: bool,
+    },
     /// A module namespace object (ECMA-262 10.4.6); the index names its export
     /// table in the realm.
     ModuleNamespace(usize),
@@ -3273,6 +3278,14 @@ pub(crate) enum ObjectHost {
         promise: usize,
         object: ObjectId,
         phase: crate::module::ImportPhase,
+    },
+    /// Internal PromiseAll-style join for the top-level-await dependencies
+    /// of a deferred dynamic import. The combined promise is not observable.
+    DeferredModuleJoin {
+        promise: usize,
+        object: ObjectId,
+        remaining: std::rc::Rc<std::cell::Cell<usize>>,
+        rejected: bool,
     },
     /// The reaction that gives a dynamic import the namespace of `module` once
     /// its evaluation has completed. `deferred` names the deferred namespace.
@@ -3544,6 +3557,7 @@ impl ObjectHost {
                 }
                 | Self::BoundFunction { .. }
                 | Self::BoundCallable { .. }
+                | Self::AutoAccessor { .. }
                 | Self::UserFunction(_)
                 | Self::ArrowFunction(_)
                 | Self::FunctionConstructor(_)
@@ -4023,6 +4037,7 @@ pub struct RealmRecord {
     regexp_constructor: ObjectId,
     date_prototype: ObjectId,
     array_buffer_prototype: ObjectId,
+    uint8_array_prototype: ObjectId,
     shared_array_buffer_prototype: ObjectId,
     data_view_prototype: ObjectId,
     symbol_prototype: ObjectId,
@@ -4709,7 +4724,7 @@ impl Realm {
             object_prototype,
             function_prototype,
         );
-        Self::install_typed_arrays(
+        let uint8_array_prototype = Self::install_typed_arrays(
             objects,
             global,
             object_prototype,
@@ -4860,6 +4875,7 @@ impl Realm {
             regexp_constructor,
             date_prototype,
             array_buffer_prototype,
+            uint8_array_prototype,
             shared_array_buffer_prototype,
             data_view_prototype,
             symbol_prototype,
@@ -7840,7 +7856,7 @@ impl Realm {
         object_prototype: ObjectId,
         function_prototype: ObjectId,
         array_prototype: ObjectId,
-    ) {
+    ) -> ObjectId {
         // §23.2.3: `%TypedArray%.prototype`, which the concrete prototypes inherit.
         let intrinsic_prototype = ObjectId(objects.len());
         objects.push(JsObject {
@@ -8009,6 +8025,7 @@ impl Realm {
                 },
             ),
         );
+        let mut uint8_prototype = None;
         for kind in TypedArrayKind::ALL {
             let prototype = ObjectId(objects.len());
             objects.push(JsObject {
@@ -8084,6 +8101,7 @@ impl Realm {
             // `Uint8Array.prototype` and two static decoders to `Uint8Array`
             // itself; no other typed array has them.
             if kind == TypedArrayKind::Uint8 {
+                uint8_prototype = Some(prototype);
                 for (name, function, arity) in [
                     ("fromBase64", NativeFunction::TypedArrayFromBase64, 1.0),
                     ("fromHex", NativeFunction::TypedArrayFromHex, 1.0),
@@ -8114,6 +8132,7 @@ impl Realm {
                 }
             }
         }
+        uint8_prototype.expect("Uint8Array intrinsic installed")
     }
 
     /// §25.4: the `Atomics` namespace object. It is an ordinary object, not a
@@ -13749,7 +13768,12 @@ impl Realm {
         Self::install_array_statics(objects, array, prototype, function_prototype);
         objects[array.0].properties.insert(
             "prototype",
-            PropertyDescriptor::data(JsValue::Object(prototype)),
+            PropertyDescriptor {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                ..PropertyDescriptor::data(JsValue::Object(prototype))
+            },
         );
         objects[global.0].properties.insert(
             "Array",
@@ -14400,6 +14424,10 @@ impl RealmRecord {
         }
     }
 
+    pub(crate) const fn uint8_array_intrinsic_prototype(&self) -> ObjectId {
+        self.uint8_array_prototype
+    }
+
     pub(crate) const fn data_view_intrinsic_prototype(&self) -> ObjectId {
         self.data_view_prototype
     }
@@ -14471,6 +14499,7 @@ impl RealmRecord {
             self.regexp_constructor,
             self.date_prototype,
             self.array_buffer_prototype,
+            self.uint8_array_prototype,
             self.shared_array_buffer_prototype,
             self.data_view_prototype,
             self.symbol_prototype,

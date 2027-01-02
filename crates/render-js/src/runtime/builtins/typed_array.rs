@@ -1738,21 +1738,6 @@ enum Base64LastChunkHandling {
 }
 
 impl JsRuntime {
-    /// `%Uint8Array.prototype%`, the prototype every result of the static
-    /// `fromBase64`/`fromHex` decoders gets regardless of the receiver method.
-    fn uint8_array_intrinsic_prototype(&self) -> Option<ObjectId> {
-        self.realm
-            .global("Uint8Array")
-            .and_then(|value| match value {
-                JsValue::Object(constructor) => self.realm.get_property(constructor, "prototype"),
-                _ => None,
-            })
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            })
-    }
-
     /// `GetOptionsObject` from the arraybuffer-base64 proposal: `undefined` is
     /// an empty bag, an object is used as-is, and anything else is a `TypeError`.
     fn typed_array_options_object(options: Option<&JsValue>) -> Result<Option<ObjectId>, JsError> {
@@ -1831,7 +1816,7 @@ impl JsRuntime {
         if length > Self::MAX_TYPED_ARRAY_ELEMENTS {
             return Err(self.range_error("typed array length exceeds the engine bound"));
         }
-        let prototype = self.uint8_array_intrinsic_prototype();
+        let prototype = Some(self.realm.uint8_array_intrinsic_prototype());
         self.ensure_heap_capacity(1)?;
         Ok(JsValue::Object(self.realm.typed_array(
             TypedArrayKind::Uint8,

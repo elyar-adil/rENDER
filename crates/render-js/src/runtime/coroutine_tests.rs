@@ -1341,3 +1341,106 @@ fn resumable_nullish_coalescing_uses_the_actual_nullish_types() {
         "true,sync,3,5,0"
     );
 }
+
+#[test]
+fn synchronous_yield_delegation_preserves_iterator_result_identity_and_access_order() {
+    assert_eq!(
+        ok(r"
+            let count=0;
+            const intermediate={get done(){log.push('done');return undefined},
+                get value(){log.push('value');return 17}};
+            const completed={get done(){log.push('completed');return true},
+                get value(){log.push('end');return 23}};
+            const inner={ [Symbol.iterator](){return this},
+                next(){return count++===0?intermediate:completed}};
+            function* outer(){return yield* inner}
+            const obj=outer();
+            const first=obj.next();
+            log.push(first===intermediate);
+            log.push(first.value);
+            const last=obj.next();
+            log.push(last.done,last.value);
+        "),
+        "done,true,value,17,completed,end,true,23"
+    );
+    assert_eq!(
+        ok(r"
+            const intermediate={get done(){log.push('done');return false},
+                get value(){log.push('value');return 17}};
+            const inner={ [Symbol.iterator](){return this},
+                next(){return {value:0,done:false}},
+                'return'(){return intermediate}};
+            function* outer(){yield* inner}
+            const obj=outer(); obj.next();
+            const first=obj.return('stop');log.push(first===intermediate);
+            log.push(first.value);
+        "),
+        "done,true,value,17"
+    );
+}
+
+#[test]
+fn synchronous_yield_delegation_propagates_abrupt_close_and_method_lookup() {
+    assert_eq!(
+        ok(r"
+            const marker={};
+            const inner={ [Symbol.iterator](){return this},
+                next(){return {value:0,done:false}},
+                get 'return'(){throw marker}};
+            function* outer(){yield* inner}
+            const obj=outer();obj.next();
+            try{obj.throw(1)}catch(e){log.push(e===marker)}
+            inner.throw=7;
+            const obj2=outer();obj2.next();
+            try{obj2.throw(1)}catch(e){log.push(e.name)}
+        "),
+        "true,TypeError"
+    );
+}
+
+#[test]
+fn optional_chains_suspend_only_after_reaching_a_nonnull_guard() {
+    assert_eq!(
+        ok(r"
+            async function run(){
+                const obj={a:[11,22]};
+                log.push(obj?.a[await Promise.resolve(1)]);
+                log.push(undefined?.a[await Promise.reject('not reached')]);
+                let calls=0;
+                const absent=null;
+                log.push(absent?.[await (++calls)]);
+                log.push(calls);
+                let target={value:7};
+                log.push(delete target?.[await 'value'],target.value);
+                log.push(delete absent?.[await (++calls)],calls);
+            }
+            run();
+        "),
+        "22,,,0,true,,true,0"
+    );
+}
+
+#[test]
+fn suspended_chain_calls_preserve_reference_and_argument_evaluation_order() {
+    assert_eq!(
+        ok(r"
+            const receiver={mark:'owner',get fn(){
+                log.push('getter');
+                return function(...args){log.push(this.mark,args.join('/'));return 8}
+            }};
+            const spread={ [Symbol.iterator](){log.push('iterator');return [1,2][Symbol.iterator]()}};
+            async function run(){
+                let result=receiver?.fn(...spread,await (log.push('await'),3));
+                log.push(result);
+                result=(receiver?.[await 'fn'])(4);
+                log.push(result);
+                let absent=null;
+                try{(absent?.[await 'x'])(await (log.push('outer arg'),1))}
+                catch(e){log.push(e.name)}
+                log.push(absent?.fn(await (log.push('not reached'),1)));
+            }
+            run();
+        "),
+        "getter,iterator,await,owner,1/2/3,8,getter,owner,4,8,outer arg,TypeError,"
+    );
+}

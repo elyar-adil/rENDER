@@ -20,9 +20,11 @@ use crate::JsError;
 use crate::JsSymbol;
 use crate::JsValue;
 use crate::ObjectId;
+use crate::PropertyDescriptor;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::convert::same_value_zero;
+use crate::utf16::JsString;
 use crate::value::IteratorHelperKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
@@ -949,15 +951,21 @@ impl JsRuntime {
         // Open the inputs, each paired with its key (`undefined` for zip).
         let mut inputs: Vec<(Record, JsValue)> = Vec::new();
         if keyed {
-            for key in self.proxy_own_keys(dom, iterables)? {
-                let enumerable = self
-                    .realm
-                    .own_property(iterables, &key)
-                    .is_some_and(|descriptor| descriptor.enumerable);
+            for key in self.own_property_keys(dom, iterables)? {
+                // Each own descriptor is observed through [[GetOwnProperty]],
+                // then [[Get]] only for an enumerable property. Both can
+                // execute proxy traps and throw after earlier inputs opened.
+                let enumerable = match self.own_descriptor(dom, iterables, &key) {
+                    Ok(descriptor) => descriptor.is_some_and(|descriptor| descriptor.enumerable),
+                    Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
+                };
                 if !enumerable {
                     continue;
                 }
-                let value = match self.get_member(dom, iterables, &key) {
+                let value = match match &key {
+                    PropertyName::String(name) => self.get_member(dom, iterables, name),
+                    PropertyName::Symbol(symbol) => self.get_symbol_value(dom, iterables, symbol),
+                } {
                     Ok(value) => value,
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 };
@@ -967,7 +975,13 @@ impl JsRuntime {
                 match self.get_iterator_flattenable(dom, &value, false) {
                     Ok(record) => {
                         self.root_iterator_record(record);
-                        inputs.push((record, JsValue::String((key).into())));
+                        let key = match key {
+                            PropertyName::String(name) => {
+                                JsValue::String(JsString::from_key(&name))
+                            }
+                            PropertyName::Symbol(symbol) => JsValue::Symbol(symbol),
+                        };
+                        inputs.push((record, key));
                     }
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 }
@@ -1053,8 +1067,11 @@ impl JsRuntime {
         if keyed {
             let mut padding = Vec::with_capacity(inputs.len());
             for (_, key) in inputs {
-                let key = key.to_js_string();
-                let value = self.get_member(dom, *option, &(key).to_key())?;
+                let value = match key {
+                    JsValue::String(name) => self.get_member(dom, *option, &name.to_key())?,
+                    JsValue::Symbol(symbol) => self.get_symbol_value(dom, *option, symbol)?,
+                    _ => return Err(JsError::type_error("invalid keyed zip input")),
+                };
                 self.root_iterator_value(&value);
                 padding.push(value);
             }
@@ -1178,8 +1195,18 @@ impl JsRuntime {
             let object = self.realm.create_ordinary_object();
             self.realm.set_prototype(object, None);
             for (index, result) in results.into_iter().enumerate() {
-                let key = state.buffer[index * ZIP_STRIDE + 3].to_js_string();
-                self.realm.set_property(object, (key).to_key(), result);
+                let defined = match &state.buffer[index * ZIP_STRIDE + 3] {
+                    JsValue::String(name) => self.realm.set_property(object, name.to_key(), result),
+                    JsValue::Symbol(symbol) => self.realm.define_symbol_property(
+                        object,
+                        symbol,
+                        PropertyDescriptor::data(result),
+                    ),
+                    _ => return Err(JsError::type_error("invalid keyed zip input")),
+                };
+                if !defined {
+                    return Err(JsError::type_error("cannot define keyed zip result"));
+                }
             }
             JsValue::Object(object)
         } else {

@@ -1925,11 +1925,7 @@ impl ModuleLoader for Test262ModuleLoader {
         specifier: &str,
         attributes: &[(String, String)],
     ) -> Result<(String, CompiledScript), JsError> {
-        if !attributes.is_empty() {
-            return Err(JsError::type_error(
-                "import attributes are not supported by the test262 host",
-            ));
-        }
+        let kind = render_core::js::ModuleType::from_attributes(attributes)?;
         let base = Url::parse(referrer)
             .map_err(|error| JsError::type_error(format!("bad referrer {referrer}: {error}")))?;
         let url = base
@@ -1938,10 +1934,11 @@ impl ModuleLoader for Test262ModuleLoader {
         let path = url
             .to_file_path()
             .map_err(|()| JsError::type_error(format!("{url} is not a file")))?;
-        let source = fs::read_to_string(&path)
+        let source = fs::read(&path)
             .map_err(|error| JsError::type_error(format!("cannot load {url}: {error}")))?;
-        let script = CompiledScript::compile_module(&source, &RuntimeLimits::default())?;
-        Ok((url.to_string(), script))
+        let script =
+            CompiledScript::compile_module_bytes(&source, kind, &RuntimeLimits::default())?;
+        Ok((kind.key(url.as_str()), script))
     }
 }
 

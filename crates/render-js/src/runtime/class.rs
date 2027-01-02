@@ -373,15 +373,40 @@ impl JsRuntime {
             Some(element) => (element.parameters.clone(), element.body.clone()),
             None => (Vec::new(), std::sync::Arc::default()),
         };
+        // Every auto-accessor has its own storage identity even when a
+        // later public accessor shadows it. It is never a public field.
+        let backing_ids: Vec<Option<u64>> = elements
+            .iter()
+            .map(|element| {
+                if element.kind == ClassElementKind::AutoAccessor {
+                    let id = self.next_private_id;
+                    self.next_private_id = self.next_private_id.saturating_add(1);
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let fields: Vec<ClassFieldDefinition> = elements
             .iter()
             .zip(&resolved_keys)
-            .filter(|(element, _)| !element.is_static && element.kind == ClassElementKind::Field)
-            .map(|(element, key)| ClassFieldDefinition {
-                key: match key {
-                    ResolvedKey::Named(key) => ClassFieldKey::Named(key.clone()),
-                    ResolvedKey::Symbol(symbol) => ClassFieldKey::Symbol(symbol.clone()),
-                    ResolvedKey::Private(id, name) => ClassFieldKey::Private(*id, name.clone()),
+            .zip(&backing_ids)
+            .filter(|((element, _), _)| {
+                !element.is_static
+                    && matches!(
+                        element.kind,
+                        ClassElementKind::Field | ClassElementKind::AutoAccessor
+                    )
+            })
+            .map(|((element, key), backing)| ClassFieldDefinition {
+                key: if let Some(id) = backing {
+                    ClassFieldKey::AutoAccessor(*id, element_name(key))
+                } else {
+                    match key {
+                        ResolvedKey::Named(key) => ClassFieldKey::Named(key.clone()),
+                        ResolvedKey::Symbol(symbol) => ClassFieldKey::Symbol(symbol.clone()),
+                        ResolvedKey::Private(id, name) => ClassFieldKey::Private(*id, name.clone()),
+                    }
                 },
                 initializer: element.initializer.clone(),
             })
@@ -450,7 +475,16 @@ impl JsRuntime {
         }
 
         // 6. Methods and accessors, in source order.
-        for (element, key) in elements.iter().zip(&resolved_keys) {
+        for ((element, key), backing) in elements.iter().zip(&resolved_keys).zip(&backing_ids) {
+            if let Some(storage) = backing {
+                let home = if element.is_static {
+                    constructor
+                } else {
+                    prototype
+                };
+                self.install_auto_accessor(home, key, *storage)?;
+                continue;
+            }
             match element.kind {
                 ClassElementKind::Method | ClassElementKind::Get | ClassElementKind::Set => {}
                 _ => continue,
@@ -547,7 +581,8 @@ impl JsRuntime {
         // Its new.target is undefined even when the entire class is being
         // evaluated inside another constructor.
         self.new_target_stack.push(JsValue::Undefined);
-        let result = self.define_static_elements(dom, constructor, elements, &resolved_keys);
+        let result =
+            self.define_static_elements(dom, constructor, elements, &resolved_keys, &backing_ids);
         self.new_target_stack.pop();
         self.class_frames.pop();
         result?;
@@ -563,13 +598,14 @@ impl JsRuntime {
         constructor: ObjectId,
         elements: &[ClassElement],
         resolved_keys: &[ResolvedKey],
+        backing_ids: &[Option<u64>],
     ) -> Result<(), JsError> {
-        for (element, key) in elements.iter().zip(resolved_keys) {
+        for ((element, key), backing) in elements.iter().zip(resolved_keys).zip(backing_ids) {
             if !element.is_static {
                 continue;
             }
             match element.kind {
-                ClassElementKind::Field => {
+                ClassElementKind::Field | ClassElementKind::AutoAccessor => {
                     let value = match &element.initializer {
                         Some(initializer) => self.in_field_initializer(|runtime| {
                             runtime.with_this(JsValue::Object(constructor), |runtime| {
@@ -578,7 +614,11 @@ impl JsRuntime {
                         })?,
                         None => JsValue::Undefined,
                     };
-                    self.define_field(dom, constructor, key, value)?;
+                    if let Some(storage) = backing {
+                        self.realm.set_private_field(constructor, *storage, value);
+                    } else {
+                        self.define_field(dom, constructor, key, value)?;
+                    }
                 }
                 ClassElementKind::StaticBlock => {
                     self.with_this(JsValue::Object(constructor), |runtime| {
@@ -642,6 +682,67 @@ impl JsRuntime {
         let result = body(self);
         self.environment.pop();
         result
+    }
+
+    fn install_auto_accessor(
+        &mut self,
+        target: ObjectId,
+        key: &ResolvedKey,
+        storage: u64,
+    ) -> Result<(), JsError> {
+        self.ensure_heap_capacity(2)?;
+        let prototype = self.realm.function_intrinsic_prototype();
+        for setter in [false, true] {
+            let callable = self.realm.create_object(Some(prototype));
+            self.transient_roots.push(callable);
+            if let Some(host) = self.realm.host_mut(callable) {
+                *host = ObjectHost::AutoAccessor { storage, setter };
+            }
+            let name = format!(
+                "{} {}",
+                if setter { "set" } else { "get" },
+                element_name(key)
+            );
+            self.realm
+                .install_function_metadata(callable, &name, usize::from(setter));
+            self.install_class_element(
+                target,
+                key,
+                if setter {
+                    ClassElementKind::Set
+                } else {
+                    ClassElementKind::Get
+                },
+                callable,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn call_auto_accessor(
+        &mut self,
+        storage: u64,
+        setter: bool,
+        receiver: &JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(object) = receiver else {
+            return Err(JsError::type_error(
+                "auto-accessor receiver is not an object",
+            ));
+        };
+        let Some(value) = self.realm.private_field(*object, storage) else {
+            return Err(JsError::type_error(
+                "auto-accessor receiver does not have its backing field",
+            ));
+        };
+        if setter {
+            let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+            self.realm.set_private_field(*object, storage, value);
+            Ok(JsValue::Undefined)
+        } else {
+            Ok(value.clone())
+        }
     }
 
     /// Define one method/accessor on a class prototype or constructor.
@@ -813,7 +914,7 @@ impl JsRuntime {
                         let key = PropertyName::Symbol(symbol.clone());
                         runtime.create_data_field_or_throw(dom, instance, &key, value)?;
                     }
-                    ClassFieldKey::Private(id, _) => {
+                    ClassFieldKey::Private(id, _) | ClassFieldKey::AutoAccessor(id, _) => {
                         // PrivateFieldAdd (ECMA-262 7.3.29): an element the
                         // object already has (from a base constructor that
                         // returned it) is an error, not an overwrite.
@@ -923,35 +1024,12 @@ impl JsRuntime {
                 "Cannot read properties of null (reading '{property}')"
             )));
         };
-        if self.realm.has_deferred_namespace() {
-            self.ensure_deferred_read(dom, Some(base), property)?;
-        }
-        if property == "prototype" {
-            self.ensure_inherited_function_prototype(base)?;
-        }
-        if self.realm.get_descriptor(base, property).is_none() {
-            return Ok(JsValue::Undefined);
-        }
-        // Walk to the object that owns the property so accessors resolve from
-        // its descriptor rather than the receiver's.
-        let mut owner = base;
-        loop {
-            match self.realm.own_property(owner, property) {
-                Some(descriptor) => {
-                    if descriptor.is_accessor() {
-                        let Some(getter) = descriptor.getter else {
-                            return Ok(JsValue::Undefined);
-                        };
-                        return self.call_with_this(dom, getter, &[], receiver);
-                    }
-                    return Ok(descriptor.value);
-                }
-                None => match self.realm.get_prototype(owner) {
-                    Some(next) => owner = next,
-                    None => return Ok(JsValue::Undefined),
-                },
-            }
-        }
+        self.get_property_from(
+            dom,
+            base,
+            &PropertyName::String(property.to_owned()),
+            receiver,
+        )
     }
 
     /// `super[symbol]`: a read of a symbol key from the home object's prototype.
@@ -963,58 +1041,34 @@ impl JsRuntime {
         receiver: JsValue,
         symbol: &crate::JsSymbol,
     ) -> Result<JsValue, JsError> {
-        let Some(mut owner) = base else {
+        let Some(base) = base else {
             return Err(JsError::type_error(
                 "Cannot read properties of null (reading a symbol)",
             ));
         };
-        loop {
-            match self.realm.own_symbol_property(owner, symbol) {
-                Some(descriptor) => {
-                    if descriptor.is_accessor() {
-                        let Some(getter) = descriptor.getter else {
-                            return Ok(JsValue::Undefined);
-                        };
-                        return self.call_with_this(dom, getter, &[], receiver);
-                    }
-                    return Ok(descriptor.value);
-                }
-                None => match self.realm.get_prototype(owner) {
-                    Some(next) => owner = next,
-                    None => return Ok(JsValue::Undefined),
-                },
-            }
-        }
+        self.get_property_from(dom, base, &PropertyName::Symbol(symbol.clone()), receiver)
     }
 
-    /// `super.property = value`.
+    /// `super.property = value` and `super[symbol] = value` run the
+    /// actual base [[Set]] with the original receiver. In particular a
+    /// symbol-keyed receiver descriptor does not evaluate a deferred module.
     pub(super) fn write_super_property(
         &mut self,
         dom: &mut Dom,
         base: Option<ObjectId>,
         receiver: JsValue,
-        property: &str,
+        property: &PropertyName,
         value: JsValue,
     ) -> Result<(), JsError> {
-        // PutValue applies ToObject to the base, so a null base throws (ECMA-262 6.2.5.6).
         let Some(base) = base else {
-            return Err(JsError::type_error(format!(
-                "Cannot set properties of null (setting '{property}')"
-            )));
+            return Err(JsError::type_error("Cannot set properties of null"));
         };
-        if self.set_value_with_receiver(
-            dom,
-            base,
-            &PropertyName::String(property.to_owned()),
-            value,
-            receiver,
-        )? || !self.code_is_strict()
+        if self.set_value_with_receiver(dom, base, property, value, receiver)?
+            || !self.code_is_strict()
         {
             Ok(())
         } else {
-            Err(JsError::type_error(format!(
-                "cannot assign to read only property '{property}'"
-            )))
+            Err(JsError::type_error("super property is not writable"))
         }
     }
 
@@ -1125,6 +1179,7 @@ fn field_name(key: &ClassFieldKey) -> String {
                 format!("[{}]", description.to_key())
             }),
         ClassFieldKey::Private(_, private) => format!("#{private}"),
+        ClassFieldKey::AutoAccessor(_, name) => name.clone(),
     }
 }
 
