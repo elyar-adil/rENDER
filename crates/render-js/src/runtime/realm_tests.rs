@@ -366,3 +366,59 @@ fn proxy_exotic_call_and_construct_keep_the_callers_realm_before_the_trap() {
         "19,true"
     );
 }
+
+#[test]
+fn dynamic_coroutine_constructors_preserve_kind_and_new_target_realm() {
+    let (mut dom, mut runtime) = page();
+    let other = runtime.create_realm(&mut dom);
+    let global = runtime.realm.global_of(other);
+    runtime
+        .realm
+        .set_global("other", crate::JsValue::Object(global));
+    run_in(
+        &mut dom,
+        &mut runtime,
+        other,
+        r"
+        globalThis.protos = [
+            Object.getPrototypeOf(function*(){}),
+            Object.getPrototypeOf(async function(){}),
+            Object.getPrototypeOf(async function*(){})
+        ];
+        globalThis.target = function(){};
+        target.prototype = null;
+    ",
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+        var ordinary = [
+            Object.getPrototypeOf(function*(){}),
+            Object.getPrototypeOf(async function(){}),
+            Object.getPrototypeOf(async function*(){})
+        ];
+        var bodies = ['yield a+1;', 'return a+1;', 'yield a+1;'];
+        var checks=[];
+        for(var i=0;i<ordinary.length;i++){
+            var C = ordinary[i].constructor;
+            var f = C('a',bodies[i]);
+            var g = new C('a',bodies[i]);
+            var h = Reflect.construct(C,['a',bodies[i]],other.target);
+            checks.push(Object.getPrototypeOf(C)===Function,
+                Object.getPrototypeOf(f)===ordinary[i],
+                Object.getPrototypeOf(g)===ordinary[i],
+                Object.getPrototypeOf(h)===other.protos[i],
+                ordinary[i]!==other.protos[i],
+                f.length===1 && f.name==='anonymous');
+            try{new f();checks.push(false)}catch(e){checks.push(e instanceof TypeError)}
+        }
+        checks.push(ordinary[0].constructor('a','yield a+1;')(10).next().value===11);
+        checks.push(Object.getPrototypeOf(async()=>{})===ordinary[1]);
+        checks.every(Boolean)
+    "
+        ),
+        "true"
+    );
+}

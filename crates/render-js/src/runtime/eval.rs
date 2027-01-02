@@ -1121,7 +1121,8 @@ impl JsRuntime {
         let name = name.unwrap_or("");
         let sloppy_plain = !arrow && !strict && class_is_none && !kind.is_coroutine() && !method;
         let function = if arrow {
-            self.realm.arrow_function(function_index, name, length)
+            self.realm
+                .arrow_function(function_index, name, length, kind)
         } else if defer_prototype {
             self.realm.ordinary_function(function_index, name, length)
         } else {
@@ -7904,7 +7905,7 @@ impl JsRuntime {
                 // Symbol also has [[Construct]]; its body rejects NewTarget.
                 | ObjectHost::SymbolConstructor
                 | ObjectHost::BooleanConstructor
-                | ObjectHost::FunctionConstructor
+                | ObjectHost::FunctionConstructor(_)
                 | ObjectHost::DateConstructor
                 | ObjectHost::ErrorConstructor(_)
                 | ObjectHost::AggregateErrorConstructor
@@ -8078,6 +8079,7 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         arguments: &[JsValue],
+        kind: FunctionKind,
     ) -> Result<JsValue, JsError> {
         let mut parts = Vec::with_capacity(arguments.len());
         for argument in arguments {
@@ -8089,7 +8091,13 @@ impl JsRuntime {
             .map(JsString::to_lossy)
             .collect::<Vec<_>>()
             .join(",");
-        let source = format!("(function anonymous({parameters}\n) {{\n{body}\n}})");
+        let prefix = match kind {
+            FunctionKind::Normal => "function",
+            FunctionKind::Generator => "function*",
+            FunctionKind::Async => "async function",
+            FunctionKind::AsyncGenerator => "async function*",
+        };
+        let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
         self.evaluate_function_source(dom, &source)
     }
 
@@ -8256,20 +8264,18 @@ impl JsRuntime {
                     ))
                 })
             }
-            Some(ObjectHost::FunctionConstructor) => {
+            Some(ObjectHost::FunctionConstructor(kind)) => {
                 // CreateDynamicFunction parses the argument strings before the
                 // observable lookup on NewTarget. Its freshly allocated function
                 // must inherit from the actual NewTarget's intrinsic prototype.
-                let value = self.function_constructor(dom, arguments)?;
+                let value = self.function_constructor(dom, arguments, kind)?;
                 let JsValue::Object(function) = value else {
                     unreachable!("Function constructor returns an object")
                 };
                 self.with_transient_roots(&[function], |runtime| {
-                    let prototype = runtime.get_constructor_prototype(
-                        dom,
-                        target,
-                        RealmRecord::function_intrinsic_prototype,
-                    )?;
+                    let prototype = runtime.get_constructor_prototype(dom, target, |realm| {
+                        realm.dynamic_function_intrinsic_prototype(kind)
+                    })?;
                     let applied = runtime.realm.set_prototype(function, Some(prototype));
                     debug_assert!(applied);
                     Ok(JsValue::Object(function))
@@ -8720,7 +8726,9 @@ impl JsRuntime {
             match self.realm.host(callee) {
                 Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
                 Some(ObjectHost::ArrayConstructor) => self.array_constructor(arguments),
-                Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
+                Some(ObjectHost::FunctionConstructor(kind)) => {
+                    self.function_constructor(dom, arguments, kind)
+                }
                 // ECMA-262 22.1.1.1 step 2.a: `String(symbol)` without `new` is the
                 // symbol's descriptive string, not a ToString (which would throw).
                 Some(ObjectHost::StringConstructor) => {

@@ -3114,7 +3114,7 @@ pub(crate) enum ObjectHost {
     PromiseConstructor,
     AggregateErrorConstructor,
     ObjectConstructor,
-    FunctionConstructor,
+    FunctionConstructor(FunctionKind),
     StringConstructor,
     NumberConstructor,
     BigIntConstructor,
@@ -3504,7 +3504,7 @@ impl ObjectHost {
                 | Self::BoundCallable { .. }
                 | Self::UserFunction(_)
                 | Self::ArrowFunction(_)
-                | Self::FunctionConstructor
+                | Self::FunctionConstructor(_)
                 | Self::StringConstructor
                 | Self::NumberConstructor
                 | Self::BigIntConstructor
@@ -4007,6 +4007,8 @@ pub struct RealmRecord {
     regexp_string_iterator_prototype: ObjectId,
     /// `%GeneratorPrototype%`: `next`, `return` and `throw` of every generator.
     generator_prototype: ObjectId,
+    generator_function_prototype: ObjectId,
+    async_function_prototype: ObjectId,
     /// `%AsyncGeneratorPrototype%` (ECMA-262 27.6.1).
     async_generator_prototype: ObjectId,
     /// `%AsyncGeneratorFunction.prototype%` (ECMA-262 27.7.1): the prototype of
@@ -4616,11 +4618,29 @@ impl Realm {
             Self::install_regexp_string_iterator(objects, iterator_prototype, function_prototype);
         let generator_prototype =
             Self::install_generator(objects, function_prototype, iterator_prototype);
-        let (
-            async_generator_prototype,
-            async_from_sync_iterator_prototype,
-            async_generator_function_prototype,
-        ) = Self::install_async_iteration(objects, object_prototype, function_prototype);
+        let (async_generator_prototype, async_from_sync_iterator_prototype) =
+            Self::install_async_iteration(objects, object_prototype, function_prototype);
+        let generator_function_prototype = Self::install_dynamic_function_kind(
+            objects,
+            global,
+            function_prototype,
+            FunctionKind::Generator,
+            Some(generator_prototype),
+        );
+        let async_function_prototype = Self::install_dynamic_function_kind(
+            objects,
+            global,
+            function_prototype,
+            FunctionKind::Async,
+            None,
+        );
+        let async_generator_function_prototype = Self::install_dynamic_function_kind(
+            objects,
+            global,
+            function_prototype,
+            FunctionKind::AsyncGenerator,
+            Some(async_generator_prototype),
+        );
         let collection_prototypes =
             Self::install_collections(objects, global, object_prototype, function_prototype);
         let map_prototype = collection_prototypes[0];
@@ -4715,7 +4735,7 @@ impl Realm {
                     | ObjectHost::BoundCallable { .. }
                     | ObjectHost::UserFunction(_)
                     | ObjectHost::ArrowFunction(_)
-                    | ObjectHost::FunctionConstructor
+                    | ObjectHost::FunctionConstructor(_)
                     | ObjectHost::StringConstructor
                     | ObjectHost::NumberConstructor
                     | ObjectHost::BigIntConstructor
@@ -4802,6 +4822,8 @@ impl Realm {
             source_iterator_prototypes,
             regexp_string_iterator_prototype,
             generator_prototype,
+            generator_function_prototype,
+            async_function_prototype,
             async_generator_prototype,
             async_generator_function_prototype,
             async_from_sync_iterator_prototype,
@@ -8598,7 +8620,7 @@ impl Realm {
         objects: &mut ObjectSlots,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> (ObjectId, ObjectId, ObjectId) {
+    ) -> (ObjectId, ObjectId) {
         let async_iterator = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
@@ -8670,39 +8692,73 @@ impl Realm {
         );
         Self::set_one_parameter_lengths(objects, from_sync, &["next", "return", "throw"]);
 
-        // %AsyncGeneratorFunction.prototype% (ECMA-262 27.7.1) and its links.
-        let generator_function = ObjectId(objects.len());
+        (generator, from_sync)
+    }
+
+    /// Install the realm-local intrinsic constructor and its non-callable
+    /// prototype. Generator functions additionally link the generator-object
+    /// prototype; no constructor is exposed on the global object.
+    fn install_dynamic_function_kind(
+        objects: &mut ObjectSlots,
+        global: ObjectId,
+        function_prototype: ObjectId,
+        kind: FunctionKind,
+        generator: Option<ObjectId>,
+    ) -> ObjectId {
+        let name = match kind {
+            FunctionKind::Generator => "GeneratorFunction",
+            FunctionKind::Async => "AsyncFunction",
+            FunctionKind::AsyncGenerator => "AsyncGeneratorFunction",
+            FunctionKind::Normal => unreachable!("ordinary Function is already installed"),
+        };
+        let ordinary = match objects[global.0]
+            .properties
+            .get("Function")
+            .map(|descriptor| &descriptor.value)
+        {
+            Some(JsValue::Object(id)) => *id,
+            _ => unreachable!("Function is installed before coroutine intrinsics"),
+        };
+        let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
             ..JsObject::default()
         });
-        let link = |value: JsValue, writable: bool| PropertyDescriptor {
+        let constructor = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(ordinary),
+            host: ObjectHost::FunctionConstructor(kind),
+            properties: Self::function_metadata(name, 1.0),
+            ..JsObject::default()
+        });
+        let link = |value: JsValue, configurable: bool| PropertyDescriptor {
             getter: None,
             setter: None,
             value,
-            writable,
+            writable: false,
             enumerable: false,
-            configurable: true,
+            configurable,
         };
-        objects[generator_function.0]
+        objects[constructor.0]
             .properties
-            .insert("prototype", link(JsValue::Object(generator), false));
-        objects[generator.0].properties.insert(
-            "constructor",
-            link(JsValue::Object(generator_function), false),
-        );
+            .insert("prototype", link(JsValue::Object(prototype), false));
+        objects[prototype.0]
+            .properties
+            .insert("constructor", link(JsValue::Object(constructor), true));
+        if let Some(generator) = generator {
+            objects[prototype.0]
+                .properties
+                .insert("prototype", link(JsValue::Object(generator), true));
+            objects[generator.0]
+                .properties
+                .insert("constructor", link(JsValue::Object(prototype), true));
+        }
         let tag = JsSymbol::well_known("@@toStringTag");
-        objects[generator_function.0].symbols.insert(
+        objects[prototype.0].symbols.insert(
             tag.id(),
-            (
-                tag,
-                link(
-                    JsValue::String(("AsyncGeneratorFunction".to_owned()).into()),
-                    false,
-                ),
-            ),
+            (tag, link(JsValue::String(JsString::from_key(name)), true)),
         );
-        (generator, from_sync, generator_function)
+        prototype
     }
 
     /// Give the methods of `target` named in `names` the spec `length` of one.
@@ -11829,7 +11885,7 @@ impl Realm {
         let function = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(prototype),
-            host: ObjectHost::FunctionConstructor,
+            host: ObjectHost::FunctionConstructor(FunctionKind::Normal),
             ..JsObject::default()
         });
         objects[function.0].properties.insert(
@@ -14006,6 +14062,18 @@ impl RealmRecord {
         self.function_prototype
     }
 
+    pub(crate) const fn dynamic_function_intrinsic_prototype(
+        &self,
+        kind: FunctionKind,
+    ) -> ObjectId {
+        match kind {
+            FunctionKind::Normal => self.function_intrinsic_prototype(),
+            FunctionKind::Generator => self.generator_function_prototype,
+            FunctionKind::Async => self.async_function_prototype,
+            FunctionKind::AsyncGenerator => self.async_generator_function_prototype,
+        }
+    }
+
     pub(crate) const fn promise_intrinsic_prototype(&self) -> ObjectId {
         self.promise_prototype
     }
@@ -14150,6 +14218,8 @@ impl RealmRecord {
         roots.push(self.array_iterator_prototype);
         roots.extend(self.source_iterator_prototypes);
         roots.push(self.generator_prototype);
+        roots.push(self.generator_function_prototype);
+        roots.push(self.async_function_prototype);
         roots.push(self.async_generator_prototype);
         roots.push(self.async_generator_function_prototype);
         roots.push(self.async_from_sync_iterator_prototype);
@@ -15590,6 +15660,7 @@ impl Realm {
         function: usize,
         name: &str,
         length: usize,
+        kind: FunctionKind,
     ) -> ObjectId {
         #[allow(
             clippy::cast_precision_loss,
@@ -15597,7 +15668,7 @@ impl Realm {
         )]
         let length = length as f64;
         self.allocate(JsObject {
-            prototype: Some(self.function_prototype),
+            prototype: Some(self.dynamic_function_intrinsic_prototype(kind)),
             host: ObjectHost::ArrowFunction(function),
             properties: Self::function_metadata(name, length),
             ..JsObject::default()
@@ -15688,11 +15759,7 @@ impl Realm {
                 ..JsObject::default()
             })),
         };
-        let function_prototype = if kind == FunctionKind::AsyncGenerator {
-            self.async_generator_function_prototype
-        } else {
-            self.function_prototype
-        };
+        let function_prototype = self.dynamic_function_intrinsic_prototype(kind);
         #[allow(
             clippy::cast_precision_loss,
             reason = "parameter counts fit exactly in a Number"

@@ -128,7 +128,7 @@ fn tracing_includes_dense_symbol_accessor_and_private_references() {
 fn dense_slots_keep_holes_distinct_from_undefined_across_descriptor_changes() {
     let mut realm = fresh_realm();
     let array = realm.create_array();
-    let getter = realm.arrow_function(0, "get 0", 0);
+    let getter = realm.arrow_function(0, "get 0", 0, FunctionKind::Normal);
     realm.store_array_elements(array, [Some(JsValue::Undefined), None, Some(JsValue::Null)]);
     assert!(realm.has_own_string_key(array, "0"));
     assert!(!realm.has_own_string_key(array, "1"));
@@ -198,7 +198,7 @@ fn retained_object_storage() {
     let begin = std::time::Instant::now();
     for i in 0..COUNT {
         let constructor = realm.user_function(i, "", 0, FunctionKind::Normal, false);
-        let arrow = realm.arrow_function(i, "", 1);
+        let arrow = realm.arrow_function(i, "", 1, FunctionKind::Normal);
         let record = realm.create_ordinary_object();
         assert!(realm.set_property_str(record, "target", JsValue::Object(constructor)));
         if i % 3 > 0 {

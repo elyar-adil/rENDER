@@ -221,7 +221,7 @@ pub(super) fn mark_host(
         | ObjectHost::AsyncFromSyncValue { .. }
         | ObjectHost::PromiseConstructor
         | ObjectHost::ObjectConstructor
-        | ObjectHost::FunctionConstructor
+        | ObjectHost::FunctionConstructor(_)
         | ObjectHost::StringConstructor
         | ObjectHost::NumberConstructor
         | ObjectHost::BigIntConstructor
