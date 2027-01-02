@@ -974,97 +974,153 @@ pub fn mix_space_colors(
     right_weight: f32,
     alpha_multiplier: f32,
 ) -> SpaceColor {
-    let left_carried = carried_missing(left.space, space, &left.components);
-    let right_carried = carried_missing(right.space, space, &right.components);
-    let mut left_components = convert_components(left.space, space, left.components).map(Some);
-    let mut right_components = convert_components(right.space, space, right.components).map(Some);
-    // A converted color's powerless components become missing (§4.4.1).
-    // Authored components in the interpolation space itself stay explicit.
-    if left.space != space {
-        powerless_to_missing(space, &mut left_components);
-    }
-    if right.space != space {
-        powerless_to_missing(space, &mut right_components);
-    }
-    for index in 0..3 {
-        if left_carried[index] {
-            left_components[index] = None;
-        }
-        if right_carried[index] {
-            right_components[index] = None;
-        }
-    }
+    PreparedColorInterpolation::new(space, hue_method, left, right).sample(
+        left_weight,
+        right_weight,
+        alpha_multiplier,
+    )
+}
 
-    // Fill a component missing on one side with the other color's value; only
-    // components missing on both sides stay missing in the result.
-    let mut both_missing = [false; 3];
-    for index in 0..3 {
-        match (left_components[index], right_components[index]) {
-            (None, Some(value)) => left_components[index] = Some(value),
-            (Some(value), None) => right_components[index] = Some(value),
-            (None, None) => both_missing[index] = true,
-            (Some(_), Some(_)) => {}
-        }
-    }
-    let mut left_alpha = left.alpha;
-    let mut right_alpha = right.alpha;
-    let alpha_missing = match (left_alpha, right_alpha) {
-        (None, Some(value)) => {
-            left_alpha = Some(value);
-            false
-        }
-        (Some(value), None) => {
-            right_alpha = Some(value);
-            false
-        }
-        (None, None) => true,
-        (Some(_), Some(_)) => false,
-    };
-    // A missing alpha is not premultiplied (§13.4); it also cannot divide the
-    // components, so it acts as an opaque factor for this step.
-    let left_alpha = left_alpha.unwrap_or(1.0);
-    let right_alpha = right_alpha.unwrap_or(1.0);
+/// A segment with its endpoint conversions, missing-component carry-forward,
+/// and hue adjustment resolved once. Repeated gradient sampling only mixes
+/// the already prepared endpoints, using the same arithmetic as color-mix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreparedColorInterpolation {
+    space: ColorSpace,
+    left_components: [Option<f32>; 3],
+    right_components: [Option<f32>; 3],
+    both_missing: [bool; 3],
+    left_alpha: f32,
+    right_alpha: f32,
+    alpha_missing: bool,
+    hue_axis: Option<usize>,
+}
 
-    let hue_axis = space.hue_axis();
-    if let Some(axis) = hue_axis
-        && !both_missing[axis]
-    {
-        let (left_hue, right_hue) = adjust_hues(
-            hue_method,
-            left_components[axis].unwrap_or(0.0),
-            right_components[axis].unwrap_or(0.0),
-        );
-        left_components[axis] = Some(left_hue);
-        right_components[axis] = Some(right_hue);
-    }
-
-    let alpha = left_alpha * left_weight + right_alpha * right_weight;
-    let mut mixed = [None; 3];
-    for (index, slot) in mixed.iter_mut().enumerate() {
-        if both_missing[index] {
-            continue;
+impl PreparedColorInterpolation {
+    #[must_use]
+    pub fn new(
+        space: ColorSpace,
+        hue_method: HueMethod,
+        left: SpaceColor,
+        right: SpaceColor,
+    ) -> Self {
+        let left_carried = carried_missing(left.space, space, &left.components);
+        let right_carried = carried_missing(right.space, space, &right.components);
+        let mut left_components = convert_components(left.space, space, left.components).map(Some);
+        let mut right_components =
+            convert_components(right.space, space, right.components).map(Some);
+        // A converted color's powerless components become missing (§4.4.1).
+        // Authored components in the interpolation space itself stay explicit.
+        if left.space != space {
+            powerless_to_missing(space, &mut left_components);
         }
-        let left_value = left_components[index].unwrap_or(0.0);
-        let right_value = right_components[index].unwrap_or(0.0);
-        *slot = if Some(index) == hue_axis {
-            // Hue is not premultiplied; interpolate the adjusted angles.
-            Some((left_value * left_weight + right_value * right_weight).rem_euclid(360.0))
-        } else {
-            let premultiplied =
-                left_value * left_alpha * left_weight + right_value * right_alpha * right_weight;
-            Some(if alpha > f32::EPSILON {
-                premultiplied / alpha
-            } else {
-                0.0
-            })
+        if right.space != space {
+            powerless_to_missing(space, &mut right_components);
+        }
+        for index in 0..3 {
+            if left_carried[index] {
+                left_components[index] = None;
+            }
+            if right_carried[index] {
+                right_components[index] = None;
+            }
+        }
+
+        // Fill a component missing on one side with the other color's value; only
+        // components missing on both sides stay missing in the result.
+        let mut both_missing = [false; 3];
+        for index in 0..3 {
+            match (left_components[index], right_components[index]) {
+                (None, Some(value)) => left_components[index] = Some(value),
+                (Some(value), None) => right_components[index] = Some(value),
+                (None, None) => both_missing[index] = true,
+                (Some(_), Some(_)) => {}
+            }
+        }
+        let mut left_alpha = left.alpha;
+        let mut right_alpha = right.alpha;
+        let alpha_missing = match (left_alpha, right_alpha) {
+            (None, Some(value)) => {
+                left_alpha = Some(value);
+                false
+            }
+            (Some(value), None) => {
+                right_alpha = Some(value);
+                false
+            }
+            (None, None) => true,
+            (Some(_), Some(_)) => false,
         };
+        // A missing alpha is not premultiplied (§13.4); it also cannot divide the
+        // components, so it acts as an opaque factor for this step.
+        let left_alpha = left_alpha.unwrap_or(1.0);
+        let right_alpha = right_alpha.unwrap_or(1.0);
+
+        let hue_axis = space.hue_axis();
+        if let Some(axis) = hue_axis
+            && !both_missing[axis]
+        {
+            let (left_hue, right_hue) = adjust_hues(
+                hue_method,
+                left_components[axis].unwrap_or(0.0),
+                right_components[axis].unwrap_or(0.0),
+            );
+            left_components[axis] = Some(left_hue);
+            right_components[axis] = Some(right_hue);
+        }
+
+        Self {
+            space,
+            left_components,
+            right_components,
+            both_missing,
+            left_alpha,
+            right_alpha,
+            alpha_missing,
+            hue_axis,
+        }
     }
-    let alpha = if alpha_missing {
-        None
-    } else {
-        Some((alpha * alpha_multiplier).clamp(0.0, 1.0))
-    };
-    SpaceColor::new(space, mixed, alpha)
+
+    #[must_use]
+    pub fn sample(self, left_weight: f32, right_weight: f32, alpha_multiplier: f32) -> SpaceColor {
+        let Self {
+            space,
+            left_components,
+            right_components,
+            both_missing,
+            left_alpha,
+            right_alpha,
+            alpha_missing,
+            hue_axis,
+        } = self;
+        let alpha = left_alpha * left_weight + right_alpha * right_weight;
+        let mut mixed = [None; 3];
+        for (index, slot) in mixed.iter_mut().enumerate() {
+            if both_missing[index] {
+                continue;
+            }
+            let left_value = left_components[index].unwrap_or(0.0);
+            let right_value = right_components[index].unwrap_or(0.0);
+            *slot = if Some(index) == hue_axis {
+                // Hue is not premultiplied; interpolate the adjusted angles.
+                Some((left_value * left_weight + right_value * right_weight).rem_euclid(360.0))
+            } else {
+                let premultiplied = left_value * left_alpha * left_weight
+                    + right_value * right_alpha * right_weight;
+                Some(if alpha > f32::EPSILON {
+                    premultiplied / alpha
+                } else {
+                    0.0
+                })
+            };
+        }
+        let alpha = if alpha_missing {
+            None
+        } else {
+            Some((alpha * alpha_multiplier).clamp(0.0, 1.0))
+        };
+        SpaceColor::new(space, mixed, alpha)
+    }
 }
 
 /// The analogous-component categories of CSS Color 4 §13.3.

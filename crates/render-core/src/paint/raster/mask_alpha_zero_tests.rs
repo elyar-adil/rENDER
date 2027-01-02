@@ -164,6 +164,7 @@ fn mask_images(tile: PhysicalRect, resource: ImageResourceId) -> Vec<MaskImage> 
                 y: tile.bottom(),
             },
             stops: stops(),
+            interpolation: None,
             repeating,
         }));
         images.push(MaskImage::Radial(RadialGradient {
@@ -172,6 +173,7 @@ fn mask_images(tile: PhysicalRect, resource: ImageResourceId) -> Vec<MaskImage> 
             radius_x: 4.25,
             radius_y: 3.75,
             stops: stops(),
+            interpolation: None,
             repeating,
         }));
         images.push(MaskImage::Conic(ConicGradient {
@@ -179,6 +181,7 @@ fn mask_images(tile: PhysicalRect, resource: ImageResourceId) -> Vec<MaskImage> 
             center: tile.origin,
             from_angle: 0.73,
             stops: stops(),
+            interpolation: None,
             repeating,
         }));
     }
@@ -253,6 +256,7 @@ fn degenerate_nonfinite_masks_and_empty_surfaces_match_original() {
                 y: 1.0,
             },
             stops: stops(),
+            interpolation: None,
             repeating: true,
         }),
         MaskImage::Radial(RadialGradient {
@@ -261,6 +265,7 @@ fn degenerate_nonfinite_masks_and_empty_surfaces_match_original() {
             radius_x: f32::NAN,
             radius_y: f32::INFINITY,
             stops: stops(),
+            interpolation: None,
             repeating: false,
         }),
         MaskImage::Conic(ConicGradient {
@@ -268,6 +273,7 @@ fn degenerate_nonfinite_masks_and_empty_surfaces_match_original() {
             center: PhysicalPoint::default(),
             from_angle: f32::NAN,
             stops: Vec::new(),
+            interpolation: None,
             repeating: true,
         }),
     ]);

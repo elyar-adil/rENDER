@@ -335,6 +335,7 @@ mod tests {
                 start: PhysicalPoint::default(),
                 end: PhysicalPoint { x: 2.0, y: 2.0 },
                 stops: Vec::new(),
+                interpolation: None,
                 repeating: false,
             }),
         ] {

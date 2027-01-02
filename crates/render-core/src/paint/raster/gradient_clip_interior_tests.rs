@@ -90,6 +90,7 @@ fn gradient(start: PhysicalPoint, end: PhysicalPoint, repeating: bool) -> Linear
                 color: Color::rgb(177, 21, 99),
             },
         ],
+        interpolation: None,
         repeating,
     }
 }

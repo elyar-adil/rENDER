@@ -350,6 +350,7 @@ fn parallel_gradient_rows_match_original_pixel_order() {
                 color: Color::WHITE,
             },
         ],
+        interpolation: None,
         repeating: false,
     };
     let clip = ClipRegion::rect(PhysicalRect::new(14.125, 23.375, 1094.875, 644.5));

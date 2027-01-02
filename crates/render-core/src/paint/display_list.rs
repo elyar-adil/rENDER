@@ -1,6 +1,9 @@
 //! Immutable retained display-list model and incremental diffing.
 
+use crate::css::color::{ColorSpace, HueMethod, PreparedColorInterpolation, SpaceColor};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::css::computed::{ComputedStyle, ComputedValue};
 use crate::css::container::ContainerContext;
@@ -397,6 +400,8 @@ pub struct LinearGradient {
     pub start: PhysicalPoint,
     pub end: PhysicalPoint,
     pub stops: Vec<GradientStop>,
+    /// Prepared CSS Color interpolation for an explicitly specified space.
+    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
     /// `true` for `repeating-linear-gradient()`, whose stop list repeats
     /// infinitely in both directions along the gradient line.
     pub repeating: bool,
@@ -409,6 +414,8 @@ pub struct RadialGradient {
     pub radius_x: f32,
     pub radius_y: f32,
     pub stops: Vec<GradientStop>,
+    /// Prepared CSS Color interpolation for an explicitly specified space.
+    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
     /// `true` for `repeating-radial-gradient()`, whose stop list repeats
     /// infinitely away from the center.
     pub repeating: bool,
@@ -421,6 +428,8 @@ pub struct ConicGradient {
     /// Rotation of the 0% stop, clockwise from up, in radians.
     pub from_angle: f32,
     pub stops: Vec<GradientStop>,
+    /// Prepared CSS Color interpolation for an explicitly specified space.
+    pub interpolation: Option<Arc<Vec<PreparedColorInterpolation>>>,
     /// `true` for `repeating-conic-gradient()`, whose stop list repeats
     /// around the center.
     pub repeating: bool,
@@ -772,6 +781,7 @@ fn scaled_gradient(gradient: &LinearGradient, scale: f32) -> LinearGradient {
         end: scaled_point(gradient.end, scale),
         // Stop offsets are fractions of the gradient line, not lengths.
         stops: gradient.stops.clone(),
+        interpolation: gradient.interpolation.clone(),
         repeating: gradient.repeating,
     }
 }
@@ -784,6 +794,7 @@ fn scaled_radial_gradient(gradient: &RadialGradient, scale: f32) -> RadialGradie
         radius_y: gradient.radius_y * scale,
         // Stop offsets are fractions of the gradient line, not lengths.
         stops: gradient.stops.clone(),
+        interpolation: gradient.interpolation.clone(),
         repeating: gradient.repeating,
     }
 }
@@ -795,6 +806,7 @@ fn scaled_conic_gradient(gradient: &ConicGradient, scale: f32) -> ConicGradient 
         from_angle: gradient.from_angle,
         // Stop offsets are fractions of the gradient line, not lengths.
         stops: gradient.stops.clone(),
+        interpolation: gradient.interpolation.clone(),
         repeating: gradient.repeating,
     }
 }
@@ -4422,6 +4434,56 @@ fn parse_background_gradient(
     }
 }
 
+type GradientInterpolationMethod = (ColorSpace, HueMethod);
+
+/// Strip the top-level CSS Color interpolation method from a gradient
+/// preamble. The method can appear before or after the geometry (CSS Images
+/// 4); nested color functions are already indivisible tokens.
+fn gradient_interpolation_preamble(
+    text: &str,
+) -> Option<(Cow<'_, str>, Option<GradientInterpolationMethod>)> {
+    if !text
+        .split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("in"))
+    {
+        return Some((Cow::Borrowed(text), None));
+    }
+    let mut tokens = clip_components(text);
+    let Some(index) = tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("in"))
+    else {
+        return Some((Cow::Borrowed(text), None));
+    };
+    let space = ColorSpace::from_ident(tokens.get(index + 1)?)?;
+    let mut end = index + 2;
+    let mut hue = HueMethod::Shorter;
+    if let Some(method) = tokens
+        .get(end)
+        .and_then(|token| HueMethod::from_ident(token))
+    {
+        if !space.is_polar()
+            || !tokens
+                .get(end + 1)
+                .is_some_and(|token| token.eq_ignore_ascii_case("hue"))
+        {
+            return None;
+        }
+        hue = method;
+        end += 2;
+    }
+    // The color interpolation method and geometry are independent grammar
+    // components (||), not tokens that may split a position/shape clause.
+    if index != 0 && end != tokens.len() {
+        return None;
+    }
+    tokens.drain(index..end);
+    if tokens.iter().any(|token| token.eq_ignore_ascii_case("in")) {
+        return None;
+    }
+    Some((Cow::Owned(tokens.join(" ")), Some((space, hue))))
+}
+
 fn parse_linear_gradient(
     value: &str,
     rect: PhysicalRect,
@@ -4446,12 +4508,40 @@ fn parse_linear_gradient(
         return None;
     }
 
-    let (angle, first_stop) =
-        parse_gradient_direction(arguments[0]).map_or((180.0, 0), |angle| (angle, 1));
-    let stops = parse_gradient_stops(&arguments[first_stop..], palette, current_color, false)?;
+    let (preamble, method) = gradient_interpolation_preamble(arguments[0])?;
+    let (angle, first_stop) = if method.is_some() {
+        (
+            if preamble.trim().is_empty() {
+                180.0
+            } else {
+                parse_gradient_direction(&preamble)?
+            },
+            1,
+        )
+    } else {
+        parse_gradient_direction(arguments[0]).map_or((180.0, 0), |angle| (angle, 1))
+    };
+    let (stops, interpolation) = parse_gradient_stops(
+        &arguments[first_stop..],
+        palette,
+        current_color,
+        false,
+        method,
+    )?;
 
-    let radians = angle.to_radians();
-    let direction = (radians.sin(), -radians.cos());
+    // Cardinal CSS angles are exact axis directions. Using a trigonometric
+    // approximation for 90/180/etc. produces a spurious diagonal and misses
+    // the rasterizer's exact row/column reuse path on real gradients.
+    let direction = match angle.rem_euclid(360.0) {
+        0.0 => (0.0, -1.0),
+        90.0 => (1.0, 0.0),
+        180.0 => (0.0, 1.0),
+        270.0 => (-1.0, 0.0),
+        _ => {
+            let radians = angle.to_radians();
+            (radians.sin(), -radians.cos())
+        }
+    };
     let half_length = f32::midpoint(
         direction.0.abs() * rect.size.width,
         direction.1.abs() * rect.size.height,
@@ -4471,6 +4561,7 @@ fn parse_linear_gradient(
             y: center.y + direction.1 * half_length,
         },
         stops,
+        interpolation,
         repeating,
     })
 }
@@ -4511,9 +4602,12 @@ fn parse_radial_gradient(
         return None;
     }
 
-    let first = arguments[0];
+    let (preamble, method) = gradient_interpolation_preamble(arguments[0])?;
+    let first = preamble.as_ref();
     let first_lower = first.to_ascii_lowercase();
-    let (shape_tokens, position_text, first_stop) = if first_lower.starts_with("at ") {
+    let (shape_tokens, position_text, first_stop) = if method.is_some() && first.trim().is_empty() {
+        (Vec::new(), None, 1)
+    } else if first_lower.starts_with("at ") {
         (Vec::new(), Some(first[3..].trim()), 1)
     } else if parse_gradient_stop_spec(first, palette, current_color).is_some() {
         (Vec::new(), None, 0)
@@ -4527,7 +4621,13 @@ fn parse_radial_gradient(
         (clip_components(before), after, 1)
     };
 
-    let stops = parse_gradient_stops(&arguments[first_stop..], palette, current_color, false)?;
+    let (stops, interpolation) = parse_gradient_stops(
+        &arguments[first_stop..],
+        palette,
+        current_color,
+        false,
+        method,
+    )?;
 
     let center = position_text.map_or(
         PhysicalPoint {
@@ -4629,6 +4729,7 @@ fn parse_radial_gradient(
         radius_x,
         radius_y,
         stops,
+        interpolation,
         repeating,
     })
 }
@@ -4637,8 +4738,8 @@ fn parse_radial_gradient(
 ///
 /// Supported: an optional `from <angle>` and `at <position>` preamble, in that
 /// order, followed by the standard colour-stop list. Conic stop positions may
-/// be percentages or angles. Colour interpolation methods (`in oklab`, …) are
-/// ignored, so the renderer always interpolates in sRGB.
+/// be percentages or angles. Explicit CSS Color interpolation methods are
+/// prepared with the color stops.
 #[allow(
     clippy::too_many_lines,
     reason = "the conic-gradient grammar is parsed in one readable sequence"
@@ -4669,27 +4770,35 @@ fn parse_conic_gradient(
         return None;
     }
 
-    let (from_angle, center, first_stop) =
-        if parse_gradient_stop_spec(arguments[0], palette, current_color).is_some() {
-            (0.0, gradient_center(rect), 0)
-        } else {
-            let (from_angle, center) =
-                parse_conic_preamble(arguments[0], rect, font_size, viewport)?;
-            (from_angle, center, 1)
-        };
-    let stops = parse_gradient_stops(&arguments[first_stop..], palette, current_color, true)?;
+    let (preamble, method) = gradient_interpolation_preamble(arguments[0])?;
+    let (from_angle, center, first_stop) = if method.is_none()
+        && parse_gradient_stop_spec(arguments[0], palette, current_color).is_some()
+    {
+        (0.0, gradient_center(rect), 0)
+    } else {
+        let (from_angle, center) = parse_conic_preamble(&preamble, rect, font_size, viewport)?;
+        (from_angle, center, 1)
+    };
+    let (stops, interpolation) = parse_gradient_stops(
+        &arguments[first_stop..],
+        palette,
+        current_color,
+        true,
+        method,
+    )?;
 
     Some(ConicGradient {
         rect,
         center,
         from_angle: from_angle.to_radians(),
         stops,
+        interpolation,
         repeating,
     })
 }
 
 /// Resolve the optional `from <angle> ... at <position>` preamble of a conic
-/// gradient. Unknown interpolation-method keywords are ignored.
+/// gradient. The color-interpolation clause is removed before this parser.
 fn parse_conic_preamble(
     text: &str,
     rect: PhysicalRect,
@@ -4709,6 +4818,8 @@ fn parse_conic_preamble(
         let lower = before.to_ascii_lowercase();
         if lower.starts_with("from ") {
             from_angle = parse_gradient_angle(&before[5..])?;
+        } else {
+            return None;
         }
     }
     let center = if after.trim().is_empty() {
@@ -4889,6 +5000,7 @@ fn parse_stop_position(value: &str) -> Option<StopPosition> {
 #[derive(Clone, Copy)]
 struct GradientStopSpec {
     color: Color,
+    source_color: SpaceColor,
     positions: [Option<StopPosition>; 2],
 }
 
@@ -4916,8 +5028,10 @@ fn parse_gradient_stop_spec(
             position_count += 1;
         }
     }
+    let (color, source_color) = color?;
     Some(GradientStopSpec {
-        color: color?,
+        color,
+        source_color,
         positions,
     })
 }
@@ -4926,12 +5040,20 @@ fn parse_gradient_color(
     value: &str,
     palette: SystemPalette,
     current_color: Color,
-) -> Option<Color> {
+) -> Option<(Color, SpaceColor)> {
     let TypedPropertyValue::Color(color) = parse_typed_property("color", value)?.ok()? else {
         return None;
     };
-    Some(palette.resolve(color, current_color))
+    let source = palette
+        .for_scheme(palette.dark)
+        .resolve_space(color, current_color);
+    Some((super::color::rgba_to_color(source.to_rgba()), source))
 }
+
+type ParsedGradientStops = (
+    Vec<GradientStop>,
+    Option<Arc<Vec<PreparedColorInterpolation>>>,
+);
 
 /// Build the normalized stop list for one gradient, applying the CSS Images 3
 /// default-position and monotonicity rules after expanding multi-position
@@ -4945,7 +5067,8 @@ fn parse_gradient_stops(
     palette: SystemPalette,
     current_color: Color,
     angular: bool,
-) -> Option<Vec<GradientStop>> {
+    method: Option<GradientInterpolationMethod>,
+) -> Option<ParsedGradientStops> {
     let specs = arguments
         .iter()
         .filter_map(|argument| parse_gradient_stop_spec(argument, palette, current_color))
@@ -4958,34 +5081,43 @@ fn parse_gradient_stops(
         let mut positioned = false;
         for position in spec.positions.iter().flatten() {
             if let Some(offset) = position.offset(angular) {
-                entries.push((spec.color, Some(offset)));
+                entries.push(((spec.color, spec.source_color), Some(offset)));
                 positioned = true;
             }
         }
         if !positioned {
-            entries.push((spec.color, None));
+            entries.push(((spec.color, spec.source_color), None));
         }
     }
     if entries.len() < 2 {
         return None;
     }
     resolve_gradient_offsets(&mut entries);
-    Some(
-        entries
-            .into_iter()
-            .map(|(color, offset)| GradientStop {
-                offset: offset.unwrap_or(0.0).clamp(0.0, 1.0),
-                color,
-            })
-            .collect(),
-    )
+    let interpolation = method.map(|(space, hue)| {
+        // The thin shared pointer keeps legacy gradient commands compact and
+        // lets retained copies reuse their prepared explicit color segments.
+        Arc::new(
+            entries
+                .windows(2)
+                .map(|pair| PreparedColorInterpolation::new(space, hue, pair[0].0.1, pair[1].0.1))
+                .collect(),
+        )
+    });
+    let stops = entries
+        .into_iter()
+        .map(|((color, _), offset)| GradientStop {
+            offset: offset.unwrap_or(0.0).clamp(0.0, 1.0),
+            color,
+        })
+        .collect();
+    Some((stops, interpolation))
 }
 
 #[allow(
     clippy::cast_precision_loss,
     reason = "gradient stop counts are bounded by display-list limits"
 )]
-fn resolve_gradient_offsets(entries: &mut [(Color, Option<f32>)]) {
+fn resolve_gradient_offsets<T>(entries: &mut [(T, Option<f32>)]) {
     let last = entries.len() - 1;
     if entries[0].1.is_none() {
         entries[0].1 = Some(0.0);
@@ -6179,6 +6311,7 @@ mod tests {
                     start: PhysicalPoint { x: 1.0, y: 2.0 },
                     end: PhysicalPoint { x: 3.0, y: 4.0 },
                     stops: stops.clone(),
+                    interpolation: None,
                     repeating: false,
                 })),
                 command(DisplayCommand::RadialGradient(RadialGradient {
@@ -6187,6 +6320,7 @@ mod tests {
                     radius_x: 3.0,
                     radius_y: 4.0,
                     stops: stops.clone(),
+                    interpolation: None,
                     repeating: false,
                 })),
                 command(DisplayCommand::ConicGradient(ConicGradient {
@@ -6194,6 +6328,7 @@ mod tests {
                     center: PhysicalPoint { x: 1.0, y: 2.0 },
                     from_angle: 0.5,
                     stops: stops.clone(),
+                    interpolation: None,
                     repeating: false,
                 })),
                 command(DisplayCommand::PushStackingContext(StackingContext {

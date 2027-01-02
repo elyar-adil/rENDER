@@ -95,7 +95,7 @@ impl SystemPalette {
 
     /// Resolve context-dependent colors while retaining missing components so
     /// a `color-mix()` can carry them forward (§13.3).
-    fn resolve_space(self, value: CssColor, current_color: Color) -> SpaceColor {
+    pub(super) fn resolve_space(self, value: CssColor, current_color: Color) -> SpaceColor {
         match value {
             CssColor::Srgb {
                 red,
@@ -149,7 +149,7 @@ fn rgba_from_color(color: Color) -> Rgba {
     )
 }
 
-fn rgba_to_color(value: Rgba) -> Color {
+pub(super) fn rgba_to_color(value: Rgba) -> Color {
     let (red, green, blue) = value.to_srgb8();
     Color::rgba(
         red,
