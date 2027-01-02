@@ -422,3 +422,78 @@ fn dynamic_coroutine_constructors_preserve_kind_and_new_target_realm() {
         "true"
     );
 }
+
+#[test]
+fn array_species_uses_current_realm_intrinsic_instead_of_foreign_intrinsic_getter() {
+    let (mut dom, mut runtime) = page();
+    let other = runtime.create_realm(&mut dom);
+    run_in(
+        &mut dom,
+        &mut runtime,
+        other,
+        r"
+            const intrinsic=Array;
+            globalThis.make=function(){return [1,2,3]};
+            globalThis.count=0;
+            Object.defineProperty(intrinsic,Symbol.species,{get(){count++;return intrinsic}});
+            globalThis.getCount=function(){return count};
+            globalThis.Array=function Replacement(){};
+        ",
+    );
+    for name in ["make", "getCount"] {
+        let value = runtime
+            .with_realm(other, |runtime| runtime.realm().global(name))
+            .unwrap();
+        runtime.realm.set_global(name, value);
+    }
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+                const result=Array.prototype.map.call(make(),x=>x+1);
+                const proxy=new Proxy(make().constructor,{});
+                const arr=make();arr.constructor=proxy;
+                const other=Array.prototype.slice.call(arr);
+                [result.join(),Object.getPrototypeOf(result)===Array.prototype,
+                 getCount(),Object.getPrototypeOf(other)===Array.prototype].join('|')
+            "
+        ),
+        "2,3,4|true|1|false"
+    );
+}
+
+#[test]
+fn disposal_constructors_use_the_original_new_target_realm_intrinsics() {
+    let (mut dom, mut runtime) = page();
+    let foreign = runtime.create_realm(&mut dom);
+    let global = runtime.realm.global_of(foreign);
+    runtime
+        .realm
+        .set_global("foreign", crate::JsValue::Object(global));
+    run_in(
+        &mut dom,
+        &mut runtime,
+        foreign,
+        r"
+        globalThis.savedPrototypes=[DisposableStack.prototype,AsyncDisposableStack.prototype,SuppressedError.prototype];
+        globalThis.target=function(){};
+        target.prototype=undefined;
+        globalThis.DisposableStack=function Replacement(){};
+        globalThis.AsyncDisposableStack=function Replacement(){};
+        globalThis.SuppressedError=function Replacement(){};
+    ",
+    );
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+        [DisposableStack,AsyncDisposableStack,SuppressedError].map((C,i)=>
+            Object.getPrototypeOf(Reflect.construct(C,[],foreign.target))===foreign.savedPrototypes[i]
+        ).join('|')
+    "
+        ),
+        "true|true|true"
+    );
+}

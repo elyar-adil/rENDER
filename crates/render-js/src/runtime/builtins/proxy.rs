@@ -10,6 +10,7 @@ use crate::PropertyDescriptor;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::object::{AccessorField, PartialDescriptor, PropertyName};
 use crate::runtime::convert::required_argument;
+use crate::utf16::JsString;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::TypedKey;
@@ -30,7 +31,7 @@ fn same_key(left: &PropertyName, right: &PropertyName) -> bool {
 /// The key as a JavaScript value, which is what a trap receives.
 fn key_value(key: &PropertyName) -> JsValue {
     match key {
-        PropertyName::String(name) => JsValue::String((name.clone()).into()),
+        PropertyName::String(name) => JsValue::String(JsString::from_key(name)),
         PropertyName::Symbol(symbol) => JsValue::Symbol(symbol.clone()),
     }
 }
@@ -372,7 +373,7 @@ impl JsRuntime {
 
     /// The target and handler of a live proxy. A revoked proxy has no handler,
     /// and every internal method on it throws (ECMA-262 10.5.x step 1).
-    fn proxy_slots(
+    pub(in crate::runtime) fn proxy_slots(
         &self,
         proxy: ObjectId,
         operation: &str,

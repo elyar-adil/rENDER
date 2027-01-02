@@ -33,6 +33,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use bigint::JsBigInt;
+pub use module::{ModuleRequest, ModuleType};
 pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
     ElementMetrics, ElementRect, ElementScrollOffsets, FetchCredentials, FetchOutcome,
@@ -307,6 +308,8 @@ pub struct CompiledScript {
     strict: bool,
     /// Import/export tables; `Some` only for scripts compiled as modules.
     module: Option<Arc<module::ModuleInfo>>,
+    /// Typed source modules carry parsed data, never generated JavaScript.
+    data_module: Option<Arc<runtime::DataModulePayload>>,
     /// The URL the script was loaded from, when the embedder knows it. It
     /// names the script in uncaught-error events and stack frames.
     source_name: Option<String>,
@@ -328,6 +331,25 @@ impl CompiledScript {
             statements: Arc::new(statements),
             strict,
             module: None,
+            data_module: None,
+            source_name: None,
+        })
+    }
+
+    pub(crate) fn compile_utf16_script(
+        source: &utf16::JsString,
+        limits: &RuntimeLimits,
+    ) -> Result<Self, JsError> {
+        let text = lexer::SourceText::from_js(source);
+        let tokens = lexer::tokenize_source_text(&text, limits, false, true)?;
+        let source = Arc::from(text.as_str());
+        let (statements, strict) = parser::parse(Arc::clone(&source), tokens, limits)?;
+        Ok(Self {
+            source,
+            statements: Arc::new(statements),
+            strict,
+            module: None,
+            data_module: None,
             source_name: None,
         })
     }
@@ -348,6 +370,41 @@ impl CompiledScript {
             // Module code is always strict (ECMA-262 11.2.2).
             strict: true,
             module: Some(Arc::new(module)),
+            data_module: None,
+            source_name: None,
+        })
+    }
+
+    /// Compile a fetched resource using its requested module type.
+    /// The data variants export one real default binding and do not interpret
+    /// their bytes as executable JavaScript.
+    ///
+    /// # Errors
+    /// Returns a resource-limit error or a syntax error for invalid JSON.
+    pub fn compile_module_bytes(
+        bytes: &[u8],
+        kind: ModuleType,
+        limits: &RuntimeLimits,
+    ) -> Result<Self, JsError> {
+        if bytes.len() > limits.max_source_bytes {
+            return Err(JsError::resource(
+                "module source exceeds the source byte limit",
+            ));
+        }
+        if kind == ModuleType::JavaScript {
+            return Self::compile_module(&String::from_utf8_lossy(bytes), limits);
+        }
+        let payload = runtime::DataModulePayload::compile(bytes, kind)?;
+        let info = module::ModuleInfo {
+            local_exports: vec![("default".to_owned(), module::DEFAULT_BINDING.to_owned())],
+            ..module::ModuleInfo::default()
+        };
+        Ok(Self {
+            source: Arc::from(""),
+            statements: Arc::new(Vec::new()),
+            strict: true,
+            module: Some(Arc::new(info)),
+            data_module: Some(Arc::new(payload)),
             source_name: None,
         })
     }
@@ -373,7 +430,7 @@ impl CompiledScript {
     /// Module specifiers this module imports or re-exports from, in source
     /// order. Empty for classic scripts.
     #[must_use]
-    pub fn module_requests(&self) -> &[String] {
+    pub fn module_requests(&self) -> &[ModuleRequest] {
         self.module
             .as_ref()
             .map_or(&[], |module| module.requests.as_slice())

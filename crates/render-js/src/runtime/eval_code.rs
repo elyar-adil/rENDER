@@ -124,7 +124,7 @@ impl JsRuntime {
         self.consume_step()?;
         self.check_call_depth()?;
         self.calls_active = self.calls_active.saturating_add(1);
-        let result = self.run_eval(dom, &(source).to_lossy(), &context, direct);
+        let result = self.run_eval(dom, &source, &context, direct);
         self.calls_active = self.calls_active.saturating_sub(1);
         result
     }
@@ -145,15 +145,20 @@ impl JsRuntime {
     fn run_eval(
         &mut self,
         dom: &mut Dom,
-        source: &str,
+        source: &crate::utf16::JsString,
         context: &EvalContext,
         direct: bool,
     ) -> Result<JsValue, JsError> {
-        let tokens =
-            lexer::tokenize(source, &self.limits).map_err(|error| without_offset(&error))?;
-        let (mut statements, strict) =
-            parse_eval(std::sync::Arc::from(source), tokens, &self.limits, context)
-                .map_err(|error| without_offset(&error))?;
+        let source = lexer::SourceText::from_js(source);
+        let tokens = lexer::tokenize_source_text(&source, &self.limits, false, true)
+            .map_err(|error| without_offset(&error))?;
+        let (mut statements, strict) = parse_eval(
+            std::sync::Arc::from(source.as_str()),
+            tokens,
+            &self.limits,
+            context,
+        )
+        .map_err(|error| without_offset(&error))?;
         if direct {
             if strict == self.code_is_strict() {
                 return self.evaluate_eval_code(dom, &mut statements, strict);
@@ -198,12 +203,13 @@ impl JsRuntime {
     /// what the evaluation later throws.
     pub(in crate::runtime) fn parse_for_realm(
         &self,
-        source: &str,
+        source: &crate::utf16::JsString,
     ) -> Result<(Vec<Statement>, bool), JsError> {
-        let tokens =
-            lexer::tokenize(source, &self.limits).map_err(|error| without_offset(&error))?;
+        let source = lexer::SourceText::from_js(source);
+        let tokens = lexer::tokenize_source_text(&source, &self.limits, false, true)
+            .map_err(|error| without_offset(&error))?;
         parse_eval(
-            std::sync::Arc::from(source),
+            std::sync::Arc::from(source.as_str()),
             tokens,
             &self.limits,
             &EvalContext::default(),
@@ -247,9 +253,10 @@ impl JsRuntime {
         self.environment.truncate(depth);
         match outcome? {
             Completion::Normal(value) => Ok(value),
-            Completion::Return(_) | Completion::Break(..) | Completion::Continue(..) => {
-                Err(syntax_error("abrupt completion escaped eval code"))
-            }
+            Completion::Return(_)
+            | Completion::TailCall
+            | Completion::Break(..)
+            | Completion::Continue(..) => Err(syntax_error("abrupt completion escaped eval code")),
         }
     }
 

@@ -48,7 +48,7 @@ use render_core::js::{
     HistoryRequest, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
-use render_core::module_graph::{ModuleGraph, module_key};
+use render_core::module_graph::{ModuleGraph, typed_module_key};
 use render_core::navigation::{HistoryBehavior, HistoryEntry, NavigationLimits, SessionHistory};
 use render_core::page::{Page, PageDomEvent, PageJob, PageOptions};
 use render_core::paint::{CompositorCache, Surface};
@@ -1654,6 +1654,13 @@ impl HeadlessSession {
             return false;
         }
         for load in loads {
+            let kind = match render_core::js::ModuleType::from_attributes(&load.attributes) {
+                Ok(kind) => kind,
+                Err(error) => {
+                    self.page.reject_dynamic_import(load.id, error.to_string());
+                    continue;
+                }
+            };
             let referrer = Url::parse(&load.referrer).unwrap_or_else(|_| self.base_url.clone());
             let Ok(target) = self.import_map.resolve(&referrer, &load.specifier) else {
                 self.page.reject_dynamic_import(
@@ -1665,8 +1672,8 @@ impl HeadlessSession {
                 );
                 continue;
             };
-            let entry_key = module_key(&target);
-            match self.load_module_graph(target) {
+            let entry_key = typed_module_key(&target, kind);
+            match self.load_module_graph(target, kind) {
                 Ok(graph) => {
                     let units = graph.entry(&entry_key).map(|entry| {
                         entry
@@ -1695,7 +1702,7 @@ impl HeadlessSession {
                     }
                 }
                 Err(error) => {
-                    self.page.reject_dynamic_import(load.id, error);
+                    self.page.reject_dynamic_import_error(load.id, &error);
                 }
             }
             self.page.drain_pending_microtasks();
@@ -1704,20 +1711,28 @@ impl HeadlessSession {
         true
     }
 
-    fn load_module_graph(&mut self, root: Url) -> Result<ModuleGraph, String> {
+    fn load_module_graph(
+        &mut self,
+        root: Url,
+        kind: render_core::js::ModuleType,
+    ) -> Result<ModuleGraph, render_core::js::JsError> {
         let mut graph = ModuleGraph::new();
         graph.set_import_map(self.import_map.clone());
+        graph.request_root(&root, kind);
         let mut requests = vec![FetchRequest::get(root).with_accept(SCRIPT_ACCEPT)];
         loop {
             let results = self.fetch_batch(requests.clone());
             for (request, result) in requests.iter().zip(results) {
-                graph.complete(&request.url, module_outcome(result), &runtime_limits());
+                graph.complete_bytes(&request.url, module_outcome(result), &runtime_limits());
             }
             let pending = graph.take_pending();
             if pending.is_empty() {
+                if let Some(error) = graph.take_import_attribute_error() {
+                    return Err(error);
+                }
                 let diagnostics = graph.take_diagnostics();
                 if let Some(message) = diagnostics.into_iter().next() {
-                    return Err(message);
+                    return Err(render_core::js::JsError::type_error(message));
                 }
                 return Ok(graph);
             }
@@ -2929,7 +2944,7 @@ fn parse_meta_refresh(content: &str) -> Option<(Duration, String)> {
     Some((delay, value.trim().to_owned()))
 }
 
-fn module_outcome(result: FetchResult) -> Result<(Url, String), String> {
+fn module_outcome(result: FetchResult) -> Result<(Url, Vec<u8>, Option<String>), String> {
     match result {
         Ok(response) if !response.status.is_success() => Err(format!(
             "module server returned HTTP status {}",
@@ -2937,7 +2952,8 @@ fn module_outcome(result: FetchResult) -> Result<(Url, String), String> {
         )),
         Ok(response) => Ok((
             response.final_url,
-            String::from_utf8_lossy(&response.body).into_owned(),
+            response.body,
+            response.content_type.map(|content| content.media_type),
         )),
         Err(error) => Err(error.to_string()),
     }

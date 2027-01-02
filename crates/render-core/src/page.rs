@@ -1575,6 +1575,11 @@ impl Page {
         self.runtime.reject_dynamic_import(id, message);
     }
 
+    /// Reject a dynamic import with a typed graph-loading error.
+    pub fn reject_dynamic_import_error(&mut self, id: u64, error: &JsError) {
+        self.runtime.reject_dynamic_import_error(id, error);
+    }
+
     /// Schedule a completed network transfer without executing JavaScript on
     /// the network poller's stack. The runtime roots outstanding requests
     /// until the corresponding task runs. Dropping the page drops the task.

@@ -90,6 +90,7 @@ mod range_tests;
 #[cfg(test)]
 mod tagged_template_tests;
 mod weak_ref;
+pub(crate) use module::DataModulePayload;
 pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
 mod named_access;
 mod nested;
@@ -300,6 +301,8 @@ pub struct JsRuntime {
     /// Class context of each active user-function call, for `super`,
     /// `new.target`, and field initialization.
     class_frames: Vec<ClassFrame>,
+    /// Strict ordinary activations which can replace themselves at a tail call.
+    tail_call_frames: Vec<eval::TailCallFrame>,
     /// Strictness of the top-level script code that is running, used when no
     /// [`ClassFrame`] is active (ECMA-262 11.2.2 and 16.1.7).
     root_strict: bool,
@@ -644,6 +647,7 @@ impl JsRuntime {
             pending_error_event: None,
             functions: FunctionTable::default(),
             class_frames: Vec::new(),
+            tail_call_frames: Vec::new(),
             root_strict: false,
             primitive_receiver: None,
             new_target_stack: Vec::new(),
@@ -2366,7 +2370,10 @@ impl JsRuntime {
         self.queue_mutation_deliveries(dom);
         let value = match completion {
             Completion::Normal(value) => value,
-            Completion::Return(_) | Completion::Break(..) | Completion::Continue(..) => {
+            Completion::Return(_)
+            | Completion::TailCall
+            | Completion::Break(..)
+            | Completion::Continue(..) => {
                 return Err(JsError::new(
                     JsErrorKind::Syntax,
                     "abrupt completion escaped the script body",

@@ -6,13 +6,13 @@
     clippy::unused_self
 )]
 
-use super::lexer::{TemplatePart, Token, TokenKind, Tokens};
+use super::lexer::{SourceText, TemplatePart, Token, TokenKind, Tokens, source_units};
 use super::{JsError, JsErrorKind, RuntimeLimits};
 use crate::JsValue;
 use crate::annex_b;
 use crate::module::{
     DEFAULT_BINDING, IMPORT_META_BINDING, ImportEntry, ImportName, ImportPhase, IndirectExport,
-    ModuleInfo,
+    ModuleInfo, ModuleRequest,
 };
 use crate::utf16::JsString;
 use crate::value::PropertyNameKey;
@@ -180,6 +180,8 @@ pub(super) enum ClassElementKind {
     Get,
     Set,
     Field,
+    /// An accessor field backed by a fresh private storage slot.
+    AutoAccessor,
     /// `static { ... }`: one or more statements run against the constructor.
     StaticBlock,
 }
@@ -449,6 +451,7 @@ pub(super) enum Statement {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SourceSpan {
     pub(super) text: Arc<str>,
+    surrogates: Option<Arc<[(usize, u16)]>>,
     pub(super) start: usize,
     pub(super) end: usize,
 }
@@ -457,6 +460,17 @@ impl SourceSpan {
     /// The spanned text, or nothing when the offsets do not describe a slice.
     pub(super) fn as_str(&self) -> &str {
         self.text.get(self.start..self.end).unwrap_or("")
+    }
+
+    pub(super) fn as_js_string(&self) -> JsString {
+        if let Some(surrogates) = &self.surrogates {
+            if self.text.get(self.start..self.end).is_none() {
+                return JsString::default();
+            }
+            source_units(&self.text, surrogates, self.start, self.end)
+        } else {
+            JsString::from(self.as_str())
+        }
     }
 }
 
@@ -504,7 +518,7 @@ pub(super) enum Expr {
     /// occupies an index without creating a property.
     Elision,
     RegexLiteral {
-        pattern: String,
+        pattern: JsString,
         flags: String,
         offset: usize,
     },
@@ -643,7 +657,7 @@ pub(super) enum Expr {
         site: Arc<()>,
         /// The `(cooked, raw)` pairs, always `substitutions + 1` of them.
         /// Invalid escapes produce undefined cooked values only if tagged.
-        quasis: Vec<(Option<JsString>, String)>,
+        quasis: Vec<(Option<JsString>, JsString)>,
         expressions: Vec<Self>,
         offset: usize,
     },
@@ -906,7 +920,10 @@ fn validate_class_elements(elements: &[ClassElement]) -> Result<(), JsError> {
                     PropertyKey::Static(name) if name.as_str() == "constructor"
                 ) && matches!(
                     element.kind,
-                    ClassElementKind::Field | ClassElementKind::Get | ClassElementKind::Set
+                    ClassElementKind::Field
+                        | ClassElementKind::AutoAccessor
+                        | ClassElementKind::Get
+                        | ClassElementKind::Set
                 ) {
                     return Err(JsError::syntax(
                         "class may not have a field or accessor named constructor",
@@ -922,8 +939,10 @@ fn validate_class_elements(elements: &[ClassElement]) -> Result<(), JsError> {
                         element.offset,
                     ));
                 }
-                if element.kind == ClassElementKind::Field
-                    && matches!(&element.key, PropertyKey::Static(name) if name.as_str() == "constructor")
+                if matches!(
+                    element.kind,
+                    ClassElementKind::Field | ClassElementKind::AutoAccessor
+                ) && matches!(&element.key, PropertyKey::Static(name) if name.as_str() == "constructor")
                 {
                     return Err(JsError::syntax(
                         "static class field may not be named constructor",
@@ -1346,6 +1365,7 @@ impl<'src> Parser<'src> {
     fn new(source: Arc<str>, tokens: Tokens<'src>, limits: &RuntimeLimits) -> Self {
         Self {
             source,
+            surrogates: tokens.surrogates.clone(),
             tokens,
             cursor: 0,
             previous_offset: 0,
@@ -1381,6 +1401,7 @@ struct Parser<'src> {
     /// The whole text being parsed. A function or class keeps the slice of it
     /// that it spans, for `Function.prototype.toString`.
     source: Arc<str>,
+    surrogates: Option<Arc<[(usize, u16)]>>,
     previous_offset: usize,
     tokens: Tokens<'src>,
     cursor: usize,
@@ -1750,7 +1771,6 @@ impl<'src> Parser<'src> {
             return Ok(Statement::Return(value));
         }
         if let Some((kind, width)) = self.using_declaration_start(false) {
-            self.check_await_using_allowed(kind)?;
             self.advance_by(width);
             return self.variable_declaration(kind);
         }
@@ -1859,7 +1879,7 @@ impl<'src> Parser<'src> {
     }
 
     /// A module specifier, recorded as an ordinary request.
-    fn module_specifier(&mut self) -> Result<String, JsError> {
+    fn module_specifier(&mut self) -> Result<ModuleRequest, JsError> {
         let specifier = self.module_specifier_unrecorded()?;
         self.module_info()
             .add_request(&specifier, ImportPhase::Evaluation);
@@ -1867,23 +1887,24 @@ impl<'src> Parser<'src> {
     }
 
     /// A module specifier that the caller records with its own phase.
-    fn module_specifier_unrecorded(&mut self) -> Result<String, JsError> {
+    fn module_specifier_unrecorded(&mut self) -> Result<ModuleRequest, JsError> {
         let TokenKind::String(specifier) = self.current().kind.clone() else {
             return Err(self.error("expected a module specifier string"));
         };
         self.advance();
-        // Import attributes (`with { type: "json" }`) carry no linking meaning
-        // here; consume the block so the declaration ends cleanly.
-        if (self.at_contextual("with") || self.at_contextual("assert"))
+        // Preserve attributes for HostLoadImportedModule and module-request
+        // identity, including re-exports.
+        let attributes = if (self.at_contextual("with") || self.at_contextual("assert"))
             && matches!(
                 self.tokens.get(self.cursor + 1).map(|token| &token.kind),
                 Some(TokenKind::LeftBrace)
-            )
-        {
+            ) {
             self.advance();
-            self.import_attributes()?;
-        }
-        Ok(specifier.to_lossy())
+            self.import_attributes()?
+        } else {
+            Vec::new()
+        };
+        Ok(ModuleRequest::new(specifier.to_lossy(), attributes))
     }
 
     /// An `IdentifierName` or string literal in import/export-name position. A
@@ -1905,7 +1926,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn expect_from(&mut self) -> Result<String, JsError> {
+    fn expect_from(&mut self) -> Result<ModuleRequest, JsError> {
         if !self.at_contextual("from") {
             return Err(self.error("expected 'from' in module declaration"));
         }
@@ -1914,7 +1935,7 @@ impl<'src> Parser<'src> {
     }
 
     /// `from` and a specifier that the import declaration records with its phase.
-    fn expect_from_unrecorded(&mut self) -> Result<String, JsError> {
+    fn expect_from_unrecorded(&mut self) -> Result<ModuleRequest, JsError> {
         if !self.at_contextual("from") {
             return Err(self.error("expected 'from' in module declaration"));
         }
@@ -2032,7 +2053,7 @@ impl<'src> Parser<'src> {
 
     fn finish_import(
         &mut self,
-        request: &str,
+        request: &ModuleRequest,
         phase: ImportPhase,
         entries: Vec<(ImportName, String)>,
     ) -> Result<(), JsError> {
@@ -2040,7 +2061,7 @@ impl<'src> Parser<'src> {
         self.module_info().add_request(request, phase);
         for (imported, local) in entries {
             self.module_info().imports.push(ImportEntry {
-                request: request.to_owned(),
+                request: request.key(),
                 imported,
                 local,
                 phase,
@@ -2062,10 +2083,10 @@ impl<'src> Parser<'src> {
             match exported {
                 Some(exported) => self.module_info().indirect_exports.push(IndirectExport {
                     exported,
-                    request,
+                    request: request.key(),
                     imported: ImportName::Namespace,
                 }),
-                None => self.module_info().star_exports.push(request),
+                None => self.module_info().star_exports.push(request.key()),
             }
             return Ok(Statement::Block(Vec::new()));
         }
@@ -2094,7 +2115,7 @@ impl<'src> Parser<'src> {
                 for (imported, exported) in names {
                     self.module_info().indirect_exports.push(IndirectExport {
                         exported,
-                        request: request.clone(),
+                        request: request.key(),
                         imported: ImportName::Named(imported),
                     });
                 }
@@ -2241,12 +2262,12 @@ impl<'src> Parser<'src> {
     /// The `{ key: "value", ... }` of import attributes (ECMA-262 16.2.2.1). A key is
     /// an `IdentifierName` or a string, a value is a string literal, and a key may
     /// appear once: a repeated key is an early error.
-    fn import_attributes(&mut self) -> Result<(), JsError> {
+    fn import_attributes(&mut self) -> Result<Vec<(String, String)>, JsError> {
         self.require(
             &TokenKind::LeftBrace,
             "expected '{' after import attributes",
         )?;
-        let mut keys: Vec<String> = Vec::new();
+        let mut attributes: Vec<(String, String)> = Vec::new();
         while !self.at(&TokenKind::RightBrace) {
             let key = match self.current().kind.clone() {
                 TokenKind::String(key) => {
@@ -2262,14 +2283,14 @@ impl<'src> Parser<'src> {
                 &TokenKind::Colon,
                 "expected ':' after an import attribute key",
             )?;
-            if !matches!(self.current().kind, TokenKind::String(_)) {
+            let TokenKind::String(value) = self.current().kind.clone() else {
                 return Err(self.error("an import attribute value must be a string literal"));
-            }
+            };
             self.advance();
-            if keys.contains(&key) {
+            if attributes.iter().any(|(existing, _)| existing == &key) {
                 return Err(self.error("duplicate import attribute key"));
             }
-            keys.push(key);
+            attributes.push((key, value.to_key()));
             if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -2277,7 +2298,8 @@ impl<'src> Parser<'src> {
         self.require(
             &TokenKind::RightBrace,
             "expected '}' after import attributes",
-        )
+        )?;
+        Ok(attributes)
     }
 
     /// Consume an identifier in `break`/`continue` label position. A line
@@ -2340,30 +2362,17 @@ impl<'src> Parser<'src> {
 
     /// The declaration keyword at the start of a `for` head, consumed: a
     /// `let`/`const`/`var`, or a `using`/`await using` declaration.
-    fn take_for_head_declaration_kind(&mut self) -> Result<Option<VariableKind>, JsError> {
+    fn take_for_head_declaration_kind(&mut self) -> Option<VariableKind> {
         if let Some((kind, width)) = self.using_declaration_start(true) {
-            self.check_await_using_allowed(kind)?;
             self.advance_by(width);
-            return Ok(Some(kind));
+            return Some(kind);
         }
         // A sloppy `let` can be an identifier in a three-part or for-in
         // head, e.g. `for (let = 0; ...)` or `for (let in obj)`.
         if self.at_let_expression() {
-            return Ok(None);
+            return None;
         }
-        Ok(self.take_variable_kind())
-    }
-
-    /// `await using` is refused at a module's top level, which is not an async
-    /// function: this engine runs module code without top-level `await`, so there
-    /// is no suspension at which to dispose the bindings.
-    fn check_await_using_allowed(&self, kind: VariableKind) -> Result<(), JsError> {
-        if kind == VariableKind::AwaitUsing && self.module.is_some() && self.function_depth == 0 {
-            return Err(
-                self.error("await using declarations are not supported at a module's top level")
-            );
-        }
-        Ok(())
+        self.take_variable_kind()
     }
 
     fn declaration_binding(&mut self, kind: VariableKind) -> Result<BindingPattern, JsError> {
@@ -2820,7 +2829,7 @@ impl<'src> Parser<'src> {
         self.no_in = true;
         let initializer = if self.take(&TokenKind::Semicolon) {
             None
-        } else if let Some(kind) = self.take_for_head_declaration_kind()? {
+        } else if let Some(kind) = self.take_for_head_declaration_kind() {
             let declaration_start = self.cursor;
             let pattern = self.declaration_binding(kind)?;
             // Annex B.3.5: only a simple var declaration in nonstrict for-in
@@ -4290,7 +4299,7 @@ impl<'src> Parser<'src> {
                 let (pattern, flags) = *regex;
                 // ECMA-262 §22.2.1: a regular expression literal whose pattern or
                 // flags are early errors is a SyntaxError at parse time.
-                crate::regex::validate(&pattern, &flags).map_err(|error| {
+                crate::regex::validate_units(&pattern, &flags).map_err(|error| {
                     JsError::syntax(
                         format!("invalid regular expression /{pattern}/{flags}: {error}"),
                         token.offset,
@@ -4504,7 +4513,14 @@ impl<'src> Parser<'src> {
         // syntax error. On a new line the `*` starts a generator element.
         let mut kind = ClassElementKind::Method;
         let next = self.tokens.get(self.cursor + 1);
-        if matches!(&self.current().kind, TokenKind::Identifier(name) if name == "get" || name == "set")
+        if matches!(&self.current().kind, TokenKind::Identifier(name) if name == "accessor")
+            && !self.current().escaped
+            && class_modifier_follows(next)
+            && next.is_some_and(|token| !token.after_newline && token.kind != TokenKind::Star)
+        {
+            self.advance();
+            kind = ClassElementKind::AutoAccessor;
+        } else if matches!(&self.current().kind, TokenKind::Identifier(name) if name == "get" || name == "set")
             && !self.current().escaped
             && class_modifier_follows(next)
             && !matches!(next, Some(token) if token.kind == TokenKind::Star)
@@ -4534,6 +4550,9 @@ impl<'src> Parser<'src> {
         let is_generator = self.take(&TokenKind::Star);
         let key = self.class_element_key()?;
         if self.at(&TokenKind::LeftParen) {
+            if kind == ClassElementKind::AutoAccessor {
+                return Err(self.error("an auto-accessor is a field, not a method"));
+            }
             let is_constructor = derived
                 && !is_static
                 && kind == ClassElementKind::Method
@@ -4601,7 +4620,11 @@ impl<'src> Parser<'src> {
         self.class_field_terminator()?;
         Ok(ClassElement {
             key,
-            kind: ClassElementKind::Field,
+            kind: if kind == ClassElementKind::AutoAccessor {
+                kind
+            } else {
+                ClassElementKind::Field
+            },
             is_static,
             is_async: false,
             is_generator: false,
@@ -4692,11 +4715,12 @@ impl<'src> Parser<'src> {
 
     /// A `${...}` substitution, re-lexed from the source the template lexer
     /// captured so it can be parsed as an ordinary expression.
-    fn template_expression(&mut self, source: &str, offset: usize) -> Result<Expr, JsError> {
+    fn template_expression(&mut self, source: &SourceText, offset: usize) -> Result<Expr, JsError> {
         let limits = RuntimeLimits::default();
-        let tokens = super::lexer::tokenize_fragment(source, &limits, self.module.is_some())?;
+        let tokens =
+            super::lexer::tokenize_source_text(source, &limits, self.module.is_some(), false)?;
         // The substitution's own text is the source its functions are sliced from.
-        let mut parser = Parser::new(Arc::from(source), tokens, &limits);
+        let mut parser = Parser::new(Arc::from(source.as_str()), tokens, &limits);
         // The substitution is part of the enclosing function, class and module,
         // so it sees the same `await`/`yield`, private names and `import.meta`.
         parser.in_async = self.in_async;
@@ -5443,6 +5467,7 @@ impl<'src> Parser<'src> {
             .map_or(start, |token| token.end);
         SourceSpan {
             text: Arc::clone(&self.source),
+            surrogates: self.surrogates.clone(),
             start,
             end,
         }

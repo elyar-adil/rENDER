@@ -14,7 +14,7 @@ fn run(modules: &[(&str, &str)], entry: &str) -> Result<String, crate::JsError> 
         let resolutions: BTreeMap<String, String> = script
             .module_requests()
             .iter()
-            .map(|request| (request.clone(), request.clone()))
+            .map(|request| (request.key(), request.specifier.clone()))
             .collect();
         runtime.declare_module(key, &script, resolutions)?;
     }
@@ -494,4 +494,205 @@ fn top_level_await_class_heritage_keeps_exported_constructor_identity() {
         "import D,{C} from 'a.js';log.push(D.name,C.name,D.x,new D() instanceof C);",
     ).expect("class module runs");
     assert_eq!(log, "default,C,7,true");
+}
+
+#[derive(Debug)]
+struct TypedFixtureLoader;
+
+impl crate::ModuleLoader for TypedFixtureLoader {
+    fn load(
+        &mut self,
+        _referrer: &str,
+        specifier: &str,
+        attributes: &[(String, String)],
+    ) -> Result<(String, CompiledScript), crate::JsError> {
+        let kind = crate::ModuleType::from_attributes(attributes)?;
+        let bytes: &[u8] = match specifier {
+            "data" => b"{\"x\":1,\"__proto__\":{\"z\":2}}",
+            "raw" => &[0, 255, 128, 65],
+            _ => return Err(crate::JsError::type_error("unknown typed fixture")),
+        };
+        Ok((
+            kind.key(specifier),
+            CompiledScript::compile_module_bytes(bytes, kind, &RuntimeLimits::default())?,
+        ))
+    }
+}
+
+#[test]
+fn typed_module_requests_are_distinct_and_use_native_realm_intrinsics() {
+    let mut dom = parse_document("<!doctype html><html><body></body></html>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.set_module_loader(Box::new(TypedFixtureLoader));
+    runtime.execute(&mut dom,
+        "var log=[];var byteProto=Uint8Array.prototype;JSON.parse=()=>{throw 'not invoked'};Uint8Array=function Fake(){};"
+    ).unwrap();
+    let script = CompiledScript::compile_module(
+        r"
+            import data from 'data' with {type:'json'};
+            import {default as again} from 'data' with {'type':'json'};
+            import text from 'data' with {type:'text'};
+            import * as raw from 'raw' with {type:'bytes'};
+            log.push(data===again, data.x, Object.getPrototypeOf(data)===Object.prototype,
+                Object.hasOwn(data,'__proto__'),text.startsWith('{'),
+                Object.getPrototypeOf(raw.default)===byteProto,Array.from(raw.default).join('/'),
+                raw.default.buffer instanceof ArrayBuffer,raw.default.buffer.immutable);
+            for (const operation of [()=>raw.default.buffer.resize(0),()=>raw.default.buffer.transfer()]) {
+                try {operation();log.push('unexpected')} catch(e){log.push(e.name)}
+            }
+            data.x=7;log.push(again.x);
+        ",
+        &RuntimeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(script.module_requests().len(), 3);
+    runtime.load_module("main", &script).unwrap();
+    runtime.evaluate_module(&mut dom, "main").unwrap();
+    let actual = runtime
+        .execute(&mut dom, "log.join('|')")
+        .unwrap()
+        .value
+        .to_js_string()
+        .to_lossy();
+    assert_eq!(
+        actual,
+        "true|1|true|true|true|true|0/255/128/65|true|true|TypeError|TypeError|7"
+    );
+    assert!(
+        CompiledScript::compile_module_bytes(
+            b"{bad}",
+            crate::ModuleType::Json,
+            &RuntimeLimits::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dynamic_defer_awaits_real_transitive_dependencies_without_evaluating_sync_root() {
+    let log = run_with_loader(
+        &[
+            (
+                "async.js",
+                "log.push('start a');await null;log.push('end a');",
+            ),
+            (
+                "async2.js",
+                "log.push('start b');await null;log.push('end b');",
+            ),
+            (
+                "root.js",
+                "import 'async.js';import 'async2.js';log.push('root');export const v=42;",
+            ),
+        ],
+        r"
+            const then=Promise.prototype.then;
+            Promise.prototype.then=function(){throw new Error('not used internally')};
+            then.call(import.defer('root.js'),ns=>{
+                log.push('deferred');
+                log.push(ns.v);
+            });
+        ",
+    )
+    .expect("runs");
+    assert_eq!(log, "start a,start b,end a,end b,deferred,root,42");
+}
+
+#[test]
+fn dynamic_defer_propagates_async_dependency_rejection() {
+    let log = run_with_loader(
+        &[
+            ("failure.js", "await null;throw 23;"),
+            ("root.js", "import 'failure.js';log.push('not evaluated');"),
+        ],
+        "import.defer('root.js').then(()=>log.push('not fulfilled'),error=>log.push(error));",
+    )
+    .expect("runs");
+    assert_eq!(log, "23");
+}
+
+#[test]
+fn symbol_super_assignment_does_not_evaluate_a_deferred_namespace_receiver() {
+    let log = run_with_loader(
+        &[("dep.js", "log.push('evaluated');export const value=9;")],
+        r"
+            import defer * as ns from 'dep.js';
+            class A { constructor(){return ns} }
+            class B extends A { constructor(key){super();super[key]=1} }
+            for (const key of [Symbol.toStringTag,Symbol('other')]) {
+                try {new B(key)} catch(e){log.push(e.name)}
+            }
+            log.push('before');log.push(ns.value);
+        ",
+    )
+    .expect("runs");
+    assert_eq!(log, "TypeError,TypeError,before,evaluated,9");
+}
+
+#[test]
+fn unsupported_static_attribute_is_a_loading_syntax_error_not_dynamic_type_error() {
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let compiled = CompiledScript::compile_module(
+        "import './dep.js' with { arbitraryMetadata: 'x' };",
+        &RuntimeLimits::default(),
+    )
+    .expect("the attribute syntax itself is valid");
+    let error = runtime
+        .load_module("entry", &compiled)
+        .expect_err("static key is unsupported");
+    assert_eq!(error.kind(), JsErrorKind::Syntax);
+    assert!(!runtime.has_module("entry"));
+    let resolutions = compiled
+        .module_requests()
+        .iter()
+        .map(|request| (request.key(), "dep".to_owned()))
+        .collect();
+    let error = runtime
+        .declare_module("entry", &compiled, resolutions)
+        .expect_err("already-fetched static graph must validate its keys");
+    assert_eq!(error.kind(), JsErrorKind::Syntax);
+    runtime
+        .execute(
+            &mut dom,
+            r"
+        var log=[];
+        import('dep',{with:{arbitraryMetadata:'x'}}).catch(error=>log.push(error.name));
+        import('entry').catch(error=>log.push(error.name));
+    ",
+        )
+        .expect("both imports produce real promises");
+    let loads = runtime.take_pending_module_loads();
+    assert_eq!(
+        loads.len(),
+        1,
+        "unsupported dynamic key cannot reach the host"
+    );
+    assert_eq!(loads[0].specifier, "entry");
+    runtime
+        .resolve_dynamic_import(
+            &mut dom,
+            loads[0].id,
+            "entry",
+            &[DynamicModuleUnit {
+                key: "entry".to_owned(),
+                compiled,
+                resolutions: BTreeMap::new(),
+            }],
+        )
+        .expect("graph declaration failure must settle the waiting promise");
+    assert!(runtime.pending_module_load_queue_empty());
+    assert!(!runtime.has_module("entry"));
+    while let Some(job) = runtime.take_next_microtask() {
+        runtime.invoke_microtask(&mut dom, job).expect("job runs");
+    }
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "log.join('|')")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "TypeError|SyntaxError"
+    );
 }
