@@ -549,7 +549,7 @@ impl JsRuntime {
         }
     }
 
-    /// AddEntriesFromIterable with the Object.fromEntries adder. Each entry
+    /// `AddEntriesFromIterable` with the `Object.fromEntries` adder. Each entry
     /// is read in order, then its key is converted and an own data property
     /// is created. Abrupt entry processing closes the genuine iterator.
     fn object_from_entries(
@@ -570,7 +570,7 @@ impl JsRuntime {
             };
             runtime.with_transient_roots(&[iterator, next], |runtime| {
                 while let Some(item) = runtime.iterator_next(dom, iterator, next)? {
-                    if let Err(error) = runtime.object_from_entry(dom, result, item) {
+                    if let Err(error) = runtime.object_from_entry(dom, result, &item) {
                         return runtime.iterator_close(dom, iterator, Err(error));
                     }
                 }
@@ -583,11 +583,12 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         result: ObjectId,
-        item: JsValue,
+        item: &JsValue,
     ) -> Result<(), JsError> {
         let JsValue::Object(entry) = item else {
             return Err(JsError::type_error("iterator value is not an entry object"));
         };
+        let entry = *entry;
         self.with_transient_roots(&[entry], |runtime| {
             let key = runtime.get_member(dom, entry, "0")?;
             runtime.pin_value(&key);
