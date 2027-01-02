@@ -1418,7 +1418,7 @@ fn float_percentage_edges_and_min_max_widths_use_full_containing_block() {
 }
 
 #[test]
-fn auto_width_float_shrinks_to_available_band_but_edges_keep_full_basis() {
+fn auto_width_float_sizes_from_containing_block_before_placement() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='parent'><div id='obstruction'></div><div id='auto'>aa aa aa aa aa aa aa aa aa aa</div></div></body>",
         "html,body,div { display:block; margin:0; padding:0 } #parent { width:200px } #obstruction { float:left; width:110px; height:50px } #auto { float:left; width:auto; margin:0 5%; padding:0 5%; font-size:10px; line-height:10px }",
@@ -1428,14 +1428,66 @@ fn auto_width_float_shrinks_to_available_band_but_edges_keep_full_basis() {
     let FragmentKind::Box(geometry) = &float.kind else {
         panic!("expected float box")
     };
-    // 90px remains in the band; 4 percentage edges remain 10px each.
-    // The shrink-to-fit content width is 50px, not 90px or a new %-basis.
-    assert_eq!(float.rect.origin.x, 120.0);
-    assert_eq!(float.rect.origin.y, 0.0);
-    assert_eq!(float.rect.size.width, 70.0);
-    assert_eq!(geometry.content_rect.size.width, 50.0);
+    // CSS 2.2 §10.3.5: the full 200px containing block supplies
+    // 160px after the four 10px edges. The reference font's measured
+    // max-content width is only 122.5px; use that actual smaller width,
+    // then move below the obstruction rather than resizing to its band.
+    // The original fixture's band-based sizing assertion contradicted
+    // the standard. A separate fixed-advance fixture below checks the
+    // 160px clamp against an independent real Chromium oracle.
+    assert_eq!(float.rect.origin.x, 10.0);
+    assert_eq!(float.rect.origin.y, 50.0);
+    assert_eq!(float.rect.size.width, 142.5);
+    assert_eq!(geometry.content_rect.size.width, 122.5);
     assert_eq!(geometry.margin.left, 10.0);
     assert_eq!(geometry.padding.left, 10.0);
+}
+
+#[test]
+fn fixed_inline_advances_force_float_to_full_available_content_width() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=first></div><div id=auto><span></span> <span></span> <span></span> <span></span> <span></span></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:200px; display:flow-root } #first { float:left; width:110px; height:50px } #auto { float:left; margin:0 5%; padding:0 5%; font:10px/10px monospace } #auto span { display:inline-block; width:40px; height:10px; vertical-align:top }",
+        200.0,
+    );
+    let float = fragment(&layout, find(&output.dom, "#auto"));
+    // Exact independent Chromium geometry, without relying on glyph
+    // advances: five 40px boxes cannot fit 160px, but can wrap.
+    assert_eq!(float.rect, PhysicalRect::new(10.0, 50.0, 180.0, 20.0));
+    let FragmentKind::Box(geometry) = &float.kind else {
+        panic!("expected float box");
+    };
+    assert_eq!(geometry.content_rect.size.width, 160.0);
+    assert_eq!(geometry.margin.left, 10.0);
+    assert_eq!(geometry.margin.right, 10.0);
+    assert_eq!(geometry.padding.left, 10.0);
+    assert_eq!(geometry.padding.right, 10.0);
+}
+
+#[test]
+fn later_source_float_cannot_move_above_an_earlier_float_that_wrapped() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=first></div><div id=second></div><div id=third></div></div>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:100px; display:flow-root } #first,#second,#third { float:right; height:20px } #first { width:70px } #second { width:50px } #third { width:20px }",
+        100.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#first"), PhysicalRect::new(30.0, 0.0, 70.0, 20.0));
+    assert_eq!(rect("#second"), PhysicalRect::new(50.0, 20.0, 50.0, 20.0));
+    assert_eq!(rect("#third"), PhysicalRect::new(30.0, 20.0, 20.0, 20.0));
+}
+
+#[test]
+fn float_tries_the_earliest_obstruction_bottom_before_taller_neighbors() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=short></div><div id=tall></div><div id=next></div></div>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:100px; display:flow-root } #short {float:left; width:60px; height:10px} #tall {float:right; width:40px; height:40px} #next {float:left; width:50px; height:20px}",
+        100.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#short"), PhysicalRect::new(0.0, 0.0, 60.0, 10.0));
+    assert_eq!(rect("#tall"), PhysicalRect::new(60.0, 0.0, 40.0, 40.0));
+    assert_eq!(rect("#next"), PhysicalRect::new(0.0, 10.0, 50.0, 20.0));
 }
 
 #[test]
@@ -2691,6 +2743,68 @@ fn flex_cross_axis_auto_margins_centre_a_column_item() {
 }
 
 #[test]
+fn positioned_auto_width_maximum_re_solves_both_auto_margins() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=host><div id=cap></div><div id=unbounded></div><div id=one></div><div id=fixed></div><div id=floor></div></div><div id=rtlhost><div id=rtlfloor></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #host { position:relative; display:flex; flex-direction:column; align-items:center; width:868px; height:574px; margin-left:296px } #host > div { position:absolute; left:0; right:0; margin:0 auto } #cap { bottom:367.5px; width:auto; max-width:800px; height:114px } #unbounded { top:0; height:20px } #host>#one { top:200px; left:10px; right:30px; max-width:400px; height:20px; margin-right:0; box-sizing:border-box; padding:10px; border:2px solid } #host>#fixed { top:250px; left:10px; right:30px; max-width:400px; height:20px; margin-left:5px; margin-right:7px } #floor { top:300px; min-width:1000px; height:20px } #rtlhost { position:relative; width:868px; height:574px; margin-left:296px; direction:rtl } #rtlfloor { position:absolute; left:0; right:0; margin:0 auto; min-width:1000px; height:20px }",
+        1180.0,
+    );
+    let box_for = |selector| fragment(&layout, find(&output.dom, selector));
+    // Exact independent Chromium geometry: 868px initial auto width
+    // becomes 800px after max-width; 34px auto margins must be re-solved.
+    assert_eq!(
+        box_for("#cap").rect,
+        PhysicalRect::new(330.0, 92.5, 800.0, 114.0)
+    );
+    let FragmentKind::Box(cap) = &box_for("#cap").kind else {
+        panic!("expected positioned box");
+    };
+    assert_eq!(cap.margin.left, 34.0);
+    assert_eq!(cap.margin.right, 34.0);
+    // No max/min constraint: auto width still fills its insets.
+    assert_eq!(
+        box_for("#unbounded").rect,
+        PhysicalRect::new(296.0, 0.0, 868.0, 20.0)
+    );
+    // With only one auto margin, the entire positive remainder belongs
+    // to that margin, including the border-box sizing constraint.
+    let one = box_for("#one");
+    assert_eq!(one.rect.origin.x, 734.0);
+    assert_eq!(one.rect.size.width, 400.0);
+    let FragmentKind::Box(one) = &one.kind else {
+        panic!("expected positioned box");
+    };
+    assert_eq!(one.margin.left, 428.0);
+    assert_eq!(one.margin.right, 0.0);
+    // Fixed margins are not converted into auto margins.
+    assert_eq!(box_for("#fixed").rect.origin.x, 311.0);
+    // A min-width floor wider than the containing block creates negative
+    // free space. The direction-selected end margin absorbs it.
+    for (selector, rect, left, right) in [
+        (
+            "#floor",
+            PhysicalRect::new(296.0, 300.0, 1000.0, 20.0),
+            0.0,
+            -132.0,
+        ),
+        (
+            "#rtlfloor",
+            PhysicalRect::new(164.0, 574.0, 1000.0, 20.0),
+            -132.0,
+            0.0,
+        ),
+    ] {
+        let child = box_for(selector);
+        assert_eq!(child.rect, rect);
+        let FragmentKind::Box(geometry) = &child.kind else {
+            panic!("expected positioned box");
+        };
+        assert_eq!(geometry.margin.left, left);
+        assert_eq!(geometry.margin.right, right);
+    }
+}
+
+#[test]
 fn max_width_clamp_centres_a_block_with_auto_margins() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='box'></div></body>",
@@ -2841,6 +2955,120 @@ struct OneIntrinsicSize(NodeId, (u32, u32));
 impl ImageResourceProvider for OneIntrinsicSize {
     fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)> {
         (node == self.0).then_some(self.1)
+    }
+}
+
+#[test]
+fn resource_loaded_image_contributes_intrinsic_width_even_inside_a_zero_height_clip() {
+    // Independently authored Chromium fixture: the loaded resource alone
+    // supplies 300x200. Both display modes contribute width300 to the
+    // shrink-to-fit float even though an ancestor clips it at height0.
+    // Additional cases exercise a definite height ratio transfer, an
+    // explicit maximum, and a definite width overriding the resource.
+    for (image_css, natural, expected) in [
+        ("display:block", (300, 200), 300.0),
+        ("display:inline", (300, 200), 300.0),
+        ("display:block;height:100px", (400, 200), 200.0),
+        ("display:inline;max-width:220px", (300, 200), 220.0),
+        ("display:block;width:150px", (300, 200), 173.0),
+    ] {
+        let output = parse_document(
+            "<!doctype html><body><div id=host><div id=outer><div id=first></div><div id=clip><img id=image src=known.svg></div></div></div></body>",
+        );
+        let image = find(&output.dom, "#image");
+        let sheet = parse_stylesheet(&format!(
+            "html,body,div{{margin:0;padding:0}} #host{{display:flow-root;width:600px}} #outer{{float:left}} #first{{display:block;width:173px;height:30px}} #clip{{height:0;overflow:hidden}} #image{{{image_css}}}"
+        ));
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let formatting = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let images = OneIntrinsicSize(image, natural);
+        let layout = layout_formatting_tree_with_images(
+            &output.dom,
+            &formatting,
+            &styles,
+            LayoutOptions {
+                viewport: crate::PhysicalSize {
+                    width: 600.0,
+                    height: 600.0,
+                },
+                ..LayoutOptions::default()
+            },
+            &SimpleTextMeasurer,
+            Some(&images),
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#outer")).rect,
+            PhysicalRect::new(0.0, 0.0, expected, 30.0),
+            "{image_css}"
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#clip")).rect,
+            PhysicalRect::new(0.0, 30.0, expected, 0.0),
+            "{image_css}"
+        );
+    }
+}
+
+#[test]
+fn loaded_image_width_constraints_transfer_to_auto_height_only() {
+    // Exact independent real Chromium controls use a resource with a 2:1
+    // natural ratio. Explicit heights remain authoritative, including when
+    // both dimensions are specified or a min-height forces a larger box.
+    for (css, expected) in [
+        ("max-width:200px", (200.0, 100.0)),
+        ("min-width:600px", (600.0, 300.0)),
+        ("width:300px;max-width:200px", (200.0, 100.0)),
+        ("height:150px;max-width:200px", (200.0, 150.0)),
+        ("width:300px;height:120px;max-width:200px", (200.0, 120.0)),
+        (
+            "box-sizing:border-box;padding:10px;border:2px solid;max-width:224px",
+            (224.0, 124.0),
+        ),
+        ("max-width:200px;min-height:120px", (200.0, 120.0)),
+        ("max-width:500px", (400.0, 200.0)),
+    ] {
+        let output = parse_document("<!doctype html><body><img id=image src=known.svg></body>");
+        let image = find(&output.dom, "#image");
+        let sheet = parse_stylesheet(&format!(
+            "html,body{{margin:0;padding:0}} #image{{display:block;{css}}}"
+        ));
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let formatting = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let images = OneIntrinsicSize(image, (400, 200));
+        let layout = layout_formatting_tree_with_images(
+            &output.dom,
+            &formatting,
+            &styles,
+            LayoutOptions {
+                viewport: crate::PhysicalSize {
+                    width: 1180.0,
+                    height: 690.0,
+                },
+                ..LayoutOptions::default()
+            },
+            &SimpleTextMeasurer,
+            Some(&images),
+        );
+        let rect = fragment(&layout, image).rect;
+        assert_eq!((rect.size.width, rect.size.height), expected, "{css}");
     }
 }
 
@@ -6306,5 +6534,25 @@ fn max_content_inline_wrap_is_invariant_under_horizontal_translation() {
                 "size={size} offset={offset} narrower={narrower:?}"
             );
         }
+    }
+}
+
+#[test]
+fn reference_line_box_preserves_used_height_and_baseline_exactly() {
+    use crate::solver::{TextMeasure, TextMeasurer};
+
+    // The nominal face supplies 0.8em ascent and 0.2em descent. At 36px,
+    // the former independent f32 sums produced 54.000004 rather than 54.
+    for (font_size, height) in [(12.0_f32, 18.0_f32), (24.0, 36.0), (36.0, 54.0)] {
+        let metrics = TextMeasure {
+            advance: 0.0,
+            ascent: font_size * 0.8,
+            descent: font_size * 0.2,
+        };
+        let expected_baseline =
+            (height - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
+        let (ascent, descent) = SimpleTextMeasurer.line_box_metrics(height, metrics);
+        assert_eq!(ascent.to_bits(), expected_baseline.to_bits());
+        assert_eq!((ascent + descent).to_bits(), height.to_bits());
     }
 }
