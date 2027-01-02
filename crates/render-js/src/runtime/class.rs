@@ -666,6 +666,7 @@ impl JsRuntime {
                 ResolvedKey::Private(id, _) => self.realm.own_private_method(target, *id),
             };
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: getter.or(existing.as_ref().and_then(|d| d.getter)),
                 setter: setter.or(existing.as_ref().and_then(|d| d.setter)),
                 value: JsValue::Undefined,
@@ -675,6 +676,7 @@ impl JsRuntime {
             }
         } else {
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(method),
@@ -1000,34 +1002,20 @@ impl JsRuntime {
                 "Cannot set properties of null (setting '{property}')"
             )));
         };
-        // OrdinarySet reads the receiver's own descriptor, which a deferred namespace answers by evaluating its module.
-        if let JsValue::Object(target) = receiver {
-            self.ensure_deferred_namespace(dom, target, Some(property))?;
+        if self.set_value_with_receiver(
+            dom,
+            base,
+            &PropertyName::String(property.to_owned()),
+            value,
+            receiver,
+        )? || !self.code_is_strict()
+        {
+            Ok(())
+        } else {
+            Err(JsError::type_error(format!(
+                "cannot assign to read only property '{property}'"
+            )))
         }
-        if let Some(descriptor) = self.realm.get_descriptor(base, property) {
-            if descriptor.is_accessor() {
-                let Some(setter) = descriptor.setter else {
-                    return Err(JsError::type_error("property has no setter"));
-                };
-                self.call_with_this(dom, setter, &[value], receiver)?;
-                return Ok(());
-            }
-            // OrdinarySet on the base (ECMA-262 10.1.9.2): a read-only data
-            // property found there refuses the write. PutValue (6.2.5.5 step 6.c)
-            // throws for that refusal in strict code.
-            if !descriptor.writable {
-                if self.code_is_strict() {
-                    return Err(JsError::type_error(format!(
-                        "cannot assign to read only property '{property}'"
-                    )));
-                }
-                return Ok(());
-            }
-        }
-        let JsValue::Object(receiver) = receiver else {
-            return Err(JsError::type_error("cannot set a property on a primitive"));
-        };
-        self.set_member(dom, receiver, property, value)
     }
 
     /// `object.#name` read.

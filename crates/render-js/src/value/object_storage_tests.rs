@@ -334,3 +334,21 @@ fn html_dda_brand_does_not_leak_through_recycled_object_generations() {
     assert_ne!(branded_again, branded);
     assert!(arena.get(branded_again.0).is_some());
 }
+
+#[test]
+fn empty_accessor_kind_uses_existing_descriptor_padding() {
+    // Compare to the previous layout, rather than assuming a host word size.
+    #[allow(dead_code)]
+    struct PreviousDescriptor {
+        value: JsValue,
+        writable: bool,
+        getter: Option<ObjectId>,
+        setter: Option<ObjectId>,
+        enumerable: bool,
+        configurable: bool,
+    }
+    assert_eq!(
+        size_of::<PropertyDescriptor>(),
+        size_of::<PreviousDescriptor>()
+    );
+}

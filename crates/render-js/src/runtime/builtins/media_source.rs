@@ -246,6 +246,7 @@ impl JsRuntime {
                 source,
                 name,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Object(list),
                     writable: false,
                     getter: None,
@@ -330,6 +331,7 @@ impl JsRuntime {
                         list,
                         key.as_str(),
                         PropertyDescriptor {
+                            empty_accessor: false,
                             value: JsValue::Object(item),
                             writable: false,
                             getter: None,

@@ -1323,3 +1323,21 @@ fn async_class_keys_await_in_order_and_keep_symbol_members() {
         "sync,C,5,8"
     );
 }
+
+#[test]
+fn resumable_nullish_coalescing_uses_the_actual_nullish_types() {
+    assert_eq!(
+        ok(r"
+            async function f() {
+               let a=document.all;
+               let never=()=>{log.push('unexpected');return Promise.resolve(6)};
+               log.push((a ?? await never())===a);
+               log.push(null ?? await Promise.resolve(3));
+               log.push(undefined ?? await Promise.resolve(5));
+               log.push(0 ?? await never());
+            }
+            f();log.push('sync');
+        "),
+        "true,sync,3,5,0"
+    );
+}

@@ -34,6 +34,7 @@ fn object_of(value: &JsValue) -> Option<ObjectId> {
 /// The property `CreateNonEnumerableDataPropertyOrThrow` defines.
 fn data_property(value: JsValue) -> PropertyDescriptor {
     PropertyDescriptor {
+        empty_accessor: false,
         getter: None,
         setter: None,
         value,

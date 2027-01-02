@@ -69,11 +69,14 @@ fn stored_descriptor(descriptor: &PartialDescriptor) -> PropertyDescriptor {
         AccessorField::Present(function) => *function,
         AccessorField::Absent => None,
     };
+    let getter = slot(&descriptor.get);
+    let setter = slot(&descriptor.set);
     PropertyDescriptor {
+        empty_accessor: has_accessor_fields(descriptor) && getter.is_none() && setter.is_none(),
         value: descriptor.value.clone().unwrap_or(JsValue::Undefined),
         writable: descriptor.writable.unwrap_or(false),
-        getter: slot(&descriptor.get),
-        setter: slot(&descriptor.set),
+        getter,
+        setter,
         enumerable: descriptor.enumerable.unwrap_or(false),
         configurable: descriptor.configurable.unwrap_or(false),
     }
@@ -349,6 +352,7 @@ impl JsRuntime {
             receiver: proxy,
         };
         let attributes = |value: JsValue| PropertyDescriptor {
+            empty_accessor: false,
             value,
             writable: false,
             getter: None,

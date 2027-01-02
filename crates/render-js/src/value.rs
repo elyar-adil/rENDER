@@ -382,7 +382,15 @@ pub(crate) fn location_components(url: &Url) -> [(&'static str, String); 9] {
 /// An own property descriptor: either a data property (value slot) or an
 /// accessor property (getter/setter function objects).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "ECMAScript descriptor attributes are independent flags; the empty-accessor bit preserves the kind without increasing descriptor storage"
+)]
 pub struct PropertyDescriptor {
+    // A present but undefined getter and setter is still an accessor.
+    // Nonempty accessors already carry their kind in the callable slots,
+    // so the extra bit is set only for the otherwise ambiguous empty case.
+    pub empty_accessor: bool,
     pub value: JsValue,
     pub writable: bool,
     pub getter: Option<ObjectId>,
@@ -395,6 +403,7 @@ impl PropertyDescriptor {
     #[must_use]
     pub const fn data(value: JsValue) -> Self {
         Self {
+            empty_accessor: false,
             value,
             writable: true,
             getter: None,
@@ -406,6 +415,7 @@ impl PropertyDescriptor {
 
     pub(crate) const fn builtin(value: JsValue) -> Self {
         Self {
+            empty_accessor: false,
             value,
             writable: true,
             getter: None,
@@ -419,7 +429,7 @@ impl PropertyDescriptor {
     /// slots and never use the value slot.
     #[must_use]
     pub fn is_accessor(&self) -> bool {
-        self.getter.is_some() || self.setter.is_some()
+        self.empty_accessor || self.getter.is_some() || self.setter.is_some()
     }
 }
 
@@ -581,6 +591,7 @@ fn string_exotic_property(text: &JsString, key: &str) -> Option<PropertyDescript
             reason = "string lengths stay far below any precision boundary"
         )]
         return Some(PropertyDescriptor {
+            empty_accessor: false,
             value: JsValue::Number(text.len() as f64),
             writable: false,
             getter: None,
@@ -595,6 +606,7 @@ fn string_exotic_property(text: &JsString, key: &str) -> Option<PropertyDescript
     }
     let unit = text.unit_at(usize::try_from(index).ok()?)?;
     Some(PropertyDescriptor {
+        empty_accessor: false,
         value: JsValue::String(JsString::from_units([unit])),
         writable: false,
         getter: None,
@@ -799,6 +811,7 @@ fn install_event_accessors(
         objects[prototype.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter_object),
@@ -2912,6 +2925,7 @@ fn namespace_export_value(export: &NamespaceExport) -> JsValue {
 /// configurable (ECMA-262 10.4.6.5).
 fn namespace_export_descriptor(export: &NamespaceExport) -> PropertyDescriptor {
     PropertyDescriptor {
+        empty_accessor: false,
         getter: None,
         setter: None,
         value: namespace_export_value(export),
@@ -4508,6 +4522,7 @@ impl Realm {
             self.objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value,
@@ -4543,6 +4558,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value,
@@ -4569,6 +4585,7 @@ impl Realm {
         objects[event_is_trusted_getter.0].properties.insert(
             "name",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String("get isTrusted".into()),
@@ -5038,6 +5055,7 @@ impl Realm {
             objects[target.0].properties.insert(
                 (*name).to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Null,
@@ -5070,6 +5088,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "document",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(document),
@@ -5090,6 +5109,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "queueMicrotask",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(queue_microtask),
@@ -5109,6 +5129,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "postMessage",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(post_message),
@@ -5194,6 +5215,7 @@ impl Realm {
         objects[document_prototype.0].properties.insert(
             "implementation",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: Some(implementation_getter),
                 setter: None,
                 value: JsValue::Undefined,
@@ -5358,6 +5380,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "import",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(dynamic_import),
@@ -5428,6 +5451,7 @@ impl Realm {
         objects[image.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(element_prototype),
@@ -5464,6 +5488,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Image",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(image),
@@ -5505,6 +5530,7 @@ impl Realm {
         objects[intersection_observer.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(intersection_observer_prototype),
@@ -5516,6 +5542,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "IntersectionObserver",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(intersection_observer),
@@ -5550,6 +5577,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "IntersectionObserverEntry",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(entry_constructor),
@@ -5589,6 +5617,7 @@ impl Realm {
         objects[resize_observer.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(resize_observer_prototype),
@@ -5600,6 +5629,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "ResizeObserver",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(resize_observer),
@@ -5626,6 +5656,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "ResizeObserverEntry",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(resize_entry_constructor),
@@ -5664,6 +5695,7 @@ impl Realm {
         objects[mutation_observer.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(mutation_observer_prototype),
@@ -5675,6 +5707,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "MutationObserver",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(mutation_observer),
@@ -5740,6 +5773,7 @@ impl Realm {
             objects[media_query_list_prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(accessor),
@@ -5787,6 +5821,7 @@ impl Realm {
         objects[media_query_list_constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(media_query_list_prototype),
@@ -5802,6 +5837,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "MediaQueryList",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(media_query_list_constructor),
@@ -5897,6 +5933,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(callable),
@@ -5931,6 +5968,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "location",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(location),
@@ -5973,6 +6011,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(constructor),
@@ -5990,6 +6029,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 property.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value,
@@ -6035,6 +6075,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Null,
@@ -6053,6 +6094,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -6068,6 +6110,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Worker",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -6095,6 +6138,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(callable),
@@ -6168,6 +6212,7 @@ impl Realm {
         objects[url_search_prototype.0].properties.insert(
             "size",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: Some(size_getter),
                 setter: None,
                 value: JsValue::Undefined,
@@ -6339,6 +6384,7 @@ impl Realm {
                 objects[target.0].properties.insert(
                     name.to_owned(),
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Number(value),
@@ -6472,6 +6518,7 @@ impl Realm {
             objects[method.0].properties.insert(
                 "name".to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::String(name.into()),
                     writable: false,
                     getter: None,
@@ -6483,6 +6530,7 @@ impl Realm {
             objects[element.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Object(method),
                     writable: true,
                     getter: None,
@@ -6598,6 +6646,7 @@ impl Realm {
                     objects[target.0].properties.insert(
                         name.to_owned(),
                         PropertyDescriptor {
+                            empty_accessor: false,
                             getter: None,
                             setter: None,
                             value: JsValue::Number(value),
@@ -6907,6 +6956,7 @@ impl Realm {
             objects[proto.0].properties.insert(
                 "length",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(getter),
                     setter: None,
                     value: JsValue::Undefined,
@@ -7172,6 +7222,7 @@ impl Realm {
                 objects[target.0].properties.insert(
                     name.to_owned(),
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Number(value),
@@ -7353,6 +7404,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("WindowProperties".to_owned()).into()),
@@ -7429,6 +7481,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -7444,6 +7497,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 key.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value,
@@ -7463,6 +7517,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String((name.to_owned()).into()),
@@ -7475,6 +7530,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -7515,6 +7571,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Object(prototype),
                 writable: false,
                 enumerable: false,
@@ -7555,6 +7612,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Object(prototype),
                 writable: false,
                 enumerable: false,
@@ -7687,6 +7745,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "prototype",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(prototype),
@@ -7741,6 +7800,7 @@ impl Realm {
                 (
                     tag,
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::String((name.to_owned()).into()),
@@ -7753,6 +7813,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(constructor),
@@ -7796,6 +7857,7 @@ impl Realm {
         objects[intrinsic.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(intrinsic_prototype),
@@ -7807,6 +7869,7 @@ impl Realm {
         objects[intrinsic.0].properties.insert(
             "name",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String(("TypedArray".to_owned()).into()),
@@ -7936,6 +7999,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(tag_getter),
@@ -7959,6 +8023,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 "BYTES_PER_ELEMENT",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: bytes_per_element.clone(),
@@ -7976,6 +8041,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "prototype",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(prototype),
@@ -7987,6 +8053,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "BYTES_PER_ELEMENT",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: bytes_per_element,
@@ -8004,6 +8071,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 kind.name().to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(constructor),
@@ -8098,6 +8166,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::String(("Atomics".to_owned()).into()),
                     writable: false,
                     getter: None,
@@ -8169,6 +8238,7 @@ impl Realm {
             (
                 symbol,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::String((tag.to_owned()).into()),
                     writable: false,
                     getter: None,
@@ -8195,6 +8265,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -8237,6 +8308,7 @@ impl Realm {
         objects[target.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter_object),
@@ -8265,6 +8337,7 @@ impl Realm {
             objects[target.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(accessor),
@@ -8470,6 +8543,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "prototype",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(prototype),
@@ -8522,6 +8596,7 @@ impl Realm {
         objects[encoder_prototype.0].properties.insert(
             "encoding",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String(("utf-8".to_owned()).into()),
@@ -8547,6 +8622,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "TextEncoder",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(encoder),
@@ -8593,6 +8669,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "TextDecoder",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(decoder),
@@ -8624,6 +8701,7 @@ impl Realm {
             (
                 species,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(accessor),
                     setter: None,
                     value: JsValue::Undefined,
@@ -8641,6 +8719,7 @@ impl Realm {
         objects[function.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(length),
@@ -8726,6 +8805,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("AsyncGenerator".to_owned()).into()),
@@ -8793,6 +8873,7 @@ impl Realm {
             ..JsObject::default()
         });
         let link = |value: JsValue, configurable: bool| PropertyDescriptor {
+            empty_accessor: false,
             getter: None,
             setter: None,
             value,
@@ -8837,6 +8918,7 @@ impl Realm {
             objects[method.0].properties.insert(
                 "length",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(1.0),
@@ -8904,6 +8986,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("Generator".to_owned()).into()),
@@ -8967,6 +9050,7 @@ impl Realm {
             objects[method.0].properties.insert(
                 "length",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(arity),
@@ -9075,6 +9159,7 @@ impl Realm {
             objects[method.0].properties.insert(
                 "length",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(arity),
@@ -9091,6 +9176,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(0.0),
@@ -9102,6 +9188,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -9113,6 +9200,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Iterator",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -9154,6 +9242,7 @@ impl Realm {
                 ..JsObject::default()
             });
             let descriptor = PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter),
@@ -9230,6 +9319,7 @@ impl Realm {
                 object.properties.insert(
                     "constructor",
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Object(owner),
@@ -9252,6 +9342,7 @@ impl Realm {
                 object.properties.insert(
                     "length",
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Number(length),
@@ -9265,6 +9356,7 @@ impl Realm {
                 object.properties.insert(
                     "name",
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::String(JsString::from_key(&name)),
@@ -9476,6 +9568,7 @@ impl Realm {
             objects[console.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(method),
@@ -9488,6 +9581,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "console",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(console),
@@ -9575,6 +9669,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -9586,6 +9681,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Storage",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -9615,6 +9711,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(storage),
@@ -9753,6 +9850,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(global),
@@ -9822,6 +9920,7 @@ impl Realm {
             objects[languages.0].properties.insert(
                 index.to_string(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String((tag.to_owned()).into()),
@@ -9834,6 +9933,7 @@ impl Realm {
         objects[languages.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(2.0),
@@ -9922,6 +10022,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "navigator",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(navigator),
@@ -9958,6 +10059,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "screen",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(screen),
@@ -10062,6 +10164,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "performance",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(performance),
@@ -10111,6 +10214,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(method),
@@ -10147,6 +10251,7 @@ impl Realm {
                 objects[accessor.0].properties.insert(
                     key.to_owned(),
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value,
@@ -10161,6 +10266,7 @@ impl Realm {
         objects[prototype.0].properties.insert(
             "__proto__",
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: proto_accessor[0],
@@ -10232,6 +10338,7 @@ impl Realm {
         objects[object.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -10243,6 +10350,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Object",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(object),
@@ -10322,6 +10430,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "String",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(string),
@@ -10409,6 +10518,7 @@ impl Realm {
         objects[string.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -10430,6 +10540,7 @@ impl Realm {
         objects[prototype.0].properties.insert(
             "constructor",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -10498,6 +10609,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(name.to_owned().into()),
@@ -10536,6 +10648,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("RegExp String Iterator".to_owned()).into()),
@@ -10610,6 +10723,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(getter),
@@ -10664,6 +10778,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(getter),
@@ -10721,6 +10836,7 @@ impl Realm {
             (
                 species,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(species_getter),
                     setter: None,
                     value: JsValue::Undefined,
@@ -10733,6 +10849,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -10748,6 +10865,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "RegExp",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -10785,6 +10903,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(value),
@@ -10814,6 +10933,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Number",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -10856,6 +10976,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(num_proto),
@@ -10883,6 +11004,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Boolean",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -10919,6 +11041,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(bool_proto),
@@ -11029,6 +11152,7 @@ impl Realm {
             (
                 to_primitive,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(to_primitive_method),
@@ -11049,6 +11173,7 @@ impl Realm {
             objects[utc_string.0].properties.insert(
                 "name",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("toUTCString".to_owned()).into()),
@@ -11065,6 +11190,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11090,6 +11216,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Date",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -11143,6 +11270,7 @@ impl Realm {
             objects[getter.0].properties.insert(
                 "name",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String("get description".into()),
@@ -11154,6 +11282,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 "description",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(getter),
@@ -11172,6 +11301,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11183,6 +11313,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(0.0),
@@ -11194,6 +11325,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Symbol",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -11207,6 +11339,10 @@ impl Realm {
 
     /// Symbol registry functions, the exotic conversion method, and
     /// non-writable well-known Symbol properties.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Declarative installation of Symbol methods and well-known constants, one table"
+    )]
     fn install_symbol_methods_and_constants(
         objects: &mut ObjectSlots,
         constructor: ObjectId,
@@ -11231,6 +11367,7 @@ impl Realm {
             objects[method.0].properties.insert(
                 "length",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(1.0),
@@ -11252,6 +11389,7 @@ impl Realm {
         objects[primitive_method.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(1.0),
@@ -11266,6 +11404,7 @@ impl Realm {
             (
                 primitive,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(primitive_method),
@@ -11310,6 +11449,7 @@ impl Realm {
                 (
                     tag,
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::String(("Symbol".to_owned()).into()),
@@ -11384,6 +11524,7 @@ impl Realm {
                     tag,
                     // Unlike the usual built-in property, the tag is read-only.
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::String(("BigInt".to_owned()).into()),
@@ -11397,6 +11538,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11408,6 +11550,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "BigInt",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -11509,6 +11652,7 @@ impl Realm {
                 objects[owner.0].properties.insert(
                     name.to_owned(),
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: JsValue::Number(value),
@@ -11522,6 +11666,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11533,6 +11678,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Event",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -11592,6 +11738,7 @@ impl Realm {
         objects[error_prototype.0].properties.insert(
             "stack",
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter),
@@ -11639,6 +11786,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "prototype",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(prototype),
@@ -11674,6 +11822,7 @@ impl Realm {
             objects[global.0].properties.insert(
                 kind.name().to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(constructor),
@@ -11754,6 +11903,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::Undefined,
                     writable: false,
                     getter: Some(accessor),
@@ -11772,6 +11922,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11789,6 +11940,7 @@ impl Realm {
         // configurable.
         for (constant, code) in DOM_EXCEPTION_LEGACY_CODES {
             let value = PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Number(f64::from(code)),
                 writable: false,
                 getter: None,
@@ -11806,6 +11958,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "DOMException",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -11820,6 +11973,7 @@ impl Realm {
     /// non-enumerable and configurable (ECMA-262 10.2.9 and 10.2.10).
     fn function_metadata_slot(value: JsValue) -> PropertyDescriptor {
         PropertyDescriptor {
+            empty_accessor: false,
             value,
             writable: false,
             getter: None,
@@ -11875,6 +12029,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(method),
@@ -11907,6 +12062,7 @@ impl Realm {
             (
                 symbol,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(has_instance),
@@ -11934,6 +12090,7 @@ impl Realm {
             objects[thrower.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value,
@@ -11947,6 +12104,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(thrower),
                     setter: Some(thrower),
                     value: JsValue::Undefined,
@@ -11965,6 +12123,7 @@ impl Realm {
         objects[function.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -11976,6 +12135,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Function",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(function),
@@ -12044,6 +12204,7 @@ impl Realm {
             objects[math.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(method),
@@ -12066,6 +12227,7 @@ impl Realm {
             objects[math.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(value),
@@ -12082,6 +12244,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("Math").into()),
@@ -12094,6 +12257,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Math",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(math),
@@ -12144,6 +12308,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("JSON").into()),
@@ -12156,6 +12321,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "JSON",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(json),
@@ -12249,6 +12415,7 @@ impl Realm {
         objects[response_constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(response_prototype),
@@ -12264,6 +12431,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Response",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(response_constructor),
@@ -12325,6 +12493,7 @@ impl Realm {
         objects[xhr_constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(xhr_prototype),
@@ -12352,6 +12521,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "XMLHttpRequest",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(xhr_constructor),
@@ -12454,6 +12624,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -12507,6 +12678,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value: JsValue::String("Reflect".into()),
                     writable: false,
                     getter: None,
@@ -12574,6 +12746,7 @@ impl Realm {
         objects[prototype.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(getter),
@@ -12659,6 +12832,7 @@ impl Realm {
             objects[constructor.0].properties.insert(
                 "prototype",
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(prototype),
@@ -12748,6 +12922,7 @@ impl Realm {
         objects[video_constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(video_prototype),
@@ -12763,6 +12938,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Video",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(video_constructor),
@@ -12782,6 +12958,7 @@ impl Realm {
         objects[audio_constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(video_prototype),
@@ -12793,6 +12970,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Audio",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(audio_constructor),
@@ -12853,6 +13031,7 @@ impl Realm {
             (
                 species,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(species_getter),
                     setter: None,
                     value: JsValue::Undefined,
@@ -12907,6 +13086,7 @@ impl Realm {
         objects[promise.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -12938,6 +13118,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Promise",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(promise),
@@ -12983,6 +13164,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -13002,6 +13184,7 @@ impl Realm {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String((value.to_owned()).into()),
@@ -13018,6 +13201,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "AggregateError",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -13057,6 +13241,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -13091,6 +13276,7 @@ impl Realm {
             (
                 tag,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::String(("ShadowRealm".to_owned()).into()),
@@ -13135,6 +13321,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -13156,6 +13343,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "SuppressedError",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -13199,6 +13387,7 @@ impl Realm {
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -13227,6 +13416,7 @@ impl Realm {
         objects[global.0].properties.insert(
             name.to_owned(),
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(constructor),
@@ -13246,6 +13436,7 @@ impl Realm {
             objects[symbol_constructor.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Symbol(JsSymbol::well_known(key)),
@@ -13310,6 +13501,7 @@ impl Realm {
         objects[prototype.0].properties.insert(
             "disposed",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: Some(getter),
                 setter: None,
                 value: JsValue::Undefined,
@@ -13389,6 +13581,7 @@ impl Realm {
             (
                 species,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: Some(species_getter),
                     setter: None,
                     value: JsValue::Undefined,
@@ -13429,6 +13622,7 @@ impl Realm {
             (
                 unscopables_symbol,
                 PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Object(unscopables),
@@ -13461,6 +13655,7 @@ impl Realm {
         objects[prototype.0].properties.insert(
             "length",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Number(0.0),
@@ -13559,6 +13754,7 @@ impl Realm {
         objects[global.0].properties.insert(
             "Array",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(array),
@@ -13647,6 +13843,7 @@ impl Realm {
         } else {
             let thrower = self.throw_type_error;
             PropertyDescriptor {
+                empty_accessor: false,
                 value: JsValue::Undefined,
                 writable: false,
                 getter: Some(thrower),
@@ -13693,6 +13890,7 @@ impl Realm {
             properties: PropertyMap::fixed(
                 PropertyLayout::Array,
                 [PropertyDescriptor {
+                    empty_accessor: false,
                     getter: None,
                     setter: None,
                     value: JsValue::Number(0.0),
@@ -13912,6 +14110,7 @@ impl Realm {
         target.properties.insert(
             "prototype",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(prototype),
@@ -14492,6 +14691,7 @@ impl Realm {
             object,
             &tag,
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String(tag_name.to_owned().into()),
@@ -15175,6 +15375,7 @@ impl Realm {
             target.properties.insert(
                 key.to_owned(),
                 PropertyDescriptor {
+                    empty_accessor: false,
                     value,
                     writable: true,
                     getter: None,

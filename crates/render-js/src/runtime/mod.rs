@@ -2420,6 +2420,7 @@ impl JsRuntime {
                     receiver,
                     name,
                     crate::value::PropertyDescriptor {
+                        empty_accessor: false,
                         value,
                         writable: true,
                         enumerable: true,

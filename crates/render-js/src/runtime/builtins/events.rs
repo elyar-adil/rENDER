@@ -232,6 +232,7 @@ impl JsRuntime {
             event,
             "isTrusted",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: Some(getter),
                 setter: None,
                 value: JsValue::Undefined,

@@ -301,6 +301,7 @@ impl JsRuntime {
             object,
             "stack",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::String((stack).into()),

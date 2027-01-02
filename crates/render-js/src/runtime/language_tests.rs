@@ -4836,3 +4836,124 @@ fn array_refused_index_write_respects_the_syntactic_strictness() {
         "3|5|TypeError|TypeError"
     );
 }
+
+#[test]
+fn empty_accessors_remain_accessors_in_ordinary_dense_and_proxy_descriptors() {
+    assert_eq!(
+        ok(r"
+        let obj={}, arr=[], sym=Symbol('a'), out=[];
+        for (let pair of [[obj,'p'],[arr,'1'],[obj,sym]]) {
+            let [o,k]=pair;
+            Object.defineProperty(o,k,{get:undefined,set:undefined,configurable:true});
+            let before=Object.getOwnPropertyDescriptor(o,k);
+            out.push('get' in before, 'set' in before,!('value' in before),o[k]===undefined);
+            o[k]=9;
+            out.push(o[k]===undefined);
+            Object.defineProperty(o,k,{value:7});
+            let after=Object.getOwnPropertyDescriptor(o,k);
+            out.push(after.value===7,!('get' in after),!after.writable);
+        }
+        let target={};Object.defineProperty(target,'x',{set:undefined});
+        let proxy=new Proxy(target,{getOwnPropertyDescriptor(){return {get:undefined,set:undefined}}});
+        let d=Object.getOwnPropertyDescriptor(proxy,'x');
+        out.push('get' in d,'set' in d,!('value' in d));
+        out.every(Boolean)
+    "),
+        "true"
+    );
+}
+
+#[test]
+fn inherited_readonly_string_data_never_creates_an_own_shadow() {
+    assert_eq!(
+        ok(r"
+        let proto={};Object.defineProperty(proto,'x',{value:7,writable:false});
+        let o=Object.create(proto),out=[];
+        o.x=9;out.push(o.x===7,!o.hasOwnProperty('x'));
+        try{(function(){'use strict';o.x=2})()}catch(e){out.push(e.name==='TypeError')}
+        let a=Object.create(proto);out.push(Reflect.set(a,'x',3)===false,!a.hasOwnProperty('x'));
+        out.every(Boolean)
+    "),
+        "true"
+    );
+}
+
+#[test]
+fn annex_b_call_assignment_evaluates_the_call_but_not_the_rhs() {
+    assert_eq!(
+        ok(r#"
+        var log=[];
+        function f(){log.push('f');return {valueOf(){log.push('coerce');return 8}}}
+        function g(){log.push('g')}
+        try{f()=g()}catch(e){log.push(e.name)}
+        try{f()+=g()}catch(e){log.push(e.name)}
+        try{++f()}catch(e){log.push(e.name)}
+        try{f()++}catch(e){log.push(e.name)}
+        try{for(f() in {a:1}) {}}catch(e){log.push(e.name)}
+        try{for(f() of [1]) {}}catch(e){log.push(e.name)}
+        try{eval('"use strict"; f()=g()')}catch(e){log.push(e.name)}
+        log.join('|')
+    "#),
+        "f|ReferenceError|f|ReferenceError|f|ReferenceError|f|ReferenceError|f|ReferenceError|f|ReferenceError|SyntaxError"
+    );
+}
+
+#[test]
+fn sloppy_for_in_initializer_runs_once_before_enumeration_and_var_is_global() {
+    assert_eq!(
+        ok(r"
+        var effects=0, seen=[];
+        var cached;
+        outer: for(var k=(++effects,-1) in cached=k,{a:1,b:2}) {
+          seen.push(k);
+          continue outer;
+        }
+        seen.push(effects,cached);
+        try{throw 'catch'}catch(err){
+            seen.push(err);
+            for(var err in {property:0}){}
+            seen.push(err);
+        }
+        seen.push(typeof err,typeof globalThis.err);
+        seen.join('|')
+    "),
+        "a|b|1|-1|catch|property|undefined|undefined"
+    );
+}
+
+#[test]
+fn annex_b_call_assignment_does_not_admit_import_calls_or_logical_assignment() {
+    for source in [
+        "f() &&= 1;",
+        "(f()) ||= 1;",
+        "f() ??= 1;",
+        "import('x') = 1;",
+        "import('x') += 1;",
+        "++import('x');",
+        "import('x')++;",
+        "import.defer('x') = 1;",
+    ] {
+        let result = crate::CompiledScript::compile(source, &crate::RuntimeLimits::default());
+        assert!(result.is_err(), "{source} must be an early SyntaxError");
+    }
+    for source in ["f() = 1;", "f() += 1;", "++f();", "f()++;"] {
+        assert!(
+            crate::CompiledScript::compile(source, &crate::RuntimeLimits::default()).is_ok(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn super_set_skips_the_receivers_unrelated_inherited_readonly_property() {
+    assert_eq!(
+        ok(r"
+            class Base {}
+            class Derived extends Base { setValue(){super.x=8} }
+            Object.defineProperty(Derived.prototype,'x',{value:3,writable:false});
+            const a=new Derived(); a.setValue();
+            [a.x,Object.hasOwn(a,'x')].join()
+        "),
+        "8,true"
+    );
+}

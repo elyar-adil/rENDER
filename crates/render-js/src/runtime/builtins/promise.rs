@@ -1451,6 +1451,7 @@ impl JsRuntime {
                     object,
                     symbol,
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value,
@@ -1610,6 +1611,7 @@ impl JsRuntime {
                     object,
                     "cause",
                     PropertyDescriptor {
+                        empty_accessor: false,
                         getter: None,
                         setter: None,
                         value: cause,
@@ -1631,6 +1633,7 @@ impl JsRuntime {
             object,
             "errors",
             PropertyDescriptor {
+                empty_accessor: false,
                 getter: None,
                 setter: None,
                 value: JsValue::Object(errors),
