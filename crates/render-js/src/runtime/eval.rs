@@ -7909,6 +7909,8 @@ impl JsRuntime {
                 | ObjectHost::IntersectionObserverConstructor
                 | ObjectHost::MutationObserverConstructor
                 | ObjectHost::ResizeObserverConstructor
+                | ObjectHost::WeakRefConstructor
+                | ObjectHost::FinalizationRegistryConstructor
                 | ObjectHost::CollectionConstructor(_)
                 | ObjectHost::TypedArrayConstructor(_)
                 | ObjectHost::RegExpConstructor
@@ -8331,6 +8333,12 @@ impl JsRuntime {
             }
             Some(ObjectHost::ResizeObserverConstructor) => {
                 self.resize_observer_constructor(constructor, arguments)
+            }
+            Some(ObjectHost::FinalizationRegistryConstructor) => {
+                self.finalization_registry_construct(dom, constructor, arguments)
+            }
+            Some(ObjectHost::WeakRefConstructor) => {
+                self.weak_ref_construct(dom, constructor, arguments)
             }
             Some(ObjectHost::CollectionConstructor(kind)) => {
                 self.collection_constructor(dom, constructor, kind, arguments)
@@ -8778,6 +8786,12 @@ impl JsRuntime {
                 Some(ObjectHost::ResizeObserverConstructor) => Err(JsError::type_error(
                     "ResizeObserver constructor requires 'new'",
                 )),
+                Some(ObjectHost::FinalizationRegistryConstructor) => {
+                    Err(JsError::type_error("FinalizationRegistry requires 'new'"))
+                }
+                Some(ObjectHost::WeakRefConstructor) => {
+                    Err(JsError::type_error("WeakRef requires 'new'"))
+                }
                 Some(ObjectHost::CollectionConstructor(_)) => {
                     Err(JsError::type_error("collection constructors require 'new'"))
                 }

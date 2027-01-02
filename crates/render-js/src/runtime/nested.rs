@@ -72,6 +72,8 @@ impl BrowsingContextRecord {
 /// Work the runtime scheduled for itself. See the module comment.
 #[derive(Clone, Debug)]
 pub(super) enum InternalTask {
+    /// Host-enqueued cleanup after a real GC declared a target dead.
+    FinalizationCleanup { registry: ObjectId },
     /// Load the document of an iframe that was given an `about:blank` realm.
     LoadFrame { frame: NodeId },
     /// Fire `load` at an iframe once its document has loaded.
@@ -306,6 +308,9 @@ impl JsRuntime {
         task: InternalTask,
     ) -> Result<(), JsError> {
         let outcome = match task {
+            InternalTask::FinalizationCleanup { registry } => {
+                self.run_finalization_cleanup(dom, registry)
+            }
             InternalTask::LoadFrame { frame } => self.load_frame(dom, frame),
             InternalTask::FrameLoad { frame } => self.fire_frame_load(dom, frame),
             InternalTask::PostMessage {

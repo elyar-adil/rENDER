@@ -78,6 +78,7 @@ mod eval_code_tests;
 mod event_tests;
 #[cfg(test)]
 mod explicit_resource_tests;
+mod finalization_registry;
 mod gc;
 #[cfg(test)]
 mod language_tests;
@@ -87,6 +88,7 @@ mod numeric_vm;
 mod range_tests;
 #[cfg(test)]
 mod tagged_template_tests;
+mod weak_ref;
 pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
 mod named_access;
 mod nested;
@@ -315,6 +317,10 @@ pub struct JsRuntime {
     /// The `alreadyResolved` flag of each resolving-function pair, indexed by
     /// the pair number a settlement function carries.
     promise_pairs_resolved: Vec<bool>,
+    // ECMA-262 [[KeptAlive]] is agent-wide, not per Realm. The embedding
+    // clears it only after a completed microtask checkpoint.
+    kept_weak_objects: BTreeSet<ObjectId>,
+    kept_weak_symbols: BTreeMap<u64, JsSymbol>,
     pending_microtasks: Vec<JsMicrotask>,
     /// How many leading entries of `pending_microtasks` have already been
     /// handed out by [`Self::take_next_microtask`]. The rest stay in the
@@ -644,6 +650,8 @@ impl JsRuntime {
             next_private_id: 1,
             promises: Vec::new(),
             promise_pairs_resolved: Vec::new(),
+            kept_weak_objects: BTreeSet::new(),
+            kept_weak_symbols: BTreeMap::new(),
             pending_microtasks: Vec::new(),
             microtask_cursor: 0,
             performance_entries: Vec::new(),

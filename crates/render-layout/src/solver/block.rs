@@ -2447,20 +2447,29 @@ impl Solver<'_> {
         depth: usize,
         containing_height_definite: bool,
     ) -> Option<(FragmentId, FloatArea)> {
+        // CSS 2.2 §10.3.5: float shrink-to-fit sizing uses the
+        // containing block, not the unoccupied band at its initial y.
+        // Compute the width once before trying candidate positions.
+        let forced_content_width = self.atomic_content_width(
+            node,
+            containing.size.width,
+            containing_height_definite.then_some(containing.size.height),
+            true,
+        );
+        // CSS 2.2 §9.5.1 rule 5: later floats in the same formatting
+        // context cannot be placed above the top of earlier floats.
+        y = floats
+            .iter()
+            .map(|area| area.rect.origin.y)
+            .fold(y.max(containing.origin.y), f32::max);
         loop {
             let (left, right) = float_band(floats, y, containing.origin.x, containing.right());
             let available = (right - left).max(0.0);
-            let forced_content_width = self.atomic_content_width_with_float_band(
-                node,
-                containing.size.width,
-                containing_height_definite.then_some(containing.size.height),
-                Some(available),
-            );
             let result = self.layout_block_with_containing_height(
                 node,
                 // The band determines the tentative x and whether the
-                // margin box fits. The true containing block still supplies
-                // the width basis for resolving percentage box edges/sizes.
+                // already sized margin box fits. The true containing block
+                // supplies the width basis for all percentage box edges.
                 PhysicalRect::new(
                     left,
                     containing.origin.y,
@@ -2496,14 +2505,17 @@ impl Solver<'_> {
                 let rect = self.fragment_outer_rect(result.fragment)?;
                 return Some((result.fragment, FloatArea { side, rect }));
             }
-            let next_y = floats
+            // Rule 8: use the highest legal position. The earliest
+            // obstruction bottom may create sufficient space, even while
+            // another taller float remains active.
+            let Some(next_y) = floats
                 .iter()
                 .filter(|area| area.rect.origin.y <= y && area.rect.bottom() > y)
                 .map(|area| area.rect.bottom())
-                .fold(y, f32::max);
-            if next_y <= y {
+                .min_by(f32::total_cmp)
+            else {
                 return Some((result.fragment, FloatArea { side, rect: outer }));
-            }
+            };
             self.remove_fragment_subtree(result.fragment);
             y = next_y;
         }

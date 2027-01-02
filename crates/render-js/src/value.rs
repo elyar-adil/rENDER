@@ -79,6 +79,51 @@ struct SymbolData {
     description: Option<JsString>,
 }
 
+/// A weak symbol does not own its reference-counted primitive allocation.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakSymbol(Weak<SymbolData>);
+
+impl PartialEq for WeakSymbol {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WeakTarget {
+    Object(ObjectId),
+    Symbol(WeakSymbol),
+}
+
+impl WeakTarget {
+    pub(crate) fn new(value: &JsValue) -> Option<Self> {
+        match value {
+            JsValue::Object(object) => Some(Self::Object(*object)),
+            JsValue::Symbol(symbol) => Some(Self::Symbol(WeakSymbol(Arc::downgrade(&symbol.0)))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn upgrade(&self, realm: &Realm) -> Option<JsValue> {
+        match self {
+            Self::Object(object) => realm.object(*object).map(|_| JsValue::Object(*object)),
+            Self::Symbol(symbol) => symbol
+                .0
+                .upgrade()
+                .map(|symbol| JsValue::Symbol(JsSymbol(symbol))),
+        }
+    }
+}
+
+/// A finalization registration has weak target/token edges but a strong
+/// held value. Clearing the target moves the cell into pending cleanup.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FinalizationCell {
+    pub(crate) target: Option<WeakTarget>,
+    pub(crate) held: JsValue,
+    pub(crate) token: Option<WeakTarget>,
+}
+
 /// Symbol ids below this constant are reserved for the well-known symbols
 /// installed during realm bootstrap; runtime symbols start above it.
 pub(crate) const FIRST_DYNAMIC_SYMBOL_ID: u64 = 1_000;
@@ -1537,6 +1582,9 @@ pub(crate) enum NativeFunction {
     PerformanceGetEntriesByName,
     /// The collection methods carry the brand their receiver must have (ECMA-262
     /// 24.1.3, 24.2.3, 24.3.3, 24.4.3): a `Map` method refuses a `WeakMap`.
+    WeakRefDeref,
+    FinalizationRegister,
+    FinalizationUnregister,
     CollectionGet(CollectionKind),
     CollectionSet(CollectionKind),
     CollectionAdd(CollectionKind),
@@ -3278,6 +3326,14 @@ pub(crate) enum ObjectHost {
     AsyncFromSyncClose {
         iterator: ObjectId,
     },
+    WeakRefConstructor,
+    WeakRef(WeakTarget),
+    FinalizationRegistryConstructor,
+    FinalizationRegistry {
+        cleanup: ObjectId,
+        cells: Vec<FinalizationCell>,
+        cleanup_scheduled: bool,
+    },
     CollectionConstructor(CollectionKind),
     Collection {
         kind: CollectionKind,
@@ -3486,6 +3542,8 @@ impl ObjectHost {
                 | Self::ShadowRealmConstructor
                 | Self::WrappedFunction(_)
                 | Self::IntersectionObserverConstructor
+                | Self::WeakRefConstructor
+                | Self::FinalizationRegistryConstructor
                 | Self::CollectionConstructor(_)
                 | Self::TypedArrayConstructor(_)
                 | Self::ErrorConstructor(_)
@@ -3932,6 +3990,8 @@ pub struct RealmRecord {
     /// `%Map.prototype%`, the prototype `Map.groupBy` creates its result with.
     map_prototype: ObjectId,
     collection_prototypes: [ObjectId; 4],
+    weak_ref_prototype: ObjectId,
+    finalization_registry_prototype: ObjectId,
     aggregate_error_prototype: ObjectId,
     element_prototype: ObjectId,
     /// The prototype of every DOM interface, by interface name.
@@ -4562,6 +4622,14 @@ impl Realm {
         let collection_prototypes =
             Self::install_collections(objects, global, object_prototype, function_prototype);
         let map_prototype = collection_prototypes[0];
+        let weak_ref_prototype =
+            Self::install_weak_ref(objects, global, object_prototype, function_prototype);
+        let finalization_registry_prototype = Self::install_finalization_registry(
+            objects,
+            global,
+            object_prototype,
+            function_prototype,
+        );
         Self::install_typed_arrays(
             objects,
             global,
@@ -4675,6 +4743,8 @@ impl Realm {
                     | ObjectHost::DisposeAwaitResume { .. }
                     | ObjectHost::SuppressedErrorConstructor
                     | ObjectHost::DisposableStackConstructor(_)
+                    | ObjectHost::WeakRefConstructor
+                    | ObjectHost::FinalizationRegistryConstructor
                     | ObjectHost::CollectionConstructor(_) => Some(function_prototype),
                     _ if index != object_prototype.0 => Some(object_prototype),
                     _ => None,
@@ -4719,6 +4789,8 @@ impl Realm {
             promise_prototype,
             map_prototype,
             collection_prototypes,
+            weak_ref_prototype,
+            finalization_registry_prototype,
             aggregate_error_prototype,
             element_prototype,
             dom_prototypes,
@@ -7327,6 +7399,86 @@ impl Realm {
             },
         );
         constructor
+    }
+
+    fn install_weak_ref(
+        objects: &mut ObjectSlots,
+        global: ObjectId,
+        object_prototype: ObjectId,
+        function_prototype: ObjectId,
+    ) -> ObjectId {
+        let (prototype, constructor) = Self::install_host_interface(
+            objects,
+            global,
+            object_prototype,
+            function_prototype,
+            "WeakRef",
+            ObjectHost::WeakRefConstructor,
+            &[],
+            "WeakRef",
+        );
+        let deref = Self::install_native_method(
+            objects,
+            function_prototype,
+            NativeFunction::WeakRefDeref,
+            0.0,
+        );
+        objects[prototype.0]
+            .properties
+            .insert("deref", PropertyDescriptor::builtin(JsValue::Object(deref)));
+        Self::install_length(objects, constructor, 1.0);
+        objects[constructor.0].properties.insert(
+            "prototype",
+            PropertyDescriptor {
+                value: JsValue::Object(prototype),
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                getter: None,
+                setter: None,
+            },
+        );
+        prototype
+    }
+
+    fn install_finalization_registry(
+        objects: &mut ObjectSlots,
+        global: ObjectId,
+        object_prototype: ObjectId,
+        function_prototype: ObjectId,
+    ) -> ObjectId {
+        let (prototype, constructor) = Self::install_host_interface(
+            objects,
+            global,
+            object_prototype,
+            function_prototype,
+            "FinalizationRegistry",
+            ObjectHost::FinalizationRegistryConstructor,
+            &[],
+            "FinalizationRegistry",
+        );
+        for (name, method, arity) in [
+            ("register", NativeFunction::FinalizationRegister, 2.0),
+            ("unregister", NativeFunction::FinalizationUnregister, 1.0),
+        ] {
+            let method = Self::install_native_method(objects, function_prototype, method, arity);
+            objects[prototype.0]
+                .properties
+                .insert(name, PropertyDescriptor::builtin(JsValue::Object(method)));
+        }
+        Self::install_length(objects, constructor, 1.0);
+        objects[constructor.0].properties.insert(
+            "prototype",
+            PropertyDescriptor {
+                value: JsValue::Object(prototype),
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                getter: None,
+                setter: None,
+            },
+        );
+        prototype
     }
 
     #[allow(
@@ -13839,6 +13991,14 @@ impl RealmRecord {
         self.collection_prototypes[kind.prototype_index()]
     }
 
+    pub(crate) const fn weak_ref_intrinsic_prototype(&self) -> ObjectId {
+        self.weak_ref_prototype
+    }
+
+    pub(crate) const fn finalization_registry_intrinsic_prototype(&self) -> ObjectId {
+        self.finalization_registry_prototype
+    }
+
     pub(crate) const fn ordinary_object_prototype(&self) -> ObjectId {
         self.object_prototype
     }
@@ -13943,6 +14103,8 @@ impl RealmRecord {
             self.element_prototype,
         ]);
         roots.extend(self.collection_prototypes);
+        roots.push(self.weak_ref_prototype);
+        roots.push(self.finalization_registry_prototype);
         roots.push(self.aggregate_error_prototype);
         roots.extend(self.dom_prototypes.values().copied());
         roots.push(self.error_prototype);

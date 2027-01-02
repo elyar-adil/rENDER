@@ -2591,11 +2591,11 @@ impl<'a> Solver<'a> {
         let content_width = if out_of_flow {
             None
         } else {
-            Some(self.atomic_content_width_with_float_band(
+            Some(self.atomic_content_width(
                 node_id,
                 containing.size.width,
                 containing_height,
-                None,
+                false,
             ))
         };
         let result = self.layout_block_with_containing_height(
@@ -2676,16 +2676,16 @@ impl<'a> Solver<'a> {
         Some((result.fragment, outer))
     }
 
-    /// A float can share a horizontal band with earlier floats. That band
-    /// limits its shrink-to-fit *available space*, not the CSS percentage
-    /// basis: width, min-/max-width, padding and margin still refer to the
-    /// full containing block (CSS 2.1 §10.3.5, §8.3/§8.4).
-    pub(super) fn atomic_content_width_with_float_band(
+    /// Resolve the content width of an atomic box. CSS 2.2 §10.3.5
+    /// defines a float's shrink-to-fit space from the full containing
+    /// block, excluding its used horizontal box edges. Float placement
+    /// against neighboring floats is a later, independent operation.
+    pub(super) fn atomic_content_width(
         &mut self,
         node_id: FormattingNodeId,
         containing_width: f32,
         containing_height: Option<f32>,
-        float_band_width: Option<f32>,
+        floating: bool,
     ) -> f32 {
         let node = self.formatting.get(node_id).cloned();
         let source = node.as_ref().and_then(|node| node.source);
@@ -2720,9 +2720,9 @@ impl<'a> Solver<'a> {
             .map(|size| size.width);
         let width = css_width.or(replaced_width).map_or_else(
             || {
-                let available = float_band_width.map_or(containing_width, |band| {
-                    // Float auto margins are zero and the remaining space is
-                    // the content width, so deduct used box edges once.
+                let available = if floating {
+                    // Float auto margins are zero. Deduct used horizontal
+                    // box edges once from the containing-block width.
                     let margins =
                         self.resolve_edge(style.as_ref(), "margin-left", containing_width, source)
                             + self.resolve_edge(
@@ -2731,8 +2731,10 @@ impl<'a> Solver<'a> {
                                 containing_width,
                                 source,
                             );
-                    (band - margins - padding - border).max(0.0)
-                });
+                    (containing_width - margins - padding - border).max(0.0)
+                } else {
+                    containing_width
+                };
                 self.shrink_to_fit_width(node_id, available)
             },
             |width| match (css_width.is_some(), box_sizing) {
