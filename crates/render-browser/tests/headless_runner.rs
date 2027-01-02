@@ -2316,12 +2316,12 @@ fn child_document_lifecycle_and_frame_load_markup_match_native_event_order() {
 
 #[test]
 fn dynamic_module_parser_and_fetch_failures_have_distinct_error_types() {
-    let main=br#"<!doctype html><p id=out>initial</p><script>
+    let main=br"<!doctype html><p id=out>initial</p><script>
         var marks=[];function record(s){marks.push(s);document.getElementById('out').textContent=marks.sort().join(',')}
         function check(label,url){import(url).then(()=>record(label+':unexpected'),e=>record(label+':'+e.name))}
         check('rootParse','/parse.js');check('rootFetch','/missing.js');check('rootDepParse','/dep-parse.js');check('rootDepFetch','/dep-fetch.js');
         check('rootLink','/link.js');check('rootThrow','/throw.js');
-    </script><iframe src='/child'></iframe>"#;
+    </script><iframe src='/child'></iframe>";
     let child=br"<!doctype html><script>
         function check(label,url){import(url).then(()=>parent.record(label+':unexpected'),e=>parent.record(label+':'+e.name))}
         check('childParse','/parse.js');check('childFetch','/missing.js');check('childDepParse','/dep-parse.js');check('childDepFetch','/dep-fetch.js');
@@ -2420,8 +2420,8 @@ fn child_parser_modules_report_parse_fetch_evaluation_and_pending_await_correctl
 
 #[test]
 fn child_module_map_shares_real_fetch_parse_and_evaluation_only_within_each_document() {
-    let main = br#"<!doctype html><pre id=result>initial</pre><script>var marks=[];function record(x){marks.push(x);document.querySelector('#result').textContent=marks.sort().join('|')}</script><iframe src='/child/a'></iframe><iframe src='/child/b'></iframe>"#;
-    let child = br#"<!doctype html><script>
+    let main = br"<!doctype html><pre id=result>initial</pre><script>var marks=[];function record(x){marks.push(x);document.querySelector('#result').textContent=marks.sort().join('|')}</script><iframe src='/child/a'></iframe><iframe src='/child/b'></iframe>";
+    let child = br"<!doctype html><script>
        globalThis.evals=0;let label=location.pathname.slice(-1);
        async function check(kind){
          let a=import('/'+kind+'.js'),b=import('/'+kind+'.js');
@@ -2430,7 +2430,7 @@ fn child_module_map_shares_real_fetch_parse_and_evaluation_only_within_each_docu
          let z=(await Promise.allSettled([import('/'+kind+'.js')]))[0];
          parent.record(label+':'+kind+':'+x.status+':'+(x[key]===y[key])+':'+(x[key]===z[key])+':'+(x.status==='fulfilled'?x.value.value:x.reason.name))}
        (async()=>{for(let k of ['ok','syntax','missing','throw'])await check(k);parent.record(label+':evals:'+evals)})();
-       </script>"#;
+       </script>";
     let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = Arc::clone(&requests);
     let server = TestServer::with_handler(move |stream, path, _| {

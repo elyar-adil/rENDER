@@ -5346,7 +5346,7 @@ impl BrowserApp {
                             ) {
                                 Ok(request) => requests.push(request),
                                 Err(error) => {
-                                    graph.complete(&url, Err(error), &Self::runtime_limits())
+                                    graph.complete(&url, Err(error), &Self::runtime_limits());
                                 }
                             }
                         }
@@ -5492,11 +5492,7 @@ impl BrowserApp {
                     );
                 }
                 let entry_key = pending.entry_key.clone();
-                let units = if !graph_failures.is_empty() {
-                    // Never link a rejected dependency against a previously
-                    // loaded module record, even if its key is already cached.
-                    None
-                } else {
+                let units = if graph_failures.is_empty() {
                     pending.graph.entry(&entry_key).map(|entry| {
                         entry
                             .units
@@ -5508,6 +5504,10 @@ impl BrowserApp {
                             })
                             .collect::<Vec<_>>()
                     })
+                } else {
+                    // Never link a rejected dependency against a previously
+                    // loaded module record, even if its key is already cached.
+                    None
                 };
                 page.pending_dynamic_imports.remove(index);
                 declarations.push((tab, request_id, entry_key, units, graph_failures));
